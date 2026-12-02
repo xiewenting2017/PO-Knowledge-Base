@@ -1,0 +1,173 @@
+import express from 'express'
+import multer from 'multer'
+import path from 'path'
+import fs from 'fs'
+import { fileURLToPath } from 'url'
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
+
+const app = express()
+const PORT = 8787
+const TEMPLATES_DIR = path.join(__dirname, 'public', 'assets', 'templates')
+const META_FILE = path.join(TEMPLATES_DIR, 'templates-meta.json')
+
+// 确保模板目录存在
+if (!fs.existsSync(TEMPLATES_DIR)) {
+  fs.mkdirSync(TEMPLATES_DIR, { recursive: true })
+}
+
+// multer 解析 multipart filename 时按 latin1 解码，中文会变乱码（如 SWOTåææ£.docx）
+// 典型特征：文件名里同时含有 â/å/æ/ç/è 这类 latin1 高位字符，且还原 utf8 后出现中日韩统一表意文字
+function looksLikeMojibake(name) {
+  // 必须含有 latin1 高位（0x80-0xFF）字符，否则本身就是正常名字
+  if (!/[À-ÿ]/.test(name)) return false
+  // 用 latin1 还原成字节，再按 utf8 解码
+  let recovered
+  try {
+    recovered = Buffer.from(name, 'latin1').toString('utf8')
+  } catch {
+    return false
+  }
+  // 还原结果必须包含中日韩统一表意文字（说明原本是中文名），且与原名字不同
+  return recovered !== name && /[一-鿿]/.test(recovered)
+}
+
+function normalizeFilename(raw) {
+  if (!raw) return raw
+  try {
+    return Buffer.from(raw, 'latin1').toString('utf8')
+  } catch {
+    return raw
+  }
+}
+
+// 启动时自动扫描模板目录，修复历史乱码文件（重命名 + 同步 meta）
+function repairMojibakeFiles() {
+  let files
+  try {
+    files = fs.readdirSync(TEMPLATES_DIR)
+  } catch {
+    return
+  }
+  const meta = readMeta()
+  let changed = false
+  for (const f of files) {
+    if (f === 'templates-meta.json' || f.startsWith('.')) continue
+    // 仅处理检测到乱码特征的文件，正确中文名跳过，避免二次破坏
+    if (!looksLikeMojibake(f)) continue
+    const fixed = normalizeFilename(f)
+    const src = path.join(TEMPLATES_DIR, f)
+    const dst = path.join(TEMPLATES_DIR, fixed)
+    if (fs.existsSync(dst)) {
+      fs.unlinkSync(src) // 已存在正确文件，直接删除乱码副本
+      delete meta[f]
+      changed = true
+      console.log(`[server] 已删除乱码重复文件: ${f}（正确文件 ${fixed} 已存在）`)
+      continue
+    }
+    fs.renameSync(src, dst)
+    const entry = meta[f]
+    delete meta[f]
+    meta[fixed] = entry || { category: '未分类', uploadedAt: null }
+    changed = true
+    console.log(`[server] 已修复乱码文件: ${f} -> ${fixed}`)
+  }
+  if (changed) writeMeta(meta)
+}
+
+// 读取元信息（每个上传文件的所属分类）
+function readMeta() {
+  try {
+    return JSON.parse(fs.readFileSync(META_FILE, 'utf-8'))
+  } catch {
+    return {}
+  }
+}
+function writeMeta(meta) {
+  fs.writeFileSync(META_FILE, JSON.stringify(meta, null, 2), 'utf-8')
+}
+
+// 允许前端跨域（Vite dev server 跑在 5173）
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*')
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+  if (req.method === 'OPTIONS') return res.sendStatus(204)
+  next()
+})
+
+app.use(express.json())
+app.use('/assets/templates', express.static(TEMPLATES_DIR))
+
+// 列出已有模板文件（含每个文件的所属分类元信息）
+app.get('/api/templates', (req, res) => {
+  fs.readdir(TEMPLATES_DIR, (err, files) => {
+    if (err) return res.status(500).json({ error: err.message })
+    const meta = readMeta()
+    const list = files
+      .filter((f) => !f.startsWith('.') && f !== 'templates-meta.json')
+      .map((name) => ({
+        name,
+        category: meta[name]?.category || '',
+        uploadedAt: meta[name]?.uploadedAt || null,
+      }))
+    res.json(list)
+  })
+})
+
+// 上传文件到 public/assets/templates
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, TEMPLATES_DIR),
+  filename: (req, file, cb) => {
+    // multer 解析出的 originalname 是 latin1 乱码，先规范化为正确的中文名再落盘
+    cb(null, normalizeFilename(file.originalname))
+  },
+})
+const upload = multer({
+  storage,
+  limits: { fileSize: 20 * 1024 * 1024 }, // 20MB
+  fileFilter: (req, file, cb) => {
+    const ok = /\.(docx|xlsx|md)$/i.test(normalizeFilename(file.originalname))
+    cb(ok ? null : new Error('仅支持 .docx / .xlsx / .md'), ok)
+  },
+})
+
+app.post('/api/upload', upload.single('file'), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: '未收到文件' })
+  const category = req.body.category || '未分类'
+  // req.file.filename 已经是规范化后的正确中文名
+  const savedName = req.file.filename
+  // 写入元信息，供刷新后恢复列表
+  const meta = readMeta()
+  meta[savedName] = { category, uploadedAt: new Date().toISOString() }
+  writeMeta(meta)
+  res.json({
+    fileName: savedName,
+    path: `/assets/templates/${encodeURIComponent(savedName)}`,
+    size: req.file.size,
+    category,
+  })
+})
+
+// 删除模板文件（同时清理元信息）
+app.delete('/api/templates/:name', (req, res) => {
+  const name = decodeURIComponent(req.params.name)
+  const filePath = path.join(TEMPLATES_DIR, name)
+  if (!filePath.startsWith(TEMPLATES_DIR)) return res.status(400).json({ error: '非法路径' })
+  fs.unlink(filePath, (err) => {
+    if (err) return res.status(404).json({ error: '文件不存在' })
+    const meta = readMeta()
+    delete meta[name]
+    writeMeta(meta)
+    res.json({ ok: true })
+  })
+})
+
+// 启动时自动修复历史乱码文件
+repairMojibakeFiles()
+
+app.listen(PORT, () => {
+  console.log(`[server] 上传服务已启动: http://localhost:${PORT}`)
+  console.log(`[server] 模板目录: ${TEMPLATES_DIR}`)
+})

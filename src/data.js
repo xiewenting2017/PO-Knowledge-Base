@@ -1,17 +1,75 @@
-// ============ 12 个阶段（B端产品全流程） ============
+// ============ 11 个阶段（B端产品知识库新结构） ============
 export const stages = [
-  { no: '00', title: '市场洞察与需求捕获', desc: '行业趋势、竞品分析与客户诉求的持续沉淀', articles: 16, tables: 5 },
-  { no: '01', title: '用户研究与需求分析', desc: '用户画像、访谈纪要、需求拆解与优先级建模', articles: 18, tables: 7 },
-  { no: '02', title: '产品规划与路线图', desc: '产品目标、版本节奏与 OKR 对齐的规划方法', articles: 14, tables: 4 },
-  { no: '03', title: '需求管理 (PRD)', desc: '需求评审、PRD 撰写规范与变更追踪流程', articles: 21, tables: 9 },
-  { no: '04', title: '产品设计与原型', desc: '功能设计、信息架构与高保真原型输出规范', articles: 17, tables: 6 },
-  { no: '05', title: '交互与用户体验', desc: '交互规范、可用性测试与设计系统管理', articles: 15, tables: 5 },
-  { no: '06', title: '技术方案与评审', desc: '与研发协同、技术方案评审与风险识别', articles: 12, tables: 3 },
-  { no: '07', title: '项目开发与迭代', desc: '敏捷流程、进度跟踪与跨团队协作机制', articles: 19, tables: 8 },
-  { no: '08', title: '测试验收与质量', desc: '验收标准、测试用例与质量门禁管理', articles: 11, tables: 4 },
-  { no: '09', title: '产品发布与上线', desc: 'GTM 策略、发布检查清单与运营承接', articles: 13, tables: 5 },
-  { no: '10', title: '数据运营与增长', desc: '指标体系、埋点分析与增长策略复盘', articles: 16, tables: 6 },
-  { no: '11', title: '客户成功与支持', desc: '客户成功、FAQ 与售后知识的结构化沉淀', articles: 20, tables: 7 },
+  { no: '00', title: '战略定位与规划', desc: '产品定位、路线图、商业模式与北极星指标的顶层规划', articles: 16, tables: 4, subtopics: [
+    { no: '01', title: '产品定位与价值主张', desc: '4 篇正文 · 已完成评审' },
+    { no: '02', title: '产品路线图 Roadmap', desc: '4 篇正文 · 已完成评审' },
+    { no: '03', title: '商业模式与定价', desc: '4 篇正文 · 已完成评审' },
+    { no: '04', title: '北极星指标体系', desc: '4 篇正文 · 已完成评审' },
+  ]},
+  { no: '01', title: '市场分析与需求获取', desc: '市场规模、客户研究与竞品替代方案的输入沉淀', articles: 14, tables: 3, subtopics: [
+    { no: '01', title: '市场规模与行业趋势', desc: '4 篇正文 · 已完成评审' },
+    { no: '02', title: '客户研究与访谈', desc: '4 篇正文 · 已完成评审' },
+    { no: '03', title: '竞品与替代方案', desc: '4 篇正文 · 已完成评审' },
+  ]},
+  { no: '02', title: '需求管理与定义', desc: '需求收集、澄清拆解、优先级评估与 PRD 撰写', articles: 18, tables: 5, subtopics: [
+    { no: '01', title: '需求收集与需求池', desc: '5 篇正文 · 已完成评审' },
+    { no: '02', title: '需求澄清与拆解', desc: '4 篇正文 · 已完成评审' },
+    { no: '03', title: '需求优先级评估', desc: '4 篇正文 · 已完成评审' },
+    { no: '04', title: 'PRD、用户故事与验收', desc: '5 篇正文 · 已完成评审' },
+  ]},
+  { no: '03', title: '方案设计', desc: '业务架构、功能权限、原型交互、数据建模与非功能性设计', articles: 20, tables: 6, subtopics: [
+    { no: '01', title: '业务架构与流程', desc: '4 篇正文 · 已完成评审' },
+    { no: '02', title: '功能与权限设计', desc: '4 篇正文 · 已完成评审' },
+    { no: '03', title: '原型与交互设计', desc: '4 篇正文 · 已完成评审' },
+    { no: '04', title: '数据埋点与建模', desc: '4 篇正文 · 已完成评审' },
+    { no: '05', title: '非功能性设计', desc: '4 篇正文 · 已完成评审' },
+  ]},
+  { no: '04', title: '研发协同与交付', desc: '评审、排期、UAT 验收、变更与跨部门协同', articles: 19, tables: 5, subtopics: [
+    { no: '01', title: '需求与技术评审', desc: '5 篇正文 · 已完成评审' },
+    { no: '02', title: '排期和风险跟踪', desc: '4 篇正文 · 已完成评审' },
+    { no: '03', title: '联调与 UAT 验收', desc: '5 篇正文 · 已完成评审' },
+    { no: '04', title: '变更与跨部门协同', desc: '5 篇正文 · 已完成评审' },
+  ]},
+  { no: '05', title: '上线与推广', desc: '发布检查、灰度发布、培训与退市策略', articles: 13, tables: 4, subtopics: [
+    { no: '01', title: '发布前检查', desc: '3 篇正文 · 已完成评审' },
+    { no: '02', title: '灰度与正式发布', desc: '4 篇正文 · 已完成评审' },
+    { no: '03', title: '发布说明与培训', desc: '3 篇正文 · 已完成评审' },
+    { no: '04', title: '推广与产品退市', desc: '3 篇正文 · 已完成评审' },
+  ]},
+  { no: '06', title: '产品数据与功能迭代', desc: '埋点、数据看板、A/B 实验与版本复盘', articles: 16, tables: 5, subtopics: [
+    { no: '01', title: '数据埋点与指标体系', desc: '4 篇正文 · 已完成评审' },
+    { no: '02', title: '数据看板与归因', desc: '4 篇正文 · 已完成评审' },
+    { no: '03', title: 'A/B 与灰度实验', desc: '4 篇正文 · 已完成评审' },
+    { no: '04', title: '版本复盘与功能迭代', desc: '4 篇正文 · 已完成评审' },
+  ]},
+  { no: '07', title: '客户成功与经营', desc: '实施交付、VOC、客诉、续费增购与客户健康度', articles: 20, tables: 6, subtopics: [
+    { no: '01', title: '实施与交付管理', desc: '4 篇正文 · 已完成评审' },
+    { no: '02', title: 'VOC 与反馈闭环', desc: '4 篇正文 · 已完成评审' },
+    { no: '03', title: '客诉定位与处理', desc: '4 篇正文 · 已完成评审' },
+    { no: '04', title: '续费增购与流失预警', desc: '4 篇正文 · 已完成评审' },
+    { no: '05', title: '客户经营健康度', desc: '4 篇正文 · 已完成评审' },
+  ]},
+  { no: '08', title: '方法论、工具与执行规范', desc: '方法论、SOP、模板清单、调研工具与决策留痕', articles: 19, tables: 7, subtopics: [
+    { no: '01', title: '产品方法论', desc: '4 篇正文 · 已完成评审' },
+    { no: '02', title: '产品经理执行 SOP', desc: '4 篇正文 · 已完成评审' },
+    { no: '03', title: '模板与清单库', desc: '4 篇正文 · 已完成评审' },
+    { no: '04', title: '调研与分析工具', desc: '4 篇正文 · 已完成评审' },
+    { no: '05', title: '决策、流转与留痕规范', desc: '3 篇正文 · 已完成评审' },
+  ]},
+  { no: '09', title: '个人资产与成长', desc: '案例作品集、述职晋升、读书笔记与团队培养', articles: 14, tables: 4, subtopics: [
+    { no: '01', title: '案例与作品集', desc: '4 篇正文 · 已完成评审' },
+    { no: '02', title: '述职与晋升', desc: '3 篇正文 · 已完成评审' },
+    { no: '03', title: '学习与读书笔记', desc: '4 篇正文 · 已完成评审' },
+    { no: '04', title: '团队与人才培养', desc: '3 篇正文 · 已完成评审' },
+  ]},
+  { no: '10', title: '行业与垂直场景实践', desc: '泛 SaaS、电商、供应链、业财、风控与 AI 实践', articles: 18, tables: 6, subtopics: [
+    { no: '01', title: '泛 SaaS 与通用工具', desc: '3 篇正文 · 已完成评审' },
+    { no: '02', title: '电商与零售', desc: '3 篇正文 · 已完成评审' },
+    { no: '03', title: '供应链与履约（WMS / TMS）', desc: '3 篇正文 · 已完成评审' },
+    { no: '04', title: '企业服务与业财', desc: '3 篇正文 · 已完成评审' },
+    { no: '05', title: '风控与合规', desc: '3 篇正文 · 已完成评审' },
+    { no: '06', title: 'AI 产品与智能化实践', desc: '3 篇正文 · 已完成评审' },
+  ]},
 ]
 
 // ============ 顶部数据卡片 ============
@@ -41,19 +99,26 @@ export const navSections = [
     items: [
       { label: '手边表单', count: 79, icon: 'form', view: 'forms' },
       { label: 'P0 必查', count: 18, icon: 'alert', view: 'p0' },
-      { label: '高频模板', count: 37, icon: 'layers', view: 'templates' },
+      { label: '待补充', count: 0, icon: 'layers', view: 'pending' },
+      { label: '最近更新', count: 50, icon: 'clock', view: 'recent' },
     ],
   },
   {
     title: '知识库目录',
     items: [
-      { label: '库索引与总目录', count: 421, icon: 'book', view: 'index' },
       ...stages.map((s) => ({
         label: `${s.no} ${s.title}`,
         count: s.articles,
         icon: 'folder',
         view: `stage:${s.no}`,
       })),
+    ],
+  },
+  {
+    title: '知识库管理',
+    items: [
+      { label: '元信息与规范', count: 0, icon: 'layers', view: 'meta' },
+      { label: '源料归档', count: 0, icon: 'layers', view: 'archive' },
     ],
   },
 ]
@@ -178,6 +243,93 @@ export function getStageArticles(no) {
     })
   }
   return list
+}
+
+// 解析专题描述里的篇数，如 "4 篇正文 · 已完成评审" → 4
+function topicCount(desc) {
+  const m = (desc || '').match(/(\d+)\s*篇/)
+  return m ? parseInt(m[1], 10) : 4
+}
+
+// 获取某阶段下某专题的元信息（无则返回 null）
+export function getStageTopic(stageNo, topicNo) {
+  const stage = stages.find((s) => s.no === stageNo)
+  if (!stage) return null
+  const topic = stage.subtopics?.find((t) => t.no === topicNo)
+  if (!topic) return null
+  return { stage, topic, count: topicCount(topic.desc) }
+}
+
+// 生成专题下级页面的正文列表
+export function getTopicArticles(stageNo, topicNo) {
+  const info = getStageTopic(stageNo, topicNo)
+  if (!info) return []
+  const { stage, topic, count } = info
+  const list = []
+  for (let i = 0; i < count; i++) {
+    list.push({
+      id: `${stageNo}-${topicNo}-a${i + 1}`,
+      title: `${topic.title} · ${ARTICLE_TOPICS[(i + Number(topicNo)) % ARTICLE_TOPICS.length]}`,
+      category: '正文',
+      group: `${stage.title} / ${topic.title}`,
+      view: `article:${stageNo}:${topicNo}:${i + 1}`,
+      updated: REL_TIME[(i + Number(topicNo) + 2) % REL_TIME.length],
+    })
+  }
+  return list
+}
+
+// 生成正文详情的 mock 内容
+export function getArticleDetail(stageNo, topicNo, articleIdx) {
+  const info = getStageTopic(stageNo, topicNo)
+  if (!info) return null
+  const { stage, topic } = info
+  const idx = Number(articleIdx)
+  const title = `${topic.title} · ${ARTICLE_TOPICS[(idx + Number(topicNo)) % ARTICLE_TOPICS.length]}`
+  return {
+    id: `${stageNo}-${topicNo}-a${idx}`,
+    title,
+    stageTitle: stage.title,
+    stageNo,
+    topicTitle: topic.title,
+    topicNo,
+    updated: REL_TIME[(idx + Number(topicNo) + 2) % REL_TIME.length],
+    readTime: `${3 + (idx % 5)} 分钟阅读`,
+    summary: `本文围绕「${topic.title}」中的「${ARTICLE_TOPICS[(idx + Number(topicNo)) % ARTICLE_TOPICS.length]}」展开，系统梳理了核心方法论、实操步骤与常见坑点，帮助你在「${stage.title}」阶段快速落地。`,
+    sections: [
+      { heading: '背景与适用场景', body: `在「${stage.title}」阶段，团队常常面临需要快速产出「${topic.title}」相关结论的压力。本文聚焦「${ARTICLE_TOPICS[(idx + Number(topicNo)) % ARTICLE_TOPICS.length]}」这一关键问题，给出可复用的分析框架与执行清单。` },
+      { heading: '核心方法', body: `第一步：明确目标与边界；第二步：收集一手与二手数据；第三步：套用分析框架得出结论；第四步：评审并沉淀到知识库。每一步都配套了对应的模板与检查清单，可直接使用。` },
+      { heading: '实操步骤', body: `1. 对齐干系人预期；2. 按模板收集信息；3. 结构化输出结论；4. 邀请评审并修订；5. 归档到本专题下，形成可检索的知识资产。` },
+      { heading: '常见问题与避坑', body: `常见坑包括：数据口径不一致、样本偏差、过早下结论、缺少评审环节。建议每次分析后做一次复盘，并把结论回填到本文对应的模板里。` },
+    ],
+  }
+}
+
+// 生成某阶段的配套表单（mock），含可下载的真实模板文件
+export function getStageForms(stageNo) {
+  const stage = stages.find((s) => s.no === stageNo)
+  if (!stage || !stage.forms) return []
+  return stage.forms.map((title, i) => {
+    const fileName = REAL_TEMPLATES[title]
+    const base = {
+      id: `${stageNo}-f${i + 1}`,
+      title,
+      category: stage.title,
+      type: '清单',
+      updated: REL_TIME[i % REL_TIME.length],
+      view: 'forms',
+    }
+    if (fileName) {
+      return {
+        ...base,
+        fileName,
+        fileType: fileTypeOf(fileName),
+        filePath: `/assets/templates/${fileName}`,
+        downloadable: true,
+      }
+    }
+    return base
+  })
 }
 
 // 79 个表单（按业务分类分组），有真实模板文件的才可下载

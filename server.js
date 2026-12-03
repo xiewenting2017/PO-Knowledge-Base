@@ -10,11 +10,15 @@ const __dirname = path.dirname(__filename)
 const app = express()
 const PORT = 8787
 const TEMPLATES_DIR = path.join(__dirname, 'public', 'assets', 'templates')
+const IMAGES_DIR = path.join(__dirname, 'public', 'assets', 'images')
 const META_FILE = path.join(TEMPLATES_DIR, 'templates-meta.json')
 
-// 确保模板目录存在
+// 确保目录存在
 if (!fs.existsSync(TEMPLATES_DIR)) {
   fs.mkdirSync(TEMPLATES_DIR, { recursive: true })
+}
+if (!fs.existsSync(IMAGES_DIR)) {
+  fs.mkdirSync(IMAGES_DIR, { recursive: true })
 }
 
 // multer 解析 multipart filename 时按 latin1 解码，中文会变乱码（如 SWOTåææ£.docx）
@@ -99,6 +103,7 @@ app.use((req, res, next) => {
 
 app.use(express.json())
 app.use('/assets/templates', express.static(TEMPLATES_DIR))
+app.use('/assets/images', express.static(IMAGES_DIR))
 
 // 列出已有模板文件（含每个文件的所属分类元信息）
 app.get('/api/templates', (req, res) => {
@@ -147,6 +152,30 @@ app.post('/api/upload', upload.single('file'), (req, res) => {
     path: `/assets/templates/${encodeURIComponent(savedName)}`,
     size: req.file.size,
     category,
+  })
+})
+
+// 图片上传（正文封面图等）—— 存到 public/assets/images
+const imageUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, IMAGES_DIR),
+    filename: (req, file, cb) => {
+      // 用时间戳 + 随机串避免重名，保留原扩展名
+      const ext = (path.extname(file.originalname) || '.png').toLowerCase()
+      cb(null, `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`)
+    },
+  }),
+  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB
+  fileFilter: (req, file, cb) => {
+    const ok = /\.(png|jpe?g|gif|webp|svg)$/i.test(file.originalname)
+    cb(ok ? null : new Error('仅支持 .png / .jpg / .gif / .webp / .svg'), ok)
+  },
+})
+app.post('/api/upload-image', imageUpload.single('image'), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: '未收到图片' })
+  res.json({
+    url: `/assets/images/${req.file.filename}`,
+    size: req.file.size,
   })
 })
 

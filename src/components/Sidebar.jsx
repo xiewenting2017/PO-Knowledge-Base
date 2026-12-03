@@ -30,6 +30,65 @@ const iconMap = {
   clock: ClockIcon,
 }
 
+// ============ 输入对话框（替代不被支持的 window.prompt） ============
+function PromptDialog({ open, title, placeholder, onClose, onSubmit }) {
+  const [text, setText] = useState('')
+  const inputRef = useRef(null)
+
+  useEffect(() => {
+    if (open) {
+      setText('')
+      setTimeout(() => inputRef.current?.focus(), 0)
+    }
+  }, [open])
+
+  if (!open) return null
+
+  const submit = () => {
+    const name = text.trim()
+    if (!name) return
+    onSubmit?.(name)
+    onClose()
+  }
+
+  return (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/30 p-4" onClick={onClose}>
+      <div
+        className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <h3 className="text-sm font-semibold text-gray-900">{title}</h3>
+        <input
+          ref={inputRef}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') submit()
+            if (e.key === 'Escape') onClose()
+          }}
+          placeholder={placeholder}
+          className="mt-3 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+        />
+        <div className="mt-4 flex justify-end gap-2">
+          <button
+            onClick={onClose}
+            className="rounded-lg border border-gray-200 px-3 py-1.5 text-xs text-gray-600 transition hover:bg-gray-50"
+          >
+            取消
+          </button>
+          <button
+            onClick={submit}
+            disabled={!text.trim()}
+            className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            确定
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // 从 view 字符串解析出当前所属阶段
 function stageNoOfView(view) {
   if (view?.startsWith('stage:')) return view.split(':')[1]
@@ -51,6 +110,35 @@ function buildTree(nodes) {
   return roots.sort((a, b) => a.sort_order - b.sort_order)
 }
 
+// ============ 通用确认对话框（替代不被支持的 window.confirm） ============
+function ConfirmDialog({ open, tip, onClose, onConfirm }) {
+  if (!open) return null
+  return (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/30 p-4" onClick={onClose}>
+      <div
+        className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <p className="text-sm leading-relaxed text-gray-700">{tip}</p>
+        <div className="mt-4 flex justify-end gap-2">
+          <button
+            onClick={onClose}
+            className="rounded-lg border border-gray-200 px-3 py-1.5 text-xs text-gray-600 transition hover:bg-gray-50"
+          >
+            取消
+          </button>
+          <button
+            onClick={() => { onConfirm?.(); onClose() }}
+            className="rounded-lg bg-red-500 px-3 py-1.5 text-xs text-white transition hover:bg-red-600"
+          >
+            确认
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // ============ 单个树节点行（含 hover 菜单 / 内联编辑 / 拖拽） ============
 function TreeNodeRow({
   node,
@@ -66,6 +154,7 @@ function TreeNodeRow({
   const [editing, setEditing] = useState(null) // null | 'rename' | 'new-child' | 'new-sibling'
   const [editText, setEditText] = useState(node.name)
   const [dragOver, setDragOver] = useState(false)
+  const [confirmDeleteTip, setConfirmDeleteTip] = useState(null)
   const inputRef = useRef(null)
 
   const isActive = activeView === `node:${node.id}`
@@ -121,7 +210,11 @@ function TreeNodeRow({
     const tip = childCount > 0
       ? `确认删除「${node.name}」及其 ${childCount} 个子目录？删除后可在回收站恢复。`
       : `确认删除「${node.name}」？删除后可在回收站恢复。`
-    if (!window.confirm(tip)) return
+    setConfirmDeleteTip(tip)
+  }
+
+  // 真正执行软删除（由确认对话框触发）
+  const doSoftDelete = async () => {
     try {
       await softDeleteTreeNode(node.id)
       notify?.(`已删除「${node.name}」（已移入回收站）`)
@@ -304,6 +397,14 @@ function TreeNodeRow({
           ))}
         </ul>
       )}
+
+      {/* 删除确认对话框 */}
+      <ConfirmDialog
+        open={!!confirmDeleteTip}
+        tip={confirmDeleteTip || ''}
+        onClose={() => setConfirmDeleteTip(null)}
+        onConfirm={doSoftDelete}
+      />
     </li>
   )
 }
@@ -312,6 +413,7 @@ function TreeNodeRow({
 function RecycleBin({ onClose, notify, reloadTree }) {
   const [items, setItems] = useState([])
   const [loading, setLoading] = useState(false)
+  const [purgeTarget, setPurgeTarget] = useState(null)
 
   const load = async () => {
     setLoading(true)
@@ -364,12 +466,7 @@ function RecycleBin({ onClose, notify, reloadTree }) {
                     恢复
                   </button>
                   <button
-                    onClick={async () => {
-                      if (!window.confirm(`彻底删除「${n.name}」？不可恢复`)) return
-                      await purgeTreeNode(n.id)
-                      notify?.(`已彻底删除「${n.name}」`)
-                      load()
-                    }}
+                    onClick={() => setPurgeTarget(n)}
                     className="text-xs text-red-500 hover:underline"
                   >
                     彻底删除
@@ -380,6 +477,23 @@ function RecycleBin({ onClose, notify, reloadTree }) {
           )}
         </div>
       </div>
+
+      {/* 彻底删除确认对话框 */}
+      <ConfirmDialog
+        open={!!purgeTarget}
+        tip={purgeTarget ? `彻底删除「${purgeTarget.name}」？不可恢复` : ''}
+        onClose={() => setPurgeTarget(null)}
+        onConfirm={async () => {
+          if (!purgeTarget) return
+          try {
+            await purgeTreeNode(purgeTarget.id)
+            notify?.(`已彻底删除「${purgeTarget.name}」`)
+            load()
+          } catch (err) {
+            notify?.(`彻底删除失败：${err.message}`)
+          }
+        }}
+      />
     </div>
   )
 }
@@ -391,6 +505,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
   const [expandedTree, setExpandedTree] = useState(() => new Set())
   const [customNodes, setCustomNodes] = useState([])
   const [showRecycle, setShowRecycle] = useState(false)
+  const [showNewRoot, setShowNewRoot] = useState(false)
   const kw = search.trim().toLowerCase()
 
   const activeStageNo = stageNoOfView(activeView)
@@ -407,6 +522,18 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
   useEffect(() => {
     reloadTree()
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // 快捷键：按 / 聚焦搜索框
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === '/' && document.activeElement?.tagName !== 'INPUT') {
+        e.preventDefault()
+        document.getElementById('sidebar-search-input')?.focus()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
   }, [])
 
   const toggleSection = (title) => {
@@ -458,13 +585,14 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
         <div className="relative">
           <SearchIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
           <input
+            id="sidebar-search-input"
             type="text"
             value={search}
             onChange={(e) => onSearch(e.target.value)}
             placeholder="搜索全库 421 篇..."
             className="w-full rounded-lg border border-gray-200 bg-gray-50 py-2 pl-9 pr-9 text-sm text-gray-800 outline-none transition placeholder:text-gray-400 focus:border-blue-400 focus:bg-white focus:ring-2 focus:ring-blue-100"
           />
-          <kbd className="pointer-events-none absolute right-2.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded border border-gray-200 bg-white text-[11px] font-medium text-gray-400">
+          <kbd className="pointer-events-none absolute right-2.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded border border-gray-300 bg-gray-100 text-[11px] font-semibold text-gray-500">
             /
           </kbd>
         </div>
@@ -642,41 +770,9 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
             </button>
             {!collapsed.has('我的目录') && (
               <div>
-                {/* 新增顶级 + 回收站 */}
-                <div className="mb-1 flex items-center justify-between px-3">
-                  <button
-                    onClick={async () => {
-                      const name = window.prompt('请输入顶级目录名称')
-                      if (!name?.trim()) return
-                      try {
-                        await insertTreeNode({
-                          parent_id: null,
-                          name: name.trim(),
-                          node_type: 'dir',
-                          sort_order: 999,
-                        })
-                        notify?.(`已新增顶级目录「${name.trim()}」`)
-                        reloadTree()
-                      } catch (err) {
-                        notify?.(`新增失败：${err.message}`)
-                      }
-                    }}
-                    className="text-xs text-blue-600 hover:underline"
-                  >
-                    + 新增顶级
-                  </button>
-                  <button
-                    onClick={() => setShowRecycle(true)}
-                    className="flex items-center gap-1 text-xs text-gray-400 hover:text-gray-600"
-                  >
-                    <TrashIcon className="h-3 w-3" />
-                    回收站
-                  </button>
-                </div>
-
                 {treeRoots.length === 0 ? (
                   <div className="px-3 py-4 text-center text-xs text-gray-400">
-                    还没有自定义目录，点击「+ 新增顶级」
+                    还没有自定义目录，点击底部「+ 新增知识库」
                   </div>
                 ) : (
                   <ul className="space-y-0.5">
@@ -701,6 +797,26 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
         )}
       </nav>
 
+      {/* 底部固定：新增知识库 + 回收站 */}
+      <div className="border-t border-gray-200 px-4 pb-4 pt-4">
+        <button
+          onClick={() => setShowNewRoot(true)}
+          className="flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 py-2 text-sm font-medium text-white transition hover:bg-blue-700"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4">
+            <path d="M12 5v14M5 12h14" strokeLinecap="round" />
+          </svg>
+          新增知识库
+        </button>
+        <button
+          onClick={() => setShowRecycle(true)}
+          className="mt-2 flex w-full items-center justify-center gap-2 rounded-lg border border-gray-200 bg-white py-1.5 text-xs text-gray-500 transition hover:bg-gray-50 hover:text-gray-700"
+        >
+          <TrashIcon className="h-3.5 w-3.5" />
+          回收站
+        </button>
+      </div>
+
       {showRecycle && (
         <RecycleBin
           onClose={() => setShowRecycle(false)}
@@ -708,6 +824,28 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
           reloadTree={reloadTree}
         />
       )}
+
+      {/* 新增顶级目录输入对话框 */}
+      <PromptDialog
+        open={showNewRoot}
+        title="新增知识库"
+        placeholder="请输入顶级目录名称"
+        onClose={() => setShowNewRoot(false)}
+        onSubmit={async (name) => {
+          try {
+            await insertTreeNode({
+              parent_id: null,
+              name,
+              node_type: 'dir',
+              sort_order: 999,
+            })
+            notify?.(`已新增顶级目录「${name}」`)
+            reloadTree()
+          } catch (err) {
+            notify?.(`新增失败：${err.message}`)
+          }
+        }}
+      />
     </aside>
   )
 }

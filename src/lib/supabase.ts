@@ -438,3 +438,86 @@ export async function purgeTreeNode(id) {
   if (!supabase) return
   await supabase.from('kb_tree_nodes').delete().eq('id', id)
 }
+
+// ============ kb_articles（富文本文章） ============
+
+/** 按文章 id 拉取单条文章 */
+export async function fetchArticleById(id) {
+  if (!supabase) throw new Error(friendlyError(null, '加载失败'))
+  const { data, error } = await supabase
+    .from('kb_articles')
+    .select('*')
+    .eq('id', id)
+    .single()
+  if (error) throw new Error(friendlyError(error, '加载文章失败'))
+  return data
+}
+
+/** 按专题 id 拉取文章列表 */
+export async function fetchArticlesByTopic(topicId) {
+  if (!supabase) return []
+  let q = supabase
+    .from('kb_articles')
+    .select('id, title, summary, tags, word_count, updated_at')
+    .order('updated_at', { ascending: false })
+  if (topicId) q = q.eq('topic_id', topicId)
+  const { data, error } = await q
+  if (error) return []
+  return data || []
+}
+
+/** 新增文章 */
+export async function insertKbArticle(payload) {
+  if (!supabase) throw new Error(friendlyError(null, '保存失败'))
+  const { data, error } = await supabase
+    .from('kb_articles')
+    .insert({ ...payload, updated_at: new Date().toISOString() })
+    .select()
+    .single()
+  if (error) throw new Error(friendlyError(error, '新增文章失败'))
+  return data
+}
+
+/** 更新文章（标题 / 摘要 / 富文本 / 标签 / 字数） */
+export async function updateKbArticle(id, payload) {
+  if (!supabase) throw new Error(friendlyError(null, '保存失败'))
+  const { data, error } = await supabase
+    .from('kb_articles')
+    .update({ ...payload, updated_at: new Date().toISOString() })
+    .eq('id', id)
+    .select()
+    .single()
+  if (error) throw new Error(friendlyError(error, '更新文章失败'))
+  return data
+}
+
+/** 删除文章 */
+export async function deleteKbArticle(id) {
+  if (!supabase) throw new Error(friendlyError(null, '删除失败'))
+  const { error } = await supabase.from('kb_articles').delete().eq('id', id)
+  if (error) throw new Error(friendlyError(error, '删除文章失败'))
+}
+
+/** 工具：从 HTML 中提取纯文本并计算字数（中文按字符计，英文按词计取折中：字符数） */
+export function htmlToPlainText(html) {
+  if (!html) return ''
+  // 去掉 HTML 标签 + 解码常见实体
+  const text = html
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+/** 估算阅读时间：按 300 字/分钟 */
+export function estimateReadTime(wordCount) {
+  if (!wordCount || wordCount <= 0) return '1 分钟阅读'
+  const minutes = Math.max(1, Math.round(wordCount / 300))
+  return `${minutes} 分钟阅读`
+}

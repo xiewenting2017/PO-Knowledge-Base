@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import Sidebar from './components/Sidebar'
+import RichTextEditor from './components/RichTextEditor'
 import {
   ArrowRightIcon,
   ClockIcon,
@@ -45,6 +46,11 @@ import {
   insertKbEntry,
   updateKbEntry,
   deleteKbEntry,
+  fetchArticleById,
+  insertKbArticle,
+  updateKbArticle,
+  htmlToPlainText,
+  estimateReadTime,
 } from './lib/supabase'
 
 // ============ 小工具组件 ============
@@ -1069,34 +1075,138 @@ function TopicView({
 }
 
 // 正文详情页：点击正文条目后进入
-function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack }) {
-  const info = getStageTopic(stageNo, topicNo)
-  const [article, setArticle] = useState(null)
-  const [attachments, setAttachments] = useState([])
-  const [loading, setLoading] = useState(Boolean(articleId))
+// 通用可折叠卡片 wrapper（右侧边栏使用）
+function CollapsibleCard({ title, titleClass = 'text-gray-400', icon, defaultOpen = true, children }) {
+  const [open, setOpen] = useState(defaultOpen)
+  return (
+    <div className="rounded-2xl border border-gray-200 bg-white shadow-sm">
+      <button
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between px-5 py-4 text-left transition hover:bg-gray-50/60"
+      >
+        <div className="flex items-center gap-2">
+          {icon}
+          <span className={`text-xs font-bold uppercase tracking-wider ${titleClass}`}>
+            {title}
+          </span>
+        </div>
+        <ChevronDownIcon
+          className={`h-4 w-4 text-gray-400 transition-transform duration-200 ${
+            open ? '' : '-rotate-90'
+          }`}
+        />
+      </button>
+      <div
+        className={`overflow-hidden transition-all duration-200 ease-in-out ${
+          open ? 'max-h-[800px] opacity-100' : 'max-h-0 opacity-0'
+        }`}
+      >
+        <div className="px-5 pb-5 pt-1">{children}</div>
+      </div>
+    </div>
+  )
+}
 
-  // 若来自 Supabase 正文，按 id 拉取完整内容与附件
+// Mock 文章详情数据（先写死，后续可接 Supabase）
+const MOCK_ARTICLE = {
+  stageNo: '00',
+  stageTitle: '战略定位与规划',
+  topicNo: '01',
+  topicTitle: '产品定位与价值主张',
+  articleNo: '00.01',
+  title: '产品定位与价值主张',
+  summary: '本文聚焦 B 端 SaaS 产品在早期阶段的定位方法论，回答"为谁解决什么问题"这一核心命题，并给出一套可落地的价值主张推导框架与模板。',
+  isP0: true,
+  updatedAt: '2026-11-28',
+  wordCount: '3,420 字',
+  readTime: '12 分钟阅读',
+  reviewStatus: '已完成评审',
+  sections: [
+    {
+      heading: 'OVERVIEW',
+      title: '先说结论',
+      paragraphs: [
+        '在 B 端产品早期阶段，最容易出现的误区是"想要服务所有人"。一旦定位模糊，后续的功能优先级、销售话术、市场投放都会失去锚点，导致资源分散、增长停滞。',
+        '本文给出一套"问题—人群—差异化"的三层定位推导法，配合现成模板，帮助你在 1 周内产出一版可被评审、可对外宣讲的产品定位与价值主张文档。',
+      ],
+      callout: {
+        title: '核心判断',
+        body: 'B 端产品的价值主张不是"功能列表"，而是"客户买完之后能省下多少钱、多赚多少钱、少踩多少坑"。所有定位都应围绕可量化的业务价值展开。',
+      },
+    },
+    {
+      heading: '01 · DEFINE',
+      title: '定义问题与测算边界',
+      paragraphs: [
+        '在动笔写定位之前，先把要解决的问题定义清楚。常见的做法是从客户访谈记录、工单系统、销售反馈中提炼出高频痛点，并按"影响面 × 痛感强度 × 频次"三个维度打分排序。',
+        '同时需要明确测算边界：我们服务的是哪一个行业、哪一类规模的企业、哪一个角色的使用者。边界越清晰，后续的差异化对比越容易落地。',
+      ],
+      callout: null,
+    },
+  ],
+  toc: [
+    { id: 'overview', label: 'OVERVIEW · 先说结论' },
+    { id: 'define', label: '01 · DEFINE · 定义问题与测算边界' },
+    { id: 'differentiate', label: '02 · DIFFERENTIATE · 差异化对比' },
+    { id: 'template', label: '03 · TEMPLATE · 价值主张模板' },
+  ],
+  template: {
+    name: '产品定位画布.xlsx',
+    size: '12 KB',
+  },
+}
+
+function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, notify }) {
+  // 优先使用 Mock 数据（按需求要求先写死还原截图）
+  const detail = getArticleDetail(stageNo, topicNo, articleIdx)
+  const fallbackArticle = MOCK_ARTICLE
+
+  // 编辑模式状态
+  const [isEditing, setIsEditing] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [titleDraft, setTitleDraft] = useState(fallbackArticle.title)
+  const [summaryDraft, setSummaryDraft] = useState(fallbackArticle.summary)
+  const [contentDraft, setContentDraft] = useState(
+    fallbackArticle.sections
+      .map(
+        (sec) => `
+        <h2>${sec.heading === 'OVERVIEW' ? '先说结论' : sec.title}</h2>
+        ${sec.paragraphs.map((p) => `<p>${p}</p>`).join('')}
+        ${sec.callout ? `<blockquote><strong>${sec.callout.title}：</strong>${sec.callout.body}</blockquote>` : ''}
+      `
+      )
+      .join('')
+  )
+  // 已从数据库加载的真实文章 id（首次保存后再 update）
+  const [dbArticleId, setDbArticleId] = useState(articleId || null)
+  // 实时统计：字数 / 阅读时间
+  const [liveWordCount, setLiveWordCount] = useState(0)
+  const [liveReadTime, setLiveReadTime] = useState('')
+
+  // 计算字数与阅读时间（contentDraft 变化时实时更新）
   useEffect(() => {
-    if (!articleId) {
-      setArticle(null)
-      setAttachments([])
-      setLoading(false)
-      return
-    }
+    const plain = htmlToPlainText(contentDraft)
+    const wc = plain.length
+    setLiveWordCount(wc)
+    setLiveReadTime(estimateReadTime(wc))
+  }, [contentDraft])
+
+  // 页面加载时：如果 articleId 存在，从 kb_articles 拉取真实数据
+  useEffect(() => {
+    if (!articleId) return
     let cancelled = false
     setLoading(true)
     ;(async () => {
       try {
-        const rows = await fetchArticles(stageNo, topicNo)
-        const found = rows.find((r) => r.id === articleId)
-        if (cancelled) return
-        setArticle(found || null)
-        if (found) {
-          const atts = await fetchAttachments(found.id)
-          if (!cancelled) setAttachments(atts)
-        }
+        const row = await fetchArticleById(articleId)
+        if (cancelled || !row) return
+        setTitleDraft(row.title || '')
+        setSummaryDraft(row.summary || '')
+        setContentDraft(row.content || '')
+        setDbArticleId(row.id)
       } catch (err) {
-        if (!cancelled) setArticle(null)
+        if (!cancelled) notify?.(`加载文章失败：${err.message}`)
       } finally {
         if (!cancelled) setLoading(false)
       }
@@ -1104,178 +1214,258 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack }) {
     return () => {
       cancelled = true
     }
-  }, [articleId, stageNo, topicNo])
+  }, [articleId])
 
-  // 优先使用 Supabase 真实正文
-  if (articleId && loading) {
+  // 切换到编辑模式
+  const enterEdit = () => {
+    setIsEditing(true)
+  }
+
+  // 保存：update 到 kb_articles（首次则 insert）
+  const handleSave = async () => {
+    const title = titleDraft.trim()
+    if (!title) {
+      notify?.('标题不能为空')
+      return
+    }
+    const wordCount = htmlToPlainText(contentDraft).length
+    const payload = {
+      topic_id: `${stageNo}-${topicNo}`,
+      title,
+      summary: summaryDraft.trim(),
+      content: contentDraft,
+      tags: fallbackArticle.isP0 ? 'P0' : null,
+      word_count: wordCount,
+    }
+    setSaving(true)
+    try {
+      if (dbArticleId) {
+        await updateKbArticle(dbArticleId, payload)
+      } else {
+        const row = await insertKbArticle(payload)
+        setDbArticleId(row.id)
+      }
+      setIsEditing(false)
+      notify?.(`已保存文章「${title}」（${wordCount} 字）`)
+    } catch (err) {
+      notify?.(`保存失败：${err.message}`)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  // 加载中的骨架
+  if (loading) {
     return (
       <div className="mt-2 pb-4">
         <div className="rounded-xl border border-dashed border-gray-200 bg-white py-12 text-center text-sm text-gray-400">
-          正在加载正文…
-        </div>
-      </div>
-    )
-  }
-
-  if (articleId && article) {
-    const updated = article.updated_at
-      ? new Date(article.updated_at).toLocaleDateString('zh-CN')
-      : '今天'
-    return (
-      <div key={`custom-${article.id}`} className="mt-2 pb-4">
-        <nav className="flex flex-wrap items-center gap-1.5 text-sm text-gray-400">
-          <button onClick={onBack} className="font-medium text-blue-600 transition hover:text-blue-700">知识库</button>
-          <span className="text-gray-300">/</span>
-          <button onClick={onBack} className="text-gray-500 transition hover:text-blue-600">
-            {info?.stage.no} {info?.stage.title}
-          </button>
-          <span className="text-gray-300">/</span>
-          <button onClick={onBack} className="text-gray-500 transition hover:text-blue-600">{info?.topic.title}</button>
-          <span className="text-gray-300">/</span>
-          <span className="font-medium text-gray-700">正文</span>
-        </nav>
-
-        <section className="mt-5 overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm">
-          <div className="border-b border-gray-100 bg-gradient-to-r from-blue-50 to-indigo-50 px-6 py-5">
-            <div className="text-[11px] font-medium uppercase tracking-wider text-blue-500">
-              {info?.stage.title} · {info?.topic.title}
-            </div>
-            <h1 className="mt-1.5 text-xl font-bold text-gray-900 md:text-2xl">{article.title}</h1>
-            {article.subtitle && (
-              <p className="mt-1 text-sm text-gray-500">{article.subtitle}</p>
-            )}
-            <div className="mt-2 flex items-center gap-3 text-xs text-gray-400">
-              <span className="rounded bg-green-50 px-2 py-0.5 text-green-600">我的正文</span>
-              <span>{updated}</span>
-            </div>
-          </div>
-          {article.image_url && (
-            <img src={article.image_url} alt={article.title} className="h-64 w-full object-cover" />
-          )}
-          {article.content && (
-            <div className="whitespace-pre-wrap px-6 py-5 text-sm leading-7 text-gray-600">
-              {article.content}
-            </div>
-          )}
-          {attachments.length > 0 && (
-            <div className="border-t border-gray-100 px-6 py-5">
-              <div className="mb-2 text-xs font-medium text-gray-500">附件（{attachments.length}）</div>
-              <ul className="space-y-1.5">
-                {attachments.map((att) => {
-                  const meta = FILE_TYPE_META[att.file_type]
-                  const TypeIcon = meta?.Icon || FileIcon
-                  return (
-                    <li
-                      key={att.id}
-                      className="flex items-center gap-2 rounded-lg border border-gray-100 bg-gray-50 px-3 py-2 text-xs text-gray-600"
-                    >
-                      <TypeIcon className={`h-4 w-4 shrink-0 ${meta?.iconClass || 'text-gray-400'}`} />
-                      <span className="min-w-0 flex-1 truncate">{att.file_name}</span>
-                      <a
-                        href={att.file_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-blue-600 hover:underline"
-                      >
-                        打开
-                      </a>
-                    </li>
-                  )
-                })}
-              </ul>
-            </div>
-          )}
-        </section>
-
-        <button onClick={onBack} className="mt-6 inline-flex items-center gap-1 text-sm text-gray-500 transition hover:text-blue-600">
-          <ArrowLeftIcon className="h-4 w-4" />
-          返回「{info?.topic.title}」
-        </button>
-      </div>
-    )
-  }
-
-  // mock 正文
-  const detail = getArticleDetail(stageNo, topicNo, articleIdx)
-  if (!detail) {
-    return (
-      <div className="mt-2">
-        <div className="rounded-xl border border-dashed border-gray-200 bg-white py-12 text-center text-sm text-gray-400">
-          正文不存在或已被移除
+          正在加载文章…
         </div>
       </div>
     )
   }
 
   return (
-    <div key={`${stageNo}-${topicNo}-${articleIdx}`} className="mt-2 pb-4">
+    <div className="mt-2 pb-4">
       {/* 面包屑 */}
       <nav className="flex flex-wrap items-center gap-1.5 text-sm text-gray-400">
         <button onClick={onBack} className="font-medium text-blue-600 transition hover:text-blue-700">
           知识库
         </button>
         <span className="text-gray-300">/</span>
-        <button
-          onClick={onBack}
-          className="text-gray-500 transition hover:text-blue-600"
-        >
-          {detail.stageNo} {detail.stageTitle}
-        </button>
+        <span className="text-gray-500">{fallbackArticle.stageNo} {fallbackArticle.stageTitle}</span>
         <span className="text-gray-300">/</span>
-        <button
-          onClick={onBack}
-          className="text-gray-500 transition hover:text-blue-600"
-        >
-          {detail.topicTitle}
-        </button>
+        <span className="text-gray-500">{fallbackArticle.topicTitle}</span>
         <span className="text-gray-300">/</span>
-        <span className="font-medium text-gray-700">正文</span>
+        <span className="font-medium text-gray-700">{fallbackArticle.articleNo}</span>
       </nav>
 
-      {/* 文章头部 */}
-      <section className="mt-5 overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm">
-        <div className="border-b border-gray-100 bg-gradient-to-r from-blue-50 to-indigo-50 px-6 py-5">
-          <div className="text-[11px] font-medium uppercase tracking-wider text-blue-500">
-            {detail.stageTitle} · {detail.topicTitle}
-          </div>
-          <h1 className="mt-1.5 text-xl font-bold text-gray-900 md:text-2xl">{detail.title}</h1>
-          <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-gray-400">
-            <span className="rounded bg-white/70 px-2 py-0.5 text-blue-600">正文</span>
-            <span>{detail.updated}</span>
-            <span>{detail.readTime}</span>
-          </div>
-        </div>
-
-        {/* 摘要 */}
-        <div className="px-6 py-5">
-          <div className="rounded-xl border-l-4 border-blue-500 bg-blue-50/60 px-4 py-3">
-            <div className="text-sm leading-relaxed text-gray-600">{detail.summary}</div>
-          </div>
-        </div>
-      </section>
-
-      {/* 正文章节 */}
-      <section className="mt-4 space-y-4">
-        {detail.sections.map((sec, i) => (
-          <div key={i} className="rounded-2xl border border-gray-200 bg-white px-6 py-5 shadow-sm">
-            <h3 className="flex items-center gap-2 text-base font-semibold text-gray-900">
-              <span className="flex h-6 w-6 items-center justify-center rounded-md bg-blue-50 text-xs font-bold tabular-nums text-blue-600">
-                {i + 1}
+      {/* 头部信息区 */}
+      <section className="mt-5">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            {fallbackArticle.isP0 && (
+              <span className="rounded bg-red-50 px-2 py-0.5 text-xs font-bold text-red-600 ring-1 ring-red-200">
+                P0
               </span>
-              {sec.heading}
-            </h3>
-            <p className="mt-3 text-sm leading-7 text-gray-600">{sec.body}</p>
+            )}
+            <span className="text-xs font-medium tabular-nums text-gray-400">{fallbackArticle.articleNo}</span>
           </div>
-        ))}
+          {/* 编辑 / 保存 按钮组 */}
+          <div className="flex items-center gap-2">
+            {isEditing ? (
+              <>
+                <button
+                  onClick={() => setIsEditing(false)}
+                  className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-600 transition hover:bg-gray-50"
+                >
+                  取消
+                </button>
+                <button
+                  onClick={handleSave}
+                  disabled={saving}
+                  className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {saving ? '保存中…' : '保存'}
+                </button>
+              </>
+            ) : (
+              <button
+                onClick={enterEdit}
+                className="flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-600 shadow-sm transition hover:bg-blue-100"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-3.5 w-3.5">
+                  <path d="M12 20h9M16.5 3.5a2.121 2.121 0 013 3L7 19l-4 1 1-4L16.5 3.5z" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+                编辑
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* 标题（编辑模式可改） */}
+        {isEditing ? (
+          <input
+            type="text"
+            value={titleDraft}
+            onChange={(e) => setTitleDraft(e.target.value)}
+            className="mt-3 w-full border-b-2 border-blue-200 bg-transparent text-3xl font-bold leading-tight text-gray-900 outline-none focus:border-blue-500 md:text-4xl"
+          />
+        ) : (
+          <h1 className="mt-3 text-3xl font-bold leading-tight text-gray-900 md:text-4xl">
+            {titleDraft || fallbackArticle.title}
+          </h1>
+        )}
+
+        {/* 摘要（编辑模式可改） */}
+        {isEditing ? (
+          <textarea
+            value={summaryDraft}
+            onChange={(e) => setSummaryDraft(e.target.value)}
+            rows={3}
+            className="mt-4 w-full max-w-3xl rounded-lg border border-gray-200 px-3 py-2 text-base leading-relaxed text-gray-500 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+            placeholder="输入文章摘要…"
+          />
+        ) : (
+          <p className="mt-4 max-w-3xl text-base leading-relaxed text-gray-500">
+            {summaryDraft || fallbackArticle.summary}
+          </p>
+        )}
+
+        <div className="mt-5 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-gray-400">
+          <span>最近更新：{fallbackArticle.updatedAt}</span>
+          <span>{liveWordCount > 0 ? `${liveWordCount.toLocaleString()} 字` : fallbackArticle.wordCount}</span>
+          <span>{liveReadTime || fallbackArticle.readTime}</span>
+          <span className="flex items-center gap-1">
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
+            {fallbackArticle.reviewStatus}
+          </span>
+        </div>
       </section>
+
+      {/* 双栏布局 */}
+      <div className="mt-8 grid grid-cols-1 gap-6 lg:grid-cols-[1fr_280px]">
+        {/* 左侧正文区（查看模式 / 编辑模式 切换） */}
+        <div className="min-w-0 space-y-5">
+          {isEditing ? (
+            <RichTextEditor
+              content={contentDraft}
+              onChange={(html) => setContentDraft(html)}
+              placeholder="在这里开始写作：支持标题、加粗、引用块、列表、代码块等格式…"
+            />
+          ) : (
+            fallbackArticle.sections.map((sec, idx) => (
+              <section
+                key={idx}
+                className="rounded-2xl border border-gray-200 bg-white px-7 py-6 shadow-sm"
+              >
+                {/* 小标题（OVERVIEW / 01 · DEFINE） */}
+                <div className="text-[11px] font-bold uppercase tracking-[0.15em] text-gray-400">
+                  {sec.heading}
+                </div>
+                {/* 大标题 */}
+                <h2 className="mt-2 text-xl font-bold text-gray-900">
+                  {sec.title}
+                </h2>
+                {/* 段落 */}
+                <div className="mt-4 space-y-3">
+                  {sec.paragraphs.map((p, i) => (
+                    <p key={i} className="text-sm leading-7 text-gray-600">
+                      {p}
+                    </p>
+                  ))}
+                </div>
+                {/* 核心判断引用块（蓝色左边框） */}
+                {sec.callout && (
+                  <blockquote className="mt-5 rounded-r-xl border-l-4 border-blue-500 bg-blue-50/50 px-5 py-4">
+                    <div className="text-xs font-bold uppercase tracking-wider text-blue-600">
+                      {sec.callout.title}
+                    </div>
+                    <p className="mt-2 text-sm font-semibold leading-relaxed text-gray-800">
+                      {sec.callout.body}
+                    </p>
+                  </blockquote>
+                )}
+              </section>
+            ))
+          )}
+        </div>
+
+        {/* 右侧边栏 */}
+        <aside className="min-w-0 space-y-5 lg:sticky lg:top-6 lg:self-start">
+          {/* 本文目录（可折叠） */}
+          <CollapsibleCard title="本文目录" titleClass="text-gray-400">
+            <ul className="space-y-2">
+              {fallbackArticle.toc.map((item) => (
+                <li key={item.id}>
+                  <a
+                    href={`#${item.id}`}
+                    className="block rounded-lg border-l-2 border-transparent px-2 py-1.5 text-xs text-gray-500 transition hover:border-blue-400 hover:bg-blue-50/50 hover:text-blue-600"
+                  >
+                    {item.label}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </CollapsibleCard>
+
+          {/* 配套模板（可折叠） */}
+          <CollapsibleCard
+            title="配套模板"
+            titleClass="text-blue-500"
+            icon={
+              <span className="flex h-5 w-5 items-center justify-center rounded bg-emerald-100">
+                <ExcelFileIcon className="h-3 w-3 text-emerald-600" />
+              </span>
+            }
+          >
+            <div className="flex items-center gap-3">
+              <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-emerald-100">
+                <ExcelFileIcon className="h-5 w-5 text-emerald-600" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-semibold text-gray-800">{fallbackArticle.template.name}</div>
+                <div className="text-xs text-gray-400">{fallbackArticle.template.size}</div>
+              </div>
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-gray-500">
+              配套本文章节使用的可编辑模板，填写后可直接导出为评审文档。
+            </p>
+            <button className="mt-4 flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-blue-700">
+              <DownloadIcon className="h-4 w-4" />
+              下载 Excel
+            </button>
+          </CollapsibleCard>
+        </aside>
+      </div>
 
       {/* 返回专题 */}
       <button
         onClick={onBack}
-        className="mt-6 inline-flex items-center gap-1 text-sm text-gray-500 transition hover:text-blue-600"
+        className="mt-8 inline-flex items-center gap-1 text-sm text-gray-500 transition hover:text-blue-600"
       >
         <ArrowLeftIcon className="h-4 w-4" />
-        返回「{detail.topicTitle}」
+        返回「{fallbackArticle.topicTitle}」
       </button>
     </div>
   )
@@ -1616,6 +1806,416 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onAddForm, onDelet
   )
 }
 
+// ============ 自定义节点详情页（node:xxx） ============
+// Mock 专题目录数据（4 个对象）
+const NODE_TOPICS_MOCK = [
+  { id: 't1', title: '产品定位与价值主张', count: 4, status: '已完成评审' },
+  { id: 't2', title: '产品路线图 Roadmap', count: 4, status: '已完成评审' },
+  { id: 't3', title: '商业模式与定价', count: 3, status: '草稿中' },
+  { id: 't4', title: '北极星指标体系', count: 2, status: '待补充' },
+]
+
+function NodeDetailView({ nodeId, onOverview, onNavigate, notify }) {
+  // 从 fetchTreeNodes 中找到当前节点，提取 title / no / desc
+  const [node, setNode] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [uploadModalOpen, setUploadModalOpen] = useState(false)
+  const [uploadResourceName, setUploadResourceName] = useState('')
+  const [uploadFile, setUploadFile] = useState(null)
+  const fileRef = useRef(null)
+  const [uploadedResources, setUploadedResources] = useState([])
+
+  // 专题目录列表（初始化为 Mock 数据，可通过「新增专题」追加）
+  const [topics, setTopics] = useState(NODE_TOPICS_MOCK)
+
+  // 「新增专题」弹窗状态
+  const [topicModalOpen, setTopicModalOpen] = useState(false)
+  const [newTopicTitle, setNewTopicTitle] = useState('')
+  const [newTopicCount, setNewTopicCount] = useState('1')
+  const [newTopicStatus, setNewTopicStatus] = useState('待补充')
+  const newTopicTitleRef = useRef(null)
+
+  // 弹窗打开时自动聚焦专题名称输入框
+  useEffect(() => {
+    if (topicModalOpen) {
+      setNewTopicTitle('')
+      setNewTopicCount('1')
+      setNewTopicStatus('待补充')
+      setTimeout(() => newTopicTitleRef.current?.focus(), 0)
+    }
+  }, [topicModalOpen])
+
+  // 提交「新增专题」
+  const handleTopicSubmit = () => {
+    const title = newTopicTitle.trim()
+    if (!title) {
+      notify?.('请输入专题名称')
+      return
+    }
+    const count = Math.max(0, parseInt(newTopicCount, 10) || 0)
+    const newTopic = {
+      id: `t-${Date.now()}`,
+      title,
+      count,
+      status: newTopicStatus,
+    }
+    setTopics((prev) => [...prev, newTopic])
+    setTopicModalOpen(false)
+    notify?.(`已新增专题「${title}」`)
+  }
+
+  // 根据 nodeId 拉取节点信息（mock：根据 ID 生成标题和编号）
+  useEffect(() => {
+    setLoading(true)
+    // 模拟数据获取：实际项目中可替换为 fetchTreeNodes().then(nodes => ...)
+    const mockNodeMap = {
+      '00': { id: '00', name: '战略定位与规划', no: '00', desc: '产品定位、路线图、商业模式与北极星指标的顶层规划' },
+      '01': { id: '01', name: '市场分析与需求获取', no: '01', desc: '市场规模、客户研究与竞品替代方案的输入沉淀' },
+      '02': { id: '02', name: '需求管理与定义', no: '02', desc: '需求收集、澄清拆解、优先级评估与 PRD 撰写' },
+    }
+    // 如果 nodeId 是 UUID，使用默认模拟
+    const fallbackNode = {
+      id: nodeId,
+      name: '自定义知识库目录',
+      no: '00',
+      desc: '自定义节点的顶层描述信息，可在右侧进行内容管理',
+    }
+    setTimeout(() => {
+      setNode(mockNodeMap[nodeId] || fallbackNode)
+      setLoading(false)
+    }, 100)
+  }, [nodeId])
+
+  // 点击专题目录卡片 → Toast 提示
+  const handleTopicClick = (topic) => {
+    notify?.(`即将进入：${topic.title} 详情页`)
+  }
+
+  // 上传 Modal：选择文件
+  const handleFileChange = (e) => {
+    const f = e.target.files?.[0]
+    if (f) setUploadFile(f)
+    e.target.value = ''
+  }
+
+  // 上传 Modal：提交
+  const handleUploadSubmit = () => {
+    if (!uploadFile || !uploadResourceName.trim()) return
+    const newResource = {
+      id: Date.now(),
+      name: uploadResourceName.trim(),
+      fileName: uploadFile.name,
+      fileType: fileTypeFromName(uploadFile.name),
+      size: `${(uploadFile.size / 1024).toFixed(1)} KB`,
+    }
+    setUploadedResources((prev) => [newResource, ...prev])
+    notify?.(`已上传：${newResource.name}`)
+    setUploadModalOpen(false)
+    setUploadResourceName('')
+    setUploadFile(null)
+  }
+
+  if (loading) {
+    return (
+      <div className="mt-2 pb-4">
+        <div className="py-12 text-center text-sm text-gray-400">正在加载节点详情…</div>
+      </div>
+    )
+  }
+
+  if (!node) {
+    return (
+      <div className="mt-2 pb-4">
+        <div className="py-12 text-center text-sm text-gray-400">未找到该节点</div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="mt-2 pb-4">
+      {/* 面包屑导航 */}
+      <nav className="flex items-center gap-1.5 text-sm text-gray-400">
+        <button
+          onClick={onOverview}
+          className="font-medium text-blue-600 transition hover:text-blue-700"
+        >
+          知识库
+        </button>
+        <span className="text-gray-300">/</span>
+        <span className="text-gray-500">{node.name}</span>
+      </nav>
+
+      {/* 节点 Hero 横幅 */}
+      <section className="relative mt-5 overflow-hidden rounded-2xl bg-gradient-to-r from-blue-50 via-indigo-50 to-blue-50 px-6 py-7">
+        <div className="flex items-center gap-4">
+          <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-lg font-bold tabular-nums text-white shadow-md">
+            {node.no}
+          </span>
+          <div className="min-w-0">
+            <div className="text-[11px] font-medium uppercase tracking-wider text-blue-500">
+              节点知识库
+            </div>
+            <h2 className="mt-1 text-2xl font-bold text-gray-900">{node.name}</h2>
+            <p className="mt-1 text-sm text-gray-500">{node.desc}</p>
+          </div>
+        </div>
+      </section>
+
+      {/* 专题目录：循环渲染 topics 数组，右侧带「新增专题」按钮 */}
+      <section className="mt-6">
+        <div className="flex items-end justify-between">
+          <div>
+            <h3 className="text-base font-semibold text-gray-900">专题目录</h3>
+            <p className="mt-1 text-xs text-gray-400">选择一个专题，查看对应知识内容</p>
+          </div>
+          <button
+            onClick={() => setTopicModalOpen(true)}
+            className="flex shrink-0 items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-600 shadow-sm transition hover:bg-blue-100 hover:text-blue-700"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-3.5 w-3.5">
+              <path d="M12 5v14M5 12h14" strokeLinecap="round" />
+            </svg>
+            新增专题
+          </button>
+        </div>
+        <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
+          {topics.map((topic) => (
+            <button
+              key={topic.id}
+              onClick={() => handleTopicClick(topic)}
+              className="group flex items-center gap-3 rounded-xl border border-gray-200 bg-white px-5 py-4 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-blue-200 hover:shadow-md"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-semibold text-gray-800">{topic.title}</div>
+                <div className="mt-0.5 flex items-center gap-2 text-xs text-gray-400">
+                  <span>{topic.count} 篇正文</span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      topic.status === '已完成评审'
+                        ? 'bg-emerald-50 text-emerald-600'
+                        : topic.status === '草稿中'
+                          ? 'bg-amber-50 text-amber-600'
+                          : 'bg-gray-100 text-gray-500'
+                    }`}
+                  >
+                    {topic.status}
+                  </span>
+                </div>
+              </div>
+              <ArrowRightIcon className="h-4 w-4 shrink-0 text-gray-300 transition group-hover:translate-x-0.5 group-hover:text-blue-500" />
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* 配套资源 */}
+      <section className="mt-6 rounded-xl border border-blue-100 bg-blue-50/60 p-5">
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="text-[11px] font-medium text-blue-500">配套资源</div>
+            <div className="mt-0.5 text-sm font-semibold text-gray-800">
+              {uploadedResources.length} 个可直接使用的模板与清单
+            </div>
+          </div>
+          <button
+            onClick={() => setUploadModalOpen(true)}
+            className="shrink-0 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white shadow-sm transition hover:bg-blue-700"
+          >
+            + 上传到本阶段
+          </button>
+        </div>
+
+        {/* 资源列表 / 空状态 */}
+        <div className="mt-3 space-y-2">
+          {uploadedResources.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-gray-200 bg-white py-8 text-center text-sm text-gray-400">
+              本阶段暂无可下载的模板，点击右上角「上传到本阶段」添加
+            </div>
+          ) : (
+            uploadedResources.map((r) => (
+              <div
+                key={r.id}
+                className="flex items-center gap-3 rounded-lg border border-gray-200 bg-white px-4 py-2.5 shadow-sm"
+              >
+                {(() => {
+                  const meta = FILE_TYPE_META[r.fileType]
+                  const TypeIcon = meta?.Icon || FileIcon
+                  return <TypeIcon className={`h-4 w-4 shrink-0 ${meta?.iconClass || 'text-gray-300'}`} />
+                })()}
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-sm font-medium text-gray-800">{r.name}</div>
+                  <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-gray-400">
+                    <span className="truncate">{r.fileName}</span>
+                    <span>{r.size}</span>
+                  </div>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </section>
+
+      {/* 上传 Modal */}
+      {uploadModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          onClick={() => setUploadModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl bg-white p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-semibold text-gray-900">上传资源到本阶段</h3>
+
+            {/* 资源名称输入 */}
+            <div className="mt-4">
+              <label className="text-xs font-medium text-gray-600">资源名称</label>
+              <input
+                type="text"
+                value={uploadResourceName}
+                onChange={(e) => setUploadResourceName(e.target.value)}
+                placeholder="请输入资源名称"
+                className="mt-1.5 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+              />
+            </div>
+
+            {/* 选择文件 */}
+            <div className="mt-4">
+              <label className="text-xs font-medium text-gray-600">上传文件</label>
+              <input
+                ref={fileRef}
+                type="file"
+                accept=".docx,.xlsx,.md"
+                className="hidden"
+                onChange={handleFileChange}
+              />
+              {uploadFile ? (
+                <div className="mt-1.5 flex items-center gap-2 rounded-lg border border-blue-100 bg-blue-50 px-3 py-2">
+                  <FileIcon className="h-4 w-4 text-blue-500" />
+                  <span className="flex-1 truncate text-sm text-gray-800">{uploadFile.name}</span>
+                  <button
+                    onClick={() => setUploadFile(null)}
+                    className="text-xs text-gray-400 hover:text-gray-600"
+                  >
+                    ✕
+                  </button>
+                </div>
+              ) : (
+                <button
+                  onClick={() => fileRef.current?.click()}
+                  className="mt-1.5 flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-blue-200 bg-blue-50/50 px-4 py-4 text-sm text-gray-500 transition hover:border-blue-300 hover:text-blue-600"
+                >
+                  <UploadIcon className="h-4 w-4" />
+                  点击选择文件（.docx / .xlsx / .md）
+                </button>
+              )}
+            </div>
+
+            {/* 操作按钮 */}
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                onClick={() => {
+                  setUploadModalOpen(false)
+                  setUploadResourceName('')
+                  setUploadFile(null)
+                }}
+                className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
+              >
+                取消
+              </button>
+              <button
+                onClick={handleUploadSubmit}
+                disabled={!uploadFile || !uploadResourceName.trim()}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                确认上传
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 新增专题 Modal */}
+      {topicModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          onClick={() => setTopicModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl bg-white p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-semibold text-gray-900">新增专题</h3>
+            <p className="mt-1 text-xs text-gray-400">在当前节点下创建一个新的专题</p>
+
+            {/* 专题名称 */}
+            <div className="mt-4">
+              <label className="text-xs font-medium text-gray-600">
+                专题名称 <span className="text-red-500">*</span>
+              </label>
+              <input
+                ref={newTopicTitleRef}
+                type="text"
+                value={newTopicTitle}
+                onChange={(e) => setNewTopicTitle(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleTopicSubmit()
+                  if (e.key === 'Escape') setTopicModalOpen(false)
+                }}
+                placeholder="例如：客户成功与交付"
+                className="mt-1.5 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+              />
+            </div>
+
+            {/* 篇数 + 状态（同一行） */}
+            <div className="mt-4 grid grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs font-medium text-gray-600">篇正文数量</label>
+                <input
+                  type="number"
+                  min="0"
+                  value={newTopicCount}
+                  onChange={(e) => setNewTopicCount(e.target.value)}
+                  className="mt-1.5 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-gray-600">初始状态</label>
+                <select
+                  value={newTopicStatus}
+                  onChange={(e) => setNewTopicStatus(e.target.value)}
+                  className="mt-1.5 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                >
+                  <option value="待补充">待补充</option>
+                  <option value="草稿中">草稿中</option>
+                  <option value="已完成评审">已完成评审</option>
+                </select>
+              </div>
+            </div>
+
+            {/* 操作按钮 */}
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                onClick={() => setTopicModalOpen(false)}
+                className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
+              >
+                取消
+              </button>
+              <button
+                onClick={handleTopicSubmit}
+                disabled={!newTopicTitle.trim()}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                确认新增
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function SimpleListView({ title, desc, entries, onOverview, onNavigate, badge }) {
   return (
     <div className="mt-2 pb-4">
@@ -1902,6 +2502,9 @@ function titleFor(view) {
     const no = view.split(':')[1]
     return stages.find((s) => s.no === no)?.title || '总览'
   }
+  if (view.startsWith('node:')) {
+    return '自定义知识库'
+  }
   return '总览'
 }
 
@@ -1993,12 +2596,11 @@ export default function App() {
       )
     if (view.startsWith('node:'))
       return (
-        <SimpleListView
-          title="自定义目录"
-          desc="从左侧「我的目录」进入的自定义节点，后续可在此挂载内容。"
-          entries={[]}
+        <NodeDetailView
+          nodeId={view.split(':')[1]}
           onOverview={goOverview}
           onNavigate={navigate}
+          notify={setAppToast}
         />
       )
     if (view === 'forms')
@@ -2075,6 +2677,7 @@ export default function App() {
           articleIdx={idxOrCustom}
           articleId={articleId}
           onBack={() => navigate(`topic:${stageNo}:${topicNo}`)}
+          notify={setAppToast}
         />
       )
     }

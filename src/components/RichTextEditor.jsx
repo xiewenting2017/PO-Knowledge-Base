@@ -1,6 +1,14 @@
+import { useEffect, useRef, useState } from 'react'
 import { useEditor, EditorContent } from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
 import Placeholder from '@tiptap/extension-placeholder'
+import Link from '@tiptap/extension-link'
+import Image from '@tiptap/extension-image'
+import { TextStyle, FontSize } from '@tiptap/extension-text-style'
+import { uploadFile } from '../lib/supabase'
+
+// 字号选项（px）
+const FONT_SIZES = [12, 13, 14, 16, 18, 20, 24, 28, 32, 36, 48]
 
 // 工具栏按钮样式
 const btnClass = (active) =>
@@ -12,16 +20,35 @@ const btnClass = (active) =>
 
 // 富文本编辑器（TipTap 封装）
 export default function RichTextEditor({ content, onChange, placeholder = '开始写作…' }) {
+  // 字号下拉当前显示值
+  const [currentSize, setCurrentSize] = useState('')
+  // 图片上传 loading 状态
+  const [uploading, setUploading] = useState(false)
+  // 隐藏的 file input（多图选择）
+  const fileInputRef = useRef(null)
+
   const editor = useEditor({
     extensions: [
       StarterKit.configure({
-        // 禁用默认的 placeholder 行为，使用我们的扩展
         placeholder: false,
       }),
       Placeholder.configure({
         placeholder,
         emptyEditorClass: 'is-editor-empty text-gray-400',
       }),
+      Link.configure({
+        openOnClick: false,
+        HTMLAttributes: {
+          class: 'text-blue-600 underline underline-offset-2',
+        },
+      }),
+      Image.configure({
+        HTMLAttributes: {
+          class: 'rounded-lg max-w-full my-3',
+        },
+      }),
+      TextStyle,
+      FontSize,
     ],
     content: content || '',
     onUpdate: ({ editor }) => {
@@ -29,12 +56,106 @@ export default function RichTextEditor({ content, onChange, placeholder = '开�
     },
   })
 
+  // 选区变化时同步下拉框显示当前字号
+  useEffect(() => {
+    if (!editor) return
+    const updateSize = () => {
+      const attrs = editor.getAttributes('textStyle')
+      // 官方 FontSize 存的是 '16px'，解析成纯数字方便下拉匹配
+      const raw = attrs.fontSize || ''
+      setCurrentSize(raw.replace('px', ''))
+    }
+    editor.on('selectionUpdate', updateSize)
+    editor.on('transaction', updateSize)
+    return () => {
+      editor.off('selectionUpdate', updateSize)
+      editor.off('transaction', updateSize)
+    }
+  }, [editor])
+
   if (!editor) return null
+
+  // 插入链接
+  const handleLink = () => {
+    const url = window.prompt('输入链接地址：', 'https://')
+    if (url) {
+      editor.chain().focus().setLink({ href: url }).run()
+    }
+  }
+
+  // 上传图片：触发隐藏的 file input（支持多选）
+  const handleImageClick = () => {
+    fileInputRef.current?.click()
+  }
+
+  // 真正处理选中的文件：并行上传到 Supabase Storage，然后按顺序插入编辑器
+  const handleImageFiles = async (e) => {
+    const files = Array.from(e.target.files || [])
+    // 清掉 input 的 value，否则选同一组文件不会再触发 onChange
+    e.target.value = ''
+    if (!files.length) return
+
+    setUploading(true)
+    try {
+      // 并行上传，保持原始顺序（Promise.all 按数组顺序 resolve）
+      const uploads = files.map(async (file) => {
+        const ext = (file.name.split('.').pop() || 'png').toLowerCase()
+        const rand = Math.random().toString(36).slice(2, 8)
+        const safePath = `images/${Date.now()}-${rand}.${ext}`
+        const { url } = await uploadFile(safePath, file)
+        return url
+      })
+      const urls = await Promise.all(uploads)
+
+      // 把所有图片一次性插到光标处，每张图之间换行（<p></p> 作为分隔）
+      const chain = editor.chain().focus()
+      urls.forEach((url, idx) => {
+        chain.setImage({ src: url })
+        // 最后一张之后不再加空段落，避免末尾多个空行
+        if (idx < urls.length - 1) {
+          chain.insertContent('<p></p>')
+        }
+      })
+      chain.run()
+    } catch (err) {
+      console.error('[图片上传失败]', err)
+      window.alert(`图片上传失败：${err?.message || err}`)
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  // 选择字号：传空串则清除自定义字号（回到正文默认 14px）
+  const handleFontSizeChange = (e) => {
+    const v = e.target.value
+    if (!v) {
+      editor.chain().focus().unsetFontSize().run()
+    } else {
+      editor.chain().focus().setFontSize(`${v}px`).run()
+    }
+    setCurrentSize(v)
+  }
 
   return (
     <div className="rounded-xl border border-gray-200 bg-white shadow-sm">
       {/* 工具栏 */}
       <div className="flex flex-wrap items-center gap-0.5 border-b border-gray-100 bg-gray-50/50 px-3 py-2">
+        {/* 字号下拉 */}
+        <select
+          value={currentSize}
+          onChange={handleFontSizeChange}
+          className="h-8 rounded-md border border-gray-200 bg-white px-1.5 text-xs text-gray-700 outline-none hover:bg-gray-100 focus:border-blue-400"
+          title="字号"
+        >
+          <option value="">正文</option>
+          {FONT_SIZES.map((s) => (
+            <option key={s} value={s}>
+              {s}px
+            </option>
+          ))}
+        </select>
+        <div className="mx-1 h-5 w-px bg-gray-200" />
+
         <button
           type="button"
           onClick={() => editor.chain().focus().toggleBold().run()}
@@ -110,6 +231,33 @@ export default function RichTextEditor({ content, onChange, placeholder = '开�
         >
           &lt;/&gt; 代码
         </button>
+        <div className="mx-1 h-5 w-px bg-gray-200" />
+        <button
+          type="button"
+          onClick={handleLink}
+          className={btnClass(editor.isActive('link'))}
+          title="插入链接"
+        >
+          🔗 链接
+        </button>
+        <button
+          type="button"
+          onClick={handleImageClick}
+          disabled={uploading}
+          className={`${btnClass(false)} disabled:cursor-not-allowed disabled:opacity-50`}
+          title="插入图片（可多选）"
+        >
+          {uploading ? '上传中…' : '🖼 图片'}
+        </button>
+        {/* 隐藏的多图 file input */}
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          className="hidden"
+          onChange={handleImageFiles}
+        />
         <div className="mx-1 h-5 w-px bg-gray-200" />
         <button
           type="button"

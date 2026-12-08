@@ -104,17 +104,6 @@ export const navSections = [
     ],
   },
   {
-    title: '知识库目录',
-    items: [
-      ...stages.map((s) => ({
-        label: `${s.no} ${s.title}`,
-        count: s.articles,
-        icon: 'folder',
-        view: `stage:${s.no}`,
-      })),
-    ],
-  },
-  {
     title: '知识库管理',
     items: [
       { label: '元信息与规范', count: 0, icon: 'layers', view: 'meta' },
@@ -139,8 +128,6 @@ const ARTICLE_TOPICS = [
   '落地执行与复盘机制',
 ]
 
-const FORM_TYPES = ['清单', '模板', '框架', '速查表']
-
 // 真实模板文件（位于 public/assets/templates/），清单标题 → 真实文件名
 const REAL_TEMPLATES = {
   市场规模测算表: '市场规模测算表.xlsx',
@@ -154,40 +141,6 @@ const REAL_TEMPLATES = {
 function fileTypeOf(fileName) {
   const ext = fileName.split('.').pop().toLowerCase()
   return ['docx', 'xlsx', 'md'].includes(ext) ? ext : 'md'
-}
-
-const FORM_POOLS = {
-  市场与战略类: [
-    '市场调研计划清单', '竞品分析报告模板', '波特五力分析框架', '市场规模测算表',
-    'SWOT 分析清单', '商业化战略模板', '市场进入策略框架', '行业趋势速查表',
-    'TAM/SAM/SOM 测算清单', '竞品功能对比模板', '商业模式画布框架', '目标客群速查表',
-    '定价策略评估清单', '市场进入时机模板', '战略一致性评估框架', '渠道策略速查表',
-  ],
-  需求与调研类: [
-    '需求采集清单', '用户访谈提纲模板', '竞品分析框架', '用户画像速查表',
-    '需求调研计划清单', '问卷设计模板', '需求池管理框架', '调研结论速查表',
-    '利益相关者访谈清单', '焦点小组方案模板', '需求优先级评估框架', '痛点与机会速查表',
-    '走访观察记录清单', '可用性测试脚本模板', '需求价值评分框架', '需求排期速查表',
-  ],
-  规划与设计类: [
-    '产品路线图模板', 'PRD 撰写清单', '信息架构设计框架', '原型规范速查表',
-    '版本规划清单', '功能规格说明模板', '用户体验设计框架', '设计系统速查表',
-    '产品定位声明清单', '功能优先级矩阵模板', '业务流程梳理框架', '交互状态速查表',
-    'MVP 范围界定清单', '用户故事撰写模板', '北极星指标设计框架', '页面元素速查表',
-    '需求映射覆盖清单', '设计验收评审模板',
-  ],
-  研发与交付类: [
-    '需求评审清单', '技术方案模板', '敏捷协作框架', '发布检查速查表',
-    '测试验收清单', '迭代复盘模板', '质量门禁框架', '上线操作速查表',
-    '冲刺计划清单', '接口文档模板', '缺陷分级框架', '环境配置速查表',
-    '灰度发布清单', '变更控制模板', '工时估算速查表',
-  ],
-  运营与商业化类: [
-    '埋点验收清单', '运营策略模板', '增长飞轮框架', '核心指标速查表',
-    '客诉复盘清单', '数据报告模板', '商业化定价框架', '客户成功速查表',
-    '指标字典清单', '活动复盘模板', '漏斗分析框架', '关键指标看板速查表',
-    '客户健康度清单', '续约与增购模板',
-  ],
 }
 
 const TEMPLATE_TITLES = [
@@ -224,23 +177,6 @@ function gen(pool, count, label, types) {
       item.type = types[i % types.length]
     }
     list.push(item)
-  }
-  return list
-}
-
-// 某阶段的文章列表
-export function getStageArticles(no) {
-  const stage = stages.find((s) => s.no === no) || stages[0]
-  const list = []
-  for (let i = 0; i < stage.articles; i++) {
-    list.push({
-      id: `${stage.no}-a${i + 1}`,
-      title: ARTICLE_TOPICS[i % ARTICLE_TOPICS.length],
-      category: '正文',
-      group: stage.title,
-      view: `stage:${stage.no}`,
-      updated: REL_TIME[(i + 3) % REL_TIME.length],
-    })
   }
   return list
 }
@@ -305,52 +241,6 @@ export function getArticleDetail(stageNo, topicNo, articleIdx) {
   }
 }
 
-// 生成某阶段的配套表单（mock），含可下载的真实模板文件
-export function getStageForms(stageNo) {
-  const stage = stages.find((s) => s.no === stageNo)
-  if (!stage || !stage.forms) return []
-  return stage.forms.map((title, i) => {
-    const fileName = REAL_TEMPLATES[title]
-    const base = {
-      id: `${stageNo}-f${i + 1}`,
-      title,
-      category: stage.title,
-      type: '清单',
-      updated: REL_TIME[i % REL_TIME.length],
-      view: 'forms',
-    }
-    if (fileName) {
-      return {
-        ...base,
-        fileName,
-        fileType: fileTypeOf(fileName),
-        filePath: `/assets/templates/${fileName}`,
-        downloadable: true,
-      }
-    }
-    return base
-  })
-}
-
-// 79 个表单（按业务分类分组），有真实模板文件的才可下载
-export function getAllForms() {
-  return formCategories
-    .flatMap((c) => gen(FORM_POOLS[c.label], c.count, c.label, FORM_TYPES))
-    .map((f) => {
-      const fileName = REAL_TEMPLATES[f.title]
-      return fileName
-        ? {
-            ...f,
-            view: 'forms',
-            fileName,
-            fileType: fileTypeOf(fileName),
-            filePath: `/assets/templates/${fileName}`,
-            downloadable: true,
-          }
-        : { ...f, view: 'forms' }
-    })
-}
-
 // 高频模板（独立模板库 37 项）
 export function getTemplates() {
   return gen(TEMPLATE_TITLES, 37, '高频模板', ['模板']).map((t) => ({ ...t, view: 'templates' }))
@@ -359,27 +249,4 @@ export function getTemplates() {
 // P0 必查 18 项
 export function getP0Items() {
   return gen(P0_TITLES, 18, 'P0 必查').map((p) => ({ ...p, view: 'p0' }))
-}
-
-// 全库可搜索条目（用于搜索视图）
-export function getAllEntries() {
-  const articles = stages.flatMap((s) => getStageArticles(s.no))
-  const forms = getAllForms()
-  const p0 = getP0Items()
-  return [...articles, ...forms, ...p0]
-}
-
-// 按关键字过滤全库条目（按标题去重，避免循环生成的重复内容）
-export function searchEntries(keyword) {
-  const kw = keyword.trim().toLowerCase()
-  if (!kw) return []
-  const seen = new Set()
-  return getAllEntries().filter((e) => {
-    if (!e.title.toLowerCase().includes(kw)) return false
-    // 归一化标题，去除「（N）」之类的循环后缀后再去重
-    const base = e.title.replace(/[（(][^）)]*[）)]/, '').trim()
-    if (seen.has(base)) return false
-    seen.add(base)
-    return true
-  })
 }

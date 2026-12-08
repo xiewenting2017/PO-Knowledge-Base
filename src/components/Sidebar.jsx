@@ -1,5 +1,24 @@
 import { useEffect, useRef, useState } from 'react'
 import { navSections, stages } from '../data'
+import { stageNoOfView, topicKeyOfView } from '../lib/viewUtils'
+import LoadingDots from './LoadingDots'
+import {
+  DndContext,
+  closestCenter,
+  KeyboardSensor,
+  PointerSensor,
+  useSensor,
+  useSensors,
+  MeasuringStrategy,
+} from '@dnd-kit/core'
+import {
+  SortableContext,
+  arrayMove,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable'
+import { CSS } from '@dnd-kit/utilities'
 import {
   SearchIcon,
   GridIcon,
@@ -10,6 +29,7 @@ import {
   ChevronDownIcon,
   ClockIcon,
   TrashIcon,
+  FileIcon,
 } from './Icons'
 import {
   fetchTreeNodes,
@@ -19,6 +39,11 @@ import {
   softDeleteTreeNode,
   restoreTreeNode,
   purgeTreeNode,
+  fetchDeletedStageResources,
+  restoreStageResource,
+  purgeStageResource,
+  removeFile,
+  fetchNodeBadges,
 } from '../lib/supabase'
 
 const iconMap = {
@@ -89,11 +114,7 @@ function PromptDialog({ open, title, placeholder, onClose, onSubmit }) {
   )
 }
 
-// 从 view 字符串解析出当前所属阶段
-function stageNoOfView(view) {
-  if (view?.startsWith('stage:')) return view.split(':')[1]
-  return null
-}
+// 从 view 字符串解析出当前所属阶段（已抽到 ../lib/viewUtils 供测试）
 
 // 把扁平列表组建成树
 function buildTree(nodes) {
@@ -149,6 +170,9 @@ function TreeNodeRow({
   reload,
   expanded,
   toggleExpand,
+  sortable = false, // 是否启用 dnd-kit sortable（仅顶层节点）
+  badge = null, // { articleCount, resourceCount } | null（当前节点的角标）
+  badgesMap = {}, // 透传给子节点，让子节点也能拿到自己的角标
 }) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [editing, setEditing] = useState(null) // null | 'rename' | 'new-child' | 'new-sibling'
@@ -157,7 +181,36 @@ function TreeNodeRow({
   const [confirmDeleteTip, setConfirmDeleteTip] = useState(null)
   const inputRef = useRef(null)
 
-  const isActive = activeView === `node:${node.id}`
+  // dnd-kit sortable（仅顶层节点启用）
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({
+    id: node.id,
+    disabled: !sortable,
+  })
+  const dndStyle = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    opacity: isDragging ? 0.4 : 1,
+  }
+
+  // 高亮：当前就是这个节点，或者当前位于该节点的下级专题/文章页
+  //   node:{uuid}                          → 节点详情页
+  //   topic:{uuid}:{topicId}               → 该节点下的专题页
+  //   article:{uuid}:{topicId}:custom:{id} → 该节点下的文章页
+  const nodePrefix = `node:${node.id}`
+  const topicPrefix = `topic:${node.id}:`
+  const articlePrefix = `article:${node.id}:`
+  const isActive =
+    activeView === nodePrefix ||
+    activeView?.startsWith(topicPrefix) ||
+    activeView?.startsWith(articlePrefix)
+
   const hasChildren = node.children?.length > 0
   const isExpanded = expanded.has(node.id)
 
@@ -264,10 +317,8 @@ function TreeNodeRow({
   const locked = node.is_system
 
   return (
-    <li>
+    <li ref={setNodeRef} style={dndStyle}>
       <div
-        draggable={!locked}
-        onDragStart={onDragStart}
         onDragOver={onDragOver}
         onDragLeave={onDragLeave}
         onDrop={onDrop}
@@ -279,6 +330,24 @@ function TreeNodeRow({
             : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900'
         }`}
       >
+        {/* 拖拽手柄（仅顶层节点）— 始终占位，hover 仅改透明度，避免宽度抖动 */}
+        {sortable ? (
+          <span
+            {...attributes}
+            {...listeners}
+            className="flex h-4 w-3 shrink-0 cursor-grab items-center justify-center text-gray-300 opacity-0 transition-opacity group-hover:opacity-100 active:cursor-grabbing"
+            title="拖动排序"
+          >
+            <svg viewBox="0 0 12 12" fill="currentColor" className="h-3 w-3">
+              <circle cx="4" cy="2" r="1" /><circle cx="8" cy="2" r="1" />
+              <circle cx="4" cy="6" r="1" /><circle cx="8" cy="6" r="1" />
+              <circle cx="4" cy="10" r="1" /><circle cx="8" cy="10" r="1" />
+            </svg>
+          </span>
+        ) : (
+          <span className="h-4 w-3 shrink-0" aria-hidden="true" />
+        )}
+
         {/* 展开箭头 */}
         <button
           onClick={() => toggleExpand(node.id)}
@@ -308,16 +377,44 @@ function TreeNodeRow({
             className="min-w-0 flex-1 rounded-md border border-blue-400 px-2 py-0.5 text-sm outline-none"
           />
         ) : (
-          <button
-            onClick={() => onNavigate(`node:${node.id}`)}
-            className="min-w-0 flex-1 truncate text-left"
-          >
-            {node.name}
-          </button>
+          <div className="group/name relative min-w-0 flex-1">
+            <button
+              onClick={() => onNavigate(`node:${node.id}`)}
+              className="block w-full truncate text-left"
+            >
+              {node.name}
+            </button>
+            {/* 悬停时显示完整名称的黑色 tooltip（下方弹出，hover 仅切透明度，不引发布局） */}
+            <div className="pointer-events-none absolute left-0 top-full z-50 mt-1 whitespace-nowrap rounded-md bg-gray-900 px-2.5 py-1.5 text-xs text-white shadow-lg opacity-0 transition-opacity duration-150 group-hover/name:opacity-100">
+              {node.name}
+            </div>
+          </div>
         )}
 
-        {/* hover 时显示 ... 菜单 */}
-        <div className="relative shrink-0 opacity-0 transition-opacity group-hover:opacity-100">
+        {/* 数据角标：文章数 + 附件数（来自 badgesMap 聚合查询） */}
+        {badge && (badge.articleCount > 0 || badge.resourceCount > 0) && (
+          <span className="flex shrink-0 items-center gap-1">
+            {badge.articleCount > 0 && (
+              <span
+                title={`共 ${badge.articleCount} 篇文章`}
+                className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-gray-100/80 px-1 text-[10px] font-medium tabular-nums leading-none text-gray-500 ring-1 ring-gray-200/60"
+              >
+                {badge.articleCount}
+              </span>
+            )}
+            {badge.resourceCount > 0 && (
+              <span
+                title={`共 ${badge.resourceCount} 个附件`}
+                className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-blue-50 px-1 text-[10px] font-medium tabular-nums leading-none text-blue-600 ring-1 ring-blue-100"
+              >
+                {badge.resourceCount}
+              </span>
+            )}
+          </span>
+        )}
+
+        {/* hover 时显示 ... 菜单 — 始终占位，仅透明度切换；隐藏时不拦截鼠标 */}
+        <div className="relative shrink-0 opacity-0 transition-opacity group-hover:opacity-100 pointer-events-none group-hover:pointer-events-auto">
           <button
             onClick={() => setMenuOpen((v) => !v)}
             className="flex h-5 w-5 items-center justify-center rounded text-gray-400 hover:bg-gray-200 hover:text-gray-700"
@@ -393,6 +490,8 @@ function TreeNodeRow({
               reload={reload}
               expanded={expanded}
               toggleExpand={toggleExpand}
+              badge={badgesMap?.[child.id]}
+              badgesMap={badgesMap}
             />
           ))}
         </ul>
@@ -411,14 +510,21 @@ function TreeNodeRow({
 
 // ============ 回收站抽屉 ============
 function RecycleBin({ onClose, notify, reloadTree }) {
-  const [items, setItems] = useState([])
+  const [tab, setTab] = useState('nodes') // 'nodes' | 'docs'
+  const [nodes, setNodes] = useState([])
+  const [docs, setDocs] = useState([])
   const [loading, setLoading] = useState(false)
   const [purgeTarget, setPurgeTarget] = useState(null)
 
   const load = async () => {
     setLoading(true)
     try {
-      setItems(await fetchDeletedNodes())
+      const [deletedNodes, deletedDocs] = await Promise.all([
+        fetchDeletedNodes(),
+        fetchDeletedStageResources(),
+      ])
+      setNodes(deletedNodes)
+      setDocs(deletedDocs)
     } catch (err) {
       notify?.(`加载回收站失败：${err.message}`)
     } finally {
@@ -429,69 +535,204 @@ function RecycleBin({ onClose, notify, reloadTree }) {
     load()
   }, [])
 
+  const handlePurgeNode = async (n) => {
+    try {
+      await purgeTreeNode(n.id)
+      notify?.(`已彻底删除「${n.name}」`)
+      load()
+    } catch (err) {
+      notify?.(`彻底删除失败：${err.message}`)
+    }
+  }
+
+  const handlePurgeDoc = async (d) => {
+    try {
+      await purgeStageResource(d.id, d.storage_path)
+      notify?.(`已彻底删除「${d.name || d.file_name}」`)
+      load()
+    } catch (err) {
+      notify?.(`彻底删除失败：${err.message}`)
+    }
+  }
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4" onClick={onClose}>
       <div
-        className="w-full max-w-md rounded-2xl bg-white shadow-xl"
+        className="flex w-full max-w-2xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-gray-100 px-5 py-4">
-          <h3 className="text-sm font-semibold text-gray-900">回收站</h3>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600">✕</button>
+        {/* 头部 */}
+        <div className="flex items-center justify-between px-8 pb-5 pt-6">
+          <div className="flex items-center gap-4">
+            <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-blue-50">
+              <TrashIcon className="h-6 w-6 text-blue-500" />
+            </div>
+            <div>
+              <h3 className="text-xl font-bold text-gray-900">回收站</h3>
+              <p className="mt-0.5 text-sm text-gray-400">集中查看和管理已删除的内容</p>
+            </div>
+          </div>
+          <button onClick={onClose} className="text-gray-400 transition hover:text-gray-600">
+            <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+            </svg>
+          </button>
         </div>
-        <div className="max-h-[60vh] overflow-y-auto px-5 py-4">
+
+        {/* 提示条 */}
+        <div className="mx-8 flex items-center gap-2 rounded-xl bg-blue-50/60 px-4 py-3">
+          <svg className="h-4 w-4 shrink-0 text-blue-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+            <path strokeLinecap="round" strokeLinejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+          </svg>
+          <p className="text-sm text-gray-500">
+            彻底删除后，内容将无法恢复
+          </p>
+        </div>
+
+        {/* Tab 切换 */}
+        <div className="mt-4 flex gap-6 border-b border-gray-100 px-8">
+          <button
+            onClick={() => setTab('nodes')}
+            className={`flex items-center gap-2 border-b-2 py-3 text-sm font-semibold transition ${
+              tab === 'nodes'
+                ? 'border-blue-600 text-blue-600'
+                : 'border-transparent text-gray-400 hover:text-gray-600'
+            }`}
+          >
+            已删除目录
+            <span className={`rounded-md px-1.5 py-0.5 text-xs ${tab === 'nodes' ? 'bg-blue-50 text-blue-600' : 'bg-gray-100 text-gray-400'}`}>
+              {nodes.length}
+            </span>
+          </button>
+          <button
+            onClick={() => setTab('docs')}
+            className={`flex items-center gap-2 border-b-2 py-3 text-sm font-semibold transition ${
+              tab === 'docs'
+                ? 'border-blue-600 text-blue-600'
+                : 'border-transparent text-gray-400 hover:text-gray-600'
+            }`}
+          >
+            已删除文档
+            <span className={`rounded-md px-1.5 py-0.5 text-xs ${tab === 'docs' ? 'bg-blue-50 text-blue-600' : 'bg-gray-100 text-gray-400'}`}>
+              {docs.length}
+            </span>
+          </button>
+        </div>
+
+        {/* 内容区 */}
+        <div className="max-h-[50vh] flex-1 overflow-y-auto px-8 py-5">
           {loading ? (
-            <div className="py-8 text-center text-sm text-gray-400">正在加载…</div>
-          ) : items.length === 0 ? (
-            <div className="py-8 text-center text-sm text-gray-400">回收站为空</div>
+            <div className="flex justify-center py-8">
+              <LoadingDots compact />
+            </div>
+          ) : tab === 'nodes' ? (
+            nodes.length === 0 ? (
+              <div className="py-12 text-center text-sm text-gray-400">回收站为空</div>
+            ) : (
+              <>
+                <div className="overflow-hidden rounded-xl border border-gray-100">
+                  {nodes.map((n, i) => (
+                    <div key={n.id} className={`flex items-center gap-4 px-5 py-4 ${i !== nodes.length - 1 ? 'border-b border-gray-50' : ''}`}>
+                      <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-gray-50">
+                        <FolderIcon className="h-5 w-5 text-gray-400" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-semibold text-gray-800">{n.name}</p>
+                        <p className="mt-0.5 text-xs text-gray-400">目录 · 示例内容</p>
+                      </div>
+                      <button
+                        onClick={async () => {
+                          try {
+                            await restoreTreeNode(n.id)
+                            notify?.(`已恢复「${n.name}」`)
+                            load()
+                            reloadTree()
+                          } catch (err) {
+                            notify?.(`恢复失败：${err.message}`)
+                          }
+                        }}
+                        className="rounded-lg border border-blue-100 px-4 py-1.5 text-sm font-medium text-blue-600 transition hover:bg-blue-50"
+                      >
+                        恢复
+                      </button>
+                      <button
+                        onClick={() => setPurgeTarget({ type: 'node', data: n })}
+                        className="rounded-lg border border-red-100 bg-red-50/50 px-4 py-1.5 text-sm font-medium text-red-500 transition hover:bg-red-50"
+                      >
+                        彻底删除
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )
+          ) : docs.length === 0 ? (
+            <div className="py-12 text-center text-sm text-gray-400">没有已删除的文档</div>
           ) : (
-            <ul className="space-y-2">
-              {items.map((n) => (
-                <li key={n.id} className="flex items-center gap-2 rounded-lg border border-gray-100 px-3 py-2">
-                  <FolderIcon className="h-4 w-4 shrink-0 text-gray-400" />
-                  <span className="min-w-0 flex-1 truncate text-sm text-gray-700">{n.name}</span>
-                  <button
-                    onClick={async () => {
-                      try {
-                        await restoreTreeNode(n.id)
-                        notify?.(`已恢复「${n.name}」`)
-                        load()
-                        reloadTree()
-                      } catch (err) {
-                        notify?.(`恢复失败：${err.message}`)
-                      }
-                    }}
-                    className="text-xs text-blue-600 hover:underline"
-                  >
-                    恢复
-                  </button>
-                  <button
-                    onClick={() => setPurgeTarget(n)}
-                    className="text-xs text-red-500 hover:underline"
-                  >
-                    彻底删除
-                  </button>
-                </li>
-              ))}
-            </ul>
+            <>
+              <div className="overflow-hidden rounded-xl border border-gray-100">
+                {docs.map((d, i) => (
+                  <div key={d.id} className={`flex items-center gap-4 px-5 py-4 ${i !== docs.length - 1 ? 'border-b border-gray-50' : ''}`}>
+                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-gray-50">
+                      <FileIcon className="h-5 w-5 text-gray-400" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-semibold text-gray-800">{d.name || d.file_name}</p>
+                      <p className="mt-0.5 text-xs text-gray-400">文档 · 示例内容</p>
+                    </div>
+                    <button
+                      onClick={async () => {
+                        try {
+                          await restoreStageResource(d.id)
+                          notify?.(`已恢复「${d.name || d.file_name}」`)
+                          load()
+                        } catch (err) {
+                          notify?.(`恢复失败：${err.message}`)
+                        }
+                      }}
+                      className="rounded-lg border border-blue-100 px-4 py-1.5 text-sm font-medium text-blue-600 transition hover:bg-blue-50"
+                    >
+                      恢复
+                    </button>
+                    <button
+                      onClick={() => setPurgeTarget({ type: 'doc', data: d })}
+                      className="rounded-lg border border-red-100 bg-red-50/50 px-4 py-1.5 text-sm font-medium text-red-500 transition hover:bg-red-50"
+                    >
+                      彻底删除
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </>
           )}
+        </div>
+
+        {/* 底部 */}
+        <div className="flex items-center justify-end border-t border-gray-100 bg-gray-50/50 px-8 py-4">
+          <button
+            onClick={onClose}
+            className="rounded-lg bg-blue-600 px-6 py-2 text-sm font-medium text-white transition hover:bg-blue-700"
+          >
+            完成
+          </button>
         </div>
       </div>
 
       {/* 彻底删除确认对话框 */}
       <ConfirmDialog
         open={!!purgeTarget}
-        tip={purgeTarget ? `彻底删除「${purgeTarget.name}」？不可恢复` : ''}
+        tip={purgeTarget
+          ? `彻底删除「${purgeTarget.data.name || purgeTarget.data.file_name || purgeTarget.data.name}」？将同时删除云端文件，不可恢复。`
+          : ''}
         onClose={() => setPurgeTarget(null)}
         onConfirm={async () => {
           if (!purgeTarget) return
-          try {
-            await purgeTreeNode(purgeTarget.id)
-            notify?.(`已彻底删除「${purgeTarget.name}」`)
-            load()
-          } catch (err) {
-            notify?.(`彻底删除失败：${err.message}`)
+          if (purgeTarget.type === 'node') {
+            await handlePurgeNode(purgeTarget.data)
+          } else {
+            await handlePurgeDoc(purgeTarget.data)
           }
+          setPurgeTarget(null)
         }}
       />
     </div>
@@ -499,22 +740,38 @@ function RecycleBin({ onClose, notify, reloadTree }) {
 }
 
 // ============ Sidebar 主组件 ============
-export default function Sidebar({ activeView, onNavigate, search, onSearch, notify }) {
+export default function Sidebar({ activeView, onNavigate, search, onSearch, notify, formCount, refreshSignal }) {
   const [collapsed, setCollapsed] = useState(() => new Set())
   const [expandedStages, setExpandedStages] = useState(() => new Set())
   const [expandedTree, setExpandedTree] = useState(() => new Set())
   const [customNodes, setCustomNodes] = useState([])
+  const [badgesMap, setBadgesMap] = useState({}) // { [nodeId]: { articleCount, resourceCount } }
   const [showRecycle, setShowRecycle] = useState(false)
   const [showNewRoot, setShowNewRoot] = useState(false)
   const kw = search.trim().toLowerCase()
 
+  // dnd-kit 传感器：PointerSensor 加 5px 延迟，避免和点击展开冲突
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  )
+
   const activeStageNo = stageNoOfView(activeView)
+  const activeTopicKey = topicKeyOfView(activeView)
 
   // 从 Supabase 拉取自定义树节点
   const reloadTree = async () => {
     try {
       const rows = await fetchTreeNodes()
       setCustomNodes(rows)
+      // 同时拉取角标数据（聚合查询，一次搞定所有节点）
+      const nodeIds = rows.map((n) => n.id).filter(Boolean)
+      if (nodeIds.length > 0) {
+        const badges = await fetchNodeBadges(nodeIds)
+        setBadgesMap(badges)
+      } else {
+        setBadgesMap({})
+      }
     } catch (err) {
       notify?.(`加载目录树失败：${err.message}`)
     }
@@ -523,6 +780,18 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
     reloadTree()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // 当父组件传 refreshSignal 变化时，自动刷新一次角标
+  useEffect(() => {
+    if (refreshSignal) reloadTree()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshSignal])
+
+  // 当 activeView 变化时（用户保存文章返回列表），自动刷新一次角标
+  useEffect(() => {
+    reloadTree()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeView])
 
   // 快捷键：按 / 聚焦搜索框
   useEffect(() => {
@@ -563,6 +832,47 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
 
   const treeRoots = buildTree(customNodes)
 
+  // ============ dnd-kit 顶层节点拖拽排序 ============
+  const handleDragEnd = async (event) => {
+    const { active, over } = event
+    if (!over || active.id === over.id) return
+
+    // 仅顶层之间拖动（如果 over 不是顶层则忽略）
+    const activeIdx = treeRoots.findIndex((n) => n.id === active.id)
+    const overIdx = treeRoots.findIndex((n) => n.id === over.id)
+    if (activeIdx < 0 || overIdx < 0) return
+
+    const reordered = arrayMove(treeRoots, activeIdx, overIdx)
+    // 用新顺序给每个顶层节点重排 sort_order = idx * 10
+    const updates = reordered.map((node, idx) => ({
+      id: node.id,
+      sort_order: idx * 10,
+    }))
+
+    // 本地乐观更新
+    setCustomNodes((prev) => {
+      const map = new Map(updates.map((u) => [u.id, u.sort_order]))
+      return prev.map((n) =>
+        map.has(n.id) ? { ...n, sort_order: map.get(n.id) } : n,
+      )
+    })
+
+    // 持久化到 Supabase
+    try {
+      for (const u of updates) {
+        await updateTreeNode(u.id, { sort_order: u.sort_order })
+      }
+      // 取被拖动节点的新位置编号，做更具体的反馈
+      const movedNode = reordered[overIdx]
+      const positionText = overIdx + 1
+      notify?.(`排序成功：「${movedNode.name}」已移到第 ${positionText} 位`)
+    } catch (err) {
+      notify?.(`排序保存失败：${err.message}`)
+      // 失败回滚：重新拉取
+      await reloadTree()
+    }
+  }
+
   return (
     <aside className="flex h-full w-[260px] shrink-0 flex-col border-r border-gray-200 bg-white">
       {/* Logo */}
@@ -592,18 +902,32 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
             placeholder="搜索全库 421 篇..."
             className="w-full rounded-lg border border-gray-200 bg-gray-50 py-2 pl-9 pr-9 text-sm text-gray-800 outline-none transition placeholder:text-gray-400 focus:border-blue-400 focus:bg-white focus:ring-2 focus:ring-blue-100"
           />
-          <kbd className="pointer-events-none absolute right-2.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded border border-gray-300 bg-gray-100 text-[11px] font-semibold text-gray-500">
-            /
-          </kbd>
+          {search.trim() ? (
+            <button
+              onClick={() => onSearch('')}
+              className="absolute right-2.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full bg-gray-200 text-gray-500 transition hover:bg-gray-300 hover:text-gray-700"
+            >
+              <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            </button>
+          ) : (
+            <kbd className="pointer-events-none absolute right-2.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded border border-gray-300 bg-gray-100 text-[11px] font-semibold text-gray-500">
+              /
+            </kbd>
+          )}
         </div>
       </div>
 
       {/* 菜单 */}
       <nav className="scrollbar-thin flex-1 overflow-y-auto px-2 pb-4">
         {navSections.map((section, idx) => {
+          // 手边表单角标用真实数据覆盖写死的 79
           const items = kw
             ? section.items.filter((it) => it.label.toLowerCase().includes(kw))
-            : section.items
+            : section.items.map((it) =>
+                it.view === 'forms' && formCount != null ? { ...it, count: formCount } : it
+              )
           if (items.length === 0) return null
 
           const isCollapsed = section.title && collapsed.has(section.title)
@@ -695,20 +1019,32 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
                           </div>
                           {isExpanded && stage?.subtopics && (
                             <ul className="mt-0.5 space-y-0.5 border-l border-gray-100 pl-6">
-                              {stage.subtopics.map((sub) => (
-                                <li key={sub.no}>
-                                  <button
-                                    onClick={() => onNavigate(`topic:${no}:${sub.no}`)}
-                                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900"
-                                  >
-                                    <span className="h-1 w-1 shrink-0 rounded-full bg-gray-300" />
-                                    <span className="flex-1 truncate text-left">{sub.title}</span>
-                                    <span className="shrink-0 text-[11px] tabular-nums text-gray-400">
-                                      {sub.desc.split(' ')[0]}
-                                    </span>
-                                  </button>
-                                </li>
-                              ))}
+                              {stage.subtopics.map((sub) => {
+                                const topicKey = `${no}:${sub.no}`
+                                const isTopicActive = activeTopicKey === topicKey
+                                return (
+                                  <li key={sub.no}>
+                                    <button
+                                      onClick={() => onNavigate(`topic:${no}:${sub.no}`)}
+                                      className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
+                                        isTopicActive
+                                          ? 'bg-blue-50 font-medium text-blue-700'
+                                          : 'text-gray-500 hover:bg-gray-100 hover:text-gray-900'
+                                      }`}
+                                    >
+                                      <span
+                                        className={`h-1 w-1 shrink-0 rounded-full ${
+                                          isTopicActive ? 'bg-blue-500' : 'bg-gray-300'
+                                        }`}
+                                      />
+                                      <span className="flex-1 truncate text-left">{sub.title}</span>
+                                      <span className="shrink-0 text-[11px] tabular-nums text-gray-400">
+                                        {sub.desc.split(' ')[0]}
+                                      </span>
+                                    </button>
+                                  </li>
+                                )
+                              })}
                             </ul>
                           )}
                         </li>
@@ -775,21 +1111,35 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
                     还没有自定义目录，点击底部「+ 新增知识库」
                   </div>
                 ) : (
-                  <ul className="space-y-0.5">
-                    {treeRoots.map((node) => (
-                      <TreeNodeRow
-                        key={node.id}
-                        node={node}
-                        depth={0}
-                        activeView={activeView}
-                        onNavigate={onNavigate}
-                        notify={notify}
-                        reload={reloadTree}
-                        expanded={expandedTree}
-                        toggleExpand={toggleTree}
-                      />
-                    ))}
-                  </ul>
+                  <DndContext
+                    sensors={sensors}
+                    collisionDetection={closestCenter}
+                    onDragEnd={handleDragEnd}
+                  >
+                    <SortableContext
+                      items={treeRoots.map((n) => n.id)}
+                      strategy={verticalListSortingStrategy}
+                    >
+                      <ul className="space-y-0.5">
+                        {treeRoots.map((node) => (
+                          <TreeNodeRow
+                            key={node.id}
+                            node={node}
+                            depth={0}
+                            activeView={activeView}
+                            onNavigate={onNavigate}
+                            notify={notify}
+                            reload={reloadTree}
+                            expanded={expandedTree}
+                            toggleExpand={toggleTree}
+                            sortable
+                            badge={badgesMap[node.id]}
+                            badgesMap={badgesMap}
+                          />
+                        ))}
+                      </ul>
+                    </SortableContext>
+                  </DndContext>
                 )}
               </div>
             )}

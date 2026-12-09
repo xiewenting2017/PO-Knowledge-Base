@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { navSections, stages } from '../data'
 import { stageNoOfView, topicKeyOfView } from '../lib/viewUtils'
-import LoadingDots from './LoadingDots'
+// 端切换器从数据库读取；platformMeta 仅用于副标题/搜索框的降级占位
+import { platformMeta } from '../lib/platformData'
+import { usePlatform } from '../App'
+import { useTreeStore } from '../store/treeStore'
+import PageState from './PageState'
 import {
   DndContext,
   closestCenter,
@@ -250,6 +254,7 @@ function TreeNodeRow({
         notify?.(`已新增同级目录「${name}」`)
       }
       setEditing(null)
+      invalidateTreeCache(currentPlatform)
       reload()
     } catch (err) {
       notify?.(`保存失败：${err.message}`)
@@ -514,10 +519,12 @@ function RecycleBin({ onClose, notify, reloadTree }) {
   const [nodes, setNodes] = useState([])
   const [docs, setDocs] = useState([])
   const [loading, setLoading] = useState(false)
+  const [error, setError] = useState(null)
   const [purgeTarget, setPurgeTarget] = useState(null)
 
   const load = async () => {
     setLoading(true)
+    setError(null)
     try {
       const [deletedNodes, deletedDocs] = await Promise.all([
         fetchDeletedNodes(),
@@ -526,7 +533,7 @@ function RecycleBin({ onClose, notify, reloadTree }) {
       setNodes(deletedNodes)
       setDocs(deletedDocs)
     } catch (err) {
-      notify?.(`加载回收站失败：${err.message}`)
+      setError(err.message || '加载回收站失败')
     } finally {
       setLoading(false)
     }
@@ -622,12 +629,12 @@ function RecycleBin({ onClose, notify, reloadTree }) {
         {/* 内容区 */}
         <div className="max-h-[50vh] flex-1 overflow-y-auto px-8 py-5">
           {loading ? (
-            <div className="flex justify-center py-8">
-              <LoadingDots compact />
-            </div>
+            <PageState type="loading" compact />
+          ) : error ? (
+            <PageState type="error" compact description={error} onRetry={load} />
           ) : tab === 'nodes' ? (
             nodes.length === 0 ? (
-              <div className="py-12 text-center text-sm text-gray-400">回收站为空</div>
+              <PageState type="empty" compact title="回收站为空" />
             ) : (
               <>
                 <div className="overflow-hidden rounded-xl border border-gray-100">
@@ -667,7 +674,7 @@ function RecycleBin({ onClose, notify, reloadTree }) {
               </>
             )
           ) : docs.length === 0 ? (
-            <div className="py-12 text-center text-sm text-gray-400">没有已删除的文档</div>
+            <PageState type="empty" compact title="没有已删除的文档" />
           ) : (
             <>
               <div className="overflow-hidden rounded-xl border border-gray-100">
@@ -739,13 +746,94 @@ function RecycleBin({ onClose, notify, reloadTree }) {
   )
 }
 
+// ============ 多端知识库切换（从 kb_workspaces 动态读取） ============
+export function PlatformSwitcher({ onHome }) {
+  const { currentPlatform, setCurrentPlatform, workspaces } = usePlatform()
+  const [open, setOpen] = useState(false)
+  const ref = useRef(null)
+
+  // 完全从数据库读取，不再写死
+  const list = (workspaces || [])
+    .filter((w) => w.is_active)
+    .map((w) => ({ key: w.platform, label: w.name, icon: w.icon, color: w.color }))
+
+  // 当前选中端（取数据库里的）
+  const currentW = (workspaces || []).find((w) => w.platform === currentPlatform)
+  const title = currentW?.name || '产品知识库'
+  const iconBg = currentW?.color || '#2563eb'
+  const iconText = currentW?.icon || '知'
+
+  // 点击外部关闭下拉
+  useEffect(() => {
+    if (!open) return
+    const onClick = (e) => {
+      if (ref.current && !ref.current.contains(e.target)) setOpen(false)
+    }
+    document.addEventListener('mousedown', onClick)
+    return () => document.removeEventListener('mousedown', onClick)
+  }, [open])
+
+  return (
+    <div ref={ref} className="relative px-3 pt-3">
+      <div
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2 transition hover:bg-gray-100"
+      >
+        <div
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-base font-bold text-white shadow-sm"
+          style={{ backgroundColor: iconBg }}
+        >
+          {iconText}
+        </div>
+        <span className="min-w-0 flex-1 truncate text-[15px] font-semibold text-gray-900">
+          {title}
+        </span>
+        <ChevronDownIcon
+          className={`h-4 w-4 shrink-0 text-gray-400 transition-transform ${open ? 'rotate-180' : ''}`}
+        />
+      </div>
+
+      {open && (
+        <div className="absolute left-3 right-3 top-full z-50 mt-1 overflow-hidden rounded-xl border border-gray-200 bg-white shadow-lg">
+          {list.map((p) => {
+            const active = p.key === currentPlatform
+            return (
+              <button
+                key={p.key}
+                onClick={() => {
+                  setCurrentPlatform(p.key)
+                  setOpen(false)
+                  onHome?.()
+                }}
+                className={`flex w-full items-center justify-between px-4 py-2.5 text-left text-sm transition hover:bg-gray-50 ${
+                  active ? 'font-medium text-blue-600' : 'text-gray-700'
+                }`}
+              >
+                {p.label}
+                {active && (
+                  <svg className="h-4 w-4 text-blue-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                  </svg>
+                )}
+              </button>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
 // ============ Sidebar 主组件 ============
-export default function Sidebar({ activeView, onNavigate, search, onSearch, notify, formCount, refreshSignal }) {
+export default function Sidebar({ activeView, onNavigate, search, onSearch, notify, formCount, overviewStats, refreshSignal }) {
+  const { currentPlatform } = usePlatform()
   const [collapsed, setCollapsed] = useState(() => new Set())
   const [expandedStages, setExpandedStages] = useState(() => new Set())
   const [expandedTree, setExpandedTree] = useState(() => new Set())
-  const [customNodes, setCustomNodes] = useState([])
-  const [badgesMap, setBadgesMap] = useState({}) // { [nodeId]: { articleCount, resourceCount } }
+  const treeNodes = useTreeStore((s) => s.treeNodes)
+  const badgesMap = useTreeStore((s) => s.badgesMap)
+  const loadTree = useTreeStore((s) => s.loadTree)
+  const invalidateTreeCache = useTreeStore((s) => s.invalidateTreeCache)
   const [showRecycle, setShowRecycle] = useState(false)
   const [showNewRoot, setShowNewRoot] = useState(false)
   const kw = search.trim().toLowerCase()
@@ -759,39 +847,27 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
   const activeStageNo = stageNoOfView(activeView)
   const activeTopicKey = topicKeyOfView(activeView)
 
-  // 从 Supabase 拉取自定义树节点
+  // 拉取目录树：写入 Zustand store，左侧目录与右侧总览共用同一份数据
+  // 请求锁由 store 内部处理（token + 缓存），此处不需要再加锁
   const reloadTree = async () => {
     try {
-      const rows = await fetchTreeNodes()
-      setCustomNodes(rows)
-      // 同时拉取角标数据（聚合查询，一次搞定所有节点）
-      const nodeIds = rows.map((n) => n.id).filter(Boolean)
-      if (nodeIds.length > 0) {
-        const badges = await fetchNodeBadges(nodeIds)
-        setBadgesMap(badges)
-      } else {
-        setBadgesMap({})
-      }
+      await loadTree(currentPlatform)
     } catch (err) {
       notify?.(`加载目录树失败：${err.message}`)
     }
   }
+
+  // 仅 mount 时拉一次；refreshSignal 和 activeView 变化时不再重复拉
   useEffect(() => {
     reloadTree()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // 当父组件传 refreshSignal 变化时，自动刷新一次角标
+  // refreshSignal 变化（切换端成功 / 增删文件）时刷新一次角标
   useEffect(() => {
     if (refreshSignal) reloadTree()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshSignal])
-
-  // 当 activeView 变化时（用户保存文章返回列表），自动刷新一次角标
-  useEffect(() => {
-    reloadTree()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeView])
 
   // 快捷键：按 / 聚焦搜索框
   useEffect(() => {
@@ -830,7 +906,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
     })
   }
 
-  const treeRoots = buildTree(customNodes)
+  const treeRoots = buildTree(treeNodes)
 
   // ============ dnd-kit 顶层节点拖拽排序 ============
   const handleDragEnd = async (event) => {
@@ -849,14 +925,6 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
       sort_order: idx * 10,
     }))
 
-    // 本地乐观更新
-    setCustomNodes((prev) => {
-      const map = new Map(updates.map((u) => [u.id, u.sort_order]))
-      return prev.map((n) =>
-        map.has(n.id) ? { ...n, sort_order: map.get(n.id) } : n,
-      )
-    })
-
     // 持久化到 Supabase
     try {
       for (const u of updates) {
@@ -868,26 +936,19 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
       notify?.(`排序成功：「${movedNode.name}」已移到第 ${positionText} 位`)
     } catch (err) {
       notify?.(`排序保存失败：${err.message}`)
-      // 失败回滚：重新拉取
+    } finally {
+      // 重新拉取目录树（写入 Zustand store，左侧树 + 右侧总览自动联动）
       await reloadTree()
     }
   }
 
   return (
     <aside className="flex h-full w-[260px] shrink-0 flex-col border-r border-gray-200 bg-white">
-      {/* Logo */}
-      <button
-        onClick={() => onNavigate('overview')}
-        className="flex items-center gap-2.5 px-5 pt-5 text-left"
-      >
-        <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-600 text-base font-bold text-white shadow-sm">
-          知
-        </div>
-        <span className="text-[15px] font-semibold text-gray-900">产品知识库</span>
-      </button>
+      {/* Logo + 多端切换 */}
+      <PlatformSwitcher onHome={() => onNavigate('overview')} />
 
       <p className="px-5 pb-4 pt-2 text-xs text-gray-400">
-        192 篇正文 · 79 个表单 · 421 个文件
+        {platformMeta(currentPlatform).subtitle}
       </p>
 
       {/* 搜索框 */}
@@ -899,10 +960,10 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
             type="text"
             value={search}
             onChange={(e) => onSearch(e.target.value)}
-            placeholder="搜索全库 421 篇..."
+            placeholder={platformMeta(currentPlatform).searchPlaceholder}
             className="w-full rounded-lg border border-gray-200 bg-gray-50 py-2 pl-9 pr-9 text-sm text-gray-800 outline-none transition placeholder:text-gray-400 focus:border-blue-400 focus:bg-white focus:ring-2 focus:ring-blue-100"
           />
-          {search.trim() ? (
+          {search.trim() && (
             <button
               onClick={() => onSearch('')}
               className="absolute right-2.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full bg-gray-200 text-gray-500 transition hover:bg-gray-300 hover:text-gray-700"
@@ -911,10 +972,6 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
                 <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
               </svg>
             </button>
-          ) : (
-            <kbd className="pointer-events-none absolute right-2.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded border border-gray-300 bg-gray-100 text-[11px] font-semibold text-gray-500">
-              /
-            </kbd>
           )}
         </div>
       </div>
@@ -922,12 +979,18 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
       {/* 菜单 */}
       <nav className="scrollbar-thin flex-1 overflow-y-auto px-2 pb-4">
         {navSections.map((section, idx) => {
-          // 手边表单角标用真实数据覆盖写死的 79
+          // 用真实数据库统计覆盖写死的角标数字
+          const overrideCount = (it) => {
+            if (it.view === 'forms' && formCount != null) return formCount
+            if (overviewStats) {
+              if (it.view === 'overview') return (overviewStats.resourceCount || 0) + (overviewStats.articleCount || 0)
+              if (it.view === 'recent') return overviewStats.recentResourceCount || 0
+            }
+            return it.count
+          }
           const items = kw
             ? section.items.filter((it) => it.label.toLowerCase().includes(kw))
-            : section.items.map((it) =>
-                it.view === 'forms' && formCount != null ? { ...it, count: formCount } : it
-              )
+            : section.items.map((it) => ({ ...it, count: overrideCount(it) }))
           if (items.length === 0) return null
 
           const isCollapsed = section.title && collapsed.has(section.title)
@@ -1004,17 +1067,15 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
                               >
                                 {item.count}
                               </span>
-                              {stage?.tables != null && (
-                                <span
-                                  className={`rounded-md px-1.5 py-0.5 text-[11px] tabular-nums ${
-                                    isActive
-                                      ? 'bg-blue-100 text-blue-600'
-                                      : 'bg-gray-100 text-gray-400'
-                                  }`}
-                                >
-                                  表 {stage.tables}
-                                </span>
-                              )}
+                              <span
+                                className={`rounded-md px-1.5 py-0.5 text-[11px] tabular-nums ${
+                                  isActive
+                                    ? 'bg-blue-100 text-blue-600'
+                                    : 'bg-gray-100 text-gray-400'
+                                }`}
+                              >
+                                表 {overviewStats?.stageStats?.[no]?.resources ?? stage?.tables ?? 0}
+                              </span>
                             </span>
                           </div>
                           {isExpanded && stage?.subtopics && (
@@ -1092,19 +1153,19 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
         {!kw && (
           <div className="mb-1">
             <button
-              onClick={() => toggleSection('我的目录')}
+              onClick={() => toggleSection('我的知识库')}
               className="flex w-full items-center justify-between px-3 pb-1 pt-3 text-left"
             >
               <span className="text-[11px] font-medium uppercase tracking-wide text-gray-400">
-                我的目录
+                我的知识库
               </span>
               <ChevronDownIcon
                 className={`h-3.5 w-3.5 text-gray-400 transition-transform ${
-                  collapsed.has('我的目录') ? '-rotate-90' : ''
+                  collapsed.has('我的知识库') ? '-rotate-90' : ''
                 }`}
               />
             </button>
-            {!collapsed.has('我的目录') && (
+            {!collapsed.has('我的知识库') && (
               <div>
                 {treeRoots.length === 0 ? (
                   <div className="px-3 py-4 text-center text-xs text-gray-400">
@@ -1190,6 +1251,8 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
               sort_order: 999,
             })
             notify?.(`已新增顶级目录「${name}」`)
+            // 失效 tree 缓存，强制重新拉取（左侧树 + 右侧阶段卡片共用 store）
+            invalidateTreeCache(currentPlatform)
             reloadTree()
           } catch (err) {
             notify?.(`新增失败：${err.message}`)

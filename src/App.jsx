@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import Sidebar from './components/Sidebar'
+import Sidebar, { PlatformSwitcher } from './components/Sidebar'
 import RichTextEditor from './components/RichTextEditor'
-import LoadingDots from './components/LoadingDots'
+import PageState from './components/PageState'
 import {
   ArrowRightIcon,
   ClockIcon,
@@ -18,8 +18,6 @@ import {
   TrashIcon,
 } from './components/Icons'
 import {
-  stats,
-  formCategories,
   stages,
   getStageTopic,
   getTopicArticles,
@@ -59,10 +57,41 @@ import {
   fetchTreeNodes,
   fetchTopicsByStage,
   fetchStageStats,
+  fetchOverviewStats,
   insertTopic,
   updateTopic,
   softDeleteTopic,
+  setPlatform,
+  fetchWorkspaces,
+  insertWorkspace,
+  updateWorkspace,
+  deleteWorkspace,
+  fetchCategories,
+  insertCategory,
+  updateCategory,
+  deleteCategory,
+  fetchGlobalDashboard,
+  ensureDefaultWorkspaces,
+  isSupabaseConfigured,
+  signUpUser,
+  signInUser,
+  signOutUser,
+  getCurrentSession,
+  onAuthStateChange,
+  resetPasswordForEmail,
+  updateUserProfile,
 } from './lib/supabase'
+import { PLATFORMS, PLATFORM_STATS, platformMeta } from './lib/platformData'
+import { useTreeStore } from './store/treeStore'
+
+// ============ 多端知识库平台全局状态（B端 / C端 / 小程序端） ============
+const PlatformContext = createContext({
+  currentPlatform: 'B端',
+  setCurrentPlatform: () => {},
+  workspaces: [], // kb_workspaces 表的工作空间列表（动态）
+  currentWorkspace: null, // 当前激活的工作空间对象（workspaces 中匹配 currentPlatform 的那条）
+})
+export const usePlatform = () => useContext(PlatformContext)
 
 // ============ 小工具组件 ============
 // 文件格式 → 图标与配色
@@ -79,6 +108,42 @@ const CATEGORY_ACCENT = {
   规划与设计类: 'bg-sky-500',
   研发与交付类: 'bg-emerald-500',
   运营与商业化类: 'bg-amber-500',
+}
+const CATEGORY_DESC = {
+  市场与战略类: '市场洞察、竞品分析与商业化战略',
+  需求与调研类: '需求采集、用户调研与竞品分析',
+  规划与设计类: '产品规划、方案设计与原型规范',
+  研发与交付类: '研发协同、测试验收与发布上线',
+  运营与商业化类: '数据运营、增长与客户成功',
+  其他分类: '未指定业务场景的上传文件',
+}
+const CATEGORY_PALETTE = ['bg-indigo-500', 'bg-blue-500', 'bg-sky-500', 'bg-emerald-500', 'bg-amber-500', 'bg-violet-500', 'bg-teal-500', 'bg-rose-500']
+
+// 把数据库统计出的 categoryCounts 转成「手边表单」分类卡片数组
+// 优先从 kb_categories 动态读取分类列表，数字动态统计
+// B端在数据库无分类时回退到内置默认 5 个；其他端无数据时留空（避免跨端串数据）
+function buildCategoryCards(categoryCounts, dynamicCats, platform) {
+  const cc = categoryCounts || {}
+  let cats = []
+  if (dynamicCats && dynamicCats.length > 0) {
+    cats = dynamicCats.map((c) => ({ label: c.name, desc: c.description, color: c.color }))
+  } else if (platform === 'B端') {
+    // B端内置默认分类（未配置 kb_categories 时）
+    cats = [
+      { label: '市场与战略类', desc: '市场洞察、竞品分析与商业化战略' },
+      { label: '需求与调研类', desc: '需求采集、用户调研与竞品分析' },
+      { label: '规划与设计类', desc: '产品规划、方案设计与原型规范' },
+      { label: '研发与交付类', desc: '研发协同、测试验收与发布上线' },
+      { label: '运营与商业化类', desc: '数据运营、增长与客户成功' },
+    ]
+  }
+  const cards = cats.map((c, i) => ({
+    label: c.label || c.name,
+    count: cc[c.label || c.name] || 0,
+    desc: CATEGORY_DESC[c.label || c.name] || c.desc || '上传的配套资源',
+    accent: CATEGORY_ACCENT[c.label || c.name] || CATEGORY_PALETTE[i % CATEGORY_PALETTE.length],
+  }))
+  return cards
 }
 
 // 根据文件名推导 fileType（支持 docx/xlsx/md，其余返回 null）
@@ -235,11 +300,7 @@ function EntryRow({ entry, onNavigate, onDelete }) {
 
 function EntryList({ entries, onNavigate, onDelete, emptyText = '暂无内容' }) {
   if (!entries.length) {
-    return (
-      <div className="rounded-xl border border-dashed border-gray-200 bg-white py-12 text-center text-sm text-gray-400">
-        {emptyText}
-      </div>
-    )
+    return <PageState type="empty" title={emptyText} />
   }
   return (
     <ul className="space-y-2">
@@ -281,30 +342,47 @@ function ConfirmDialog({ open, title, desc, onCancel, onConfirm }) {
 }
 
 // ============ 各视图 ============
-function OverviewView({ onNavigate, formCount = 0 }) {
-  const statNav = { 'md 文件': 'overview', 篇正文: 'overview', 个表单: 'forms' }
+function OverviewView({ onNavigate, formCount = 0, overviewStats = null, dynamicCategories = [] }) {
+  const { currentPlatform } = usePlatform()
+  const meta = platformMeta(currentPlatform)
+  const stats = overviewStats
+    ? [
+        { value: overviewStats.resourceCount, unit: '', label: '个附件', to: 'forms' },
+        { value: overviewStats.articleCount, unit: '', label: '篇正文', to: 'overview' },
+        { value: overviewStats.topicCount, unit: '', label: '个专题', to: 'overview' },
+        { value: overviewStats.archivedNodeCount, unit: '', label: '个有内容阶段', to: 'overview' },
+        { value: overviewStats.recentResourceCount, unit: '', label: '近30天更新文件', to: 'recent' },
+      ]
+    : []
+
+  const categoryCards = buildCategoryCards(overviewStats?.categoryCounts, dynamicCategories, currentPlatform)
+
+  // 「阶段（目录）」区：从 Zustand 目录树 store 读取，与左侧目录共享同一份数据，增删改后自动联动
+  const treeNodes = useTreeStore((s) => s.treeNodes)
+  const idSet = new Set(treeNodes.map((n) => n.id))
+  const stageNodes = treeNodes
+    .filter((n) => !n.parent_id || !idSet.has(n.parent_id))
+    .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
 
   return (
     <>
       {/* 主标题区 */}
       <section className="mt-5">
         <h2 className="text-[26px] font-bold leading-tight text-gray-900">
-          B端产品知识库
+          {meta.title}
         </h2>
         <p className="mt-2 max-w-2xl text-sm leading-relaxed text-gray-500">
-          按 B端产品全流程组织的个人知识资产库，覆盖从市场洞察到客户成功的关键链路，汇聚方法、模板与实战沉淀，让每一次产品决策都有据可依。
+          {meta.overview.desc}
         </p>
       </section>
 
       {/* 第一排数据卡片 */}
-      <section className="mt-6 grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-6">
+      <section className="mt-6 grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-5">
         {stats.map((s) => (
           <div
             key={s.label}
-            onClick={() => statNav[s.label] && onNavigate(statNav[s.label])}
-            className={`rounded-xl border border-gray-200 bg-white p-4 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${
-              statNav[s.label] ? 'cursor-pointer' : ''
-            }`}
+            onClick={() => s.to && onNavigate(s.to)}
+            className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md cursor-pointer"
           >
             <div className="text-2xl font-bold tabular-nums text-gray-900">
               {s.value}
@@ -331,64 +409,69 @@ function OverviewView({ onNavigate, formCount = 0 }) {
             <ArrowRightIcon className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
           </button>
         </div>
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 xl:grid-cols-5">
-          {formCategories.map((f) => (
-            <div
-              key={f.label}
-              onClick={() => onNavigate('forms')}
-              className="flex cursor-pointer items-center gap-3 rounded-xl border border-gray-200 bg-white p-4 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md"
-            >
-              <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-lg font-bold text-white ${CATEGORY_ACCENT[f.label] || 'bg-gray-400'}`}>
-                {f.count}
-              </div>
-              <div className="min-w-0">
-                <div className="text-sm font-semibold text-gray-900">
-                  {f.label}
+        {categoryCards.length === 0 ? (
+          <PageState type="empty" title="暂无上传的配套资源" description="请先在「管理中心」为当前端添加业务分类，或上传配套资源后自动归入对应分类" />
+        ) : (
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 xl:grid-cols-5">
+            {categoryCards.map((f) => (
+              <div
+                key={f.label}
+                onClick={() => onNavigate('forms', f.label)}
+                className="flex cursor-pointer items-center gap-3 rounded-xl border border-gray-200 bg-white p-4 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md"
+              >
+                <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-lg font-bold text-white ${f.accent}`}>
+                  {f.count}
                 </div>
-                <div className="truncate text-xs text-gray-400">{f.desc}</div>
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-gray-900">
+                    {f.label}
+                  </div>
+                  <div className="truncate text-xs text-gray-400">{f.desc}</div>
+                </div>
               </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </section>
 
-      {/* 阶段 */}
+      {/* 阶段（目录） */}
       <section className="mt-8 pb-4">
         <div className="mb-1 flex items-baseline justify-between">
-          <h3 className="text-base font-semibold text-gray-900">{stages.length} 个阶段</h3>
+          <h3 className="text-base font-semibold text-gray-900">{stageNodes.length} 个阶段</h3>
           <span className="text-xs text-gray-400">
             按工作流组织，点开即进入该阶段全部内容
           </span>
         </div>
-        <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-          {stages.map((s) => (
-            <div
-              key={s.no}
-              onClick={() => onNavigate(`stage:${s.no}`)}
-              className="group cursor-pointer rounded-xl border border-gray-200 bg-white p-4 shadow-sm transition hover:-translate-y-0.5 hover:border-gray-300 hover:shadow-md"
-            >
-              <div className="flex items-start justify-between">
-                <span className="text-lg font-bold tabular-nums leading-none text-gray-200 transition group-hover:text-blue-300">
-                  {s.no}
-                </span>
-                <div className="flex shrink-0 gap-1.5">
-                  <span className="rounded-md bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-600">
-                    {s.articles} 篇正文
-                  </span>
-                  <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-600">
-                    表 {s.tables}
+        {stageNodes.length === 0 ? (
+          <div className="mt-3">
+            <PageState type="empty" title="暂无目录节点" description="请先到左侧「我的知识库」创建" />
+          </div>
+        ) : (
+          <div
+            className="mt-3 grid gap-4"
+            style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))' }}
+          >
+            {stageNodes.map((node, idx) => (
+              <div
+                key={node.id}
+                onClick={() => onNavigate(`node:${node.id}`)}
+                className="group cursor-pointer rounded-xl border border-gray-200 bg-white p-4 shadow-sm transition hover:-translate-y-0.5 hover:border-gray-300 hover:shadow-md"
+              >
+                <div className="flex items-start justify-between">
+                  <span className="text-lg font-bold tabular-nums leading-none text-gray-200 transition group-hover:text-blue-300">
+                    {String(idx).padStart(2, '0')}
                   </span>
                 </div>
+                <h4 className="mt-3 text-sm font-semibold text-gray-900">
+                  {node.name}
+                </h4>
+                <p className="mt-1 text-xs leading-relaxed text-gray-500">
+                  {node.description || '暂无描述'}
+                </p>
               </div>
-              <h4 className="mt-3 text-sm font-semibold text-gray-900">
-                {s.title}
-              </h4>
-              <p className="mt-1 text-xs leading-relaxed text-gray-500">
-                {s.desc}
-              </p>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </section>
     </>
   )
@@ -415,14 +498,18 @@ function StageView({ no, onOverview, onNavigate, extraForms = [], notify }) {
   const [topicSubmitting, setTopicSubmitting] = useState(false)
   const newTopicTitleRef = useRef(null)
   const [topicToDelete, setTopicToDelete] = useState(null)
+  const [loadError, setLoadError] = useState(null)
 
   // 加载该阶段的专题列表
   const reloadTopics = async () => {
+    setLoadError(null)
     try {
       const rows = await fetchTopicsByStage(no)
       setDbTopics(rows)
     } catch (err) {
       console.warn('[StageView reload topics]', err)
+      setLoadError(err.message || '加载专题失败')
+      setDbTopics([])
     }
   }
 
@@ -603,10 +690,20 @@ function StageView({ no, onOverview, onNavigate, extraForms = [], notify }) {
         </div>
 
         {/* 空状态：dbTopics 已加载但为 0 */}
-        {dbTopics && dbTopics.length === 0 ? (
-          <div className="mt-4 rounded-xl border border-dashed border-gray-200 bg-white py-12 text-center">
-            <div className="text-sm font-medium text-gray-500">暂无专题</div>
-            <div className="mt-1 text-xs text-gray-400">点击右上角「新增专题」创建第一个</div>
+        {loadError ? (
+          <div className="mt-4">
+            <PageState
+              type="error"
+              description={loadError}
+              onRetry={() => {
+                reloadTopics()
+                reloadStats()
+              }}
+            />
+          </div>
+        ) : dbTopics && dbTopics.length === 0 ? (
+          <div className="mt-4">
+            <PageState type="empty" title="暂无专题" description="点击右上角「新增专题」创建第一个" />
           </div>
         ) : (
           <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -800,9 +897,7 @@ function StageView({ no, onOverview, onNavigate, extraForms = [], notify }) {
         {/* 表单列表 */}
         <div className="mt-3 space-y-2">
           {stageForms.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-gray-200 bg-white py-8 text-center text-sm text-gray-400">
-              本阶段暂无可下载的模板，请到左侧「我的目录」对应节点上传
-            </div>
+            <PageState type="empty" compact title="本阶段暂无可下载的模板" description="请到左侧「我的知识库」对应节点上传" />
           ) : (
             stageForms.map((f) => (
               <div
@@ -1076,6 +1171,7 @@ function TopicView({
   const [loading, setLoading] = useState(false)
   // 该专题的 DB 元信息（title / description / status 等），用于在 Hero 显示真实描述
   const [topicMeta, setTopicMeta] = useState(null)
+  const [loadError, setLoadError] = useState(null)
 
   // 判断是否是 nodeId 模式（stageNo 不是数字阶段号时，说明是自定义节点）
   const isNodeMode = !/^\d{2}$/.test(stageNo)
@@ -1084,6 +1180,7 @@ function TopicView({
   // 优先用 kb_topics.uuid 查；找不到 uuid 时降级用旧的 `${stageNo}-${topicNo}` 字符串 key 兜底
   const reload = async () => {
     setLoading(true)
+    setLoadError(null)
     try {
       let uuidKey = null
       if (isNodeMode) {
@@ -1112,6 +1209,7 @@ function TopicView({
       setArticles(rows)
     } catch (err) {
       console.warn('[TopicView reload]', err)
+      setLoadError(err.message || '加载文章失败')
       setArticles([])
     } finally {
       setLoading(false)
@@ -1133,9 +1231,7 @@ function TopicView({
       return (
         <div className="mt-2">
           <BackLink onClick={onBack} />
-          <div className="rounded-xl border border-dashed border-gray-200 bg-white py-12 text-center text-sm text-gray-400">
-            专题不存在或已被移除
-          </div>
+          <PageState type="empty" title="专题不存在或已被移除" />
         </div>
       )
     }
@@ -1304,12 +1400,11 @@ function TopicView({
         </div>
         <div className="mt-3 space-y-2">
           {loading ? (
-            <LoadingDots />
+            <PageState type="loading" />
+          ) : loadError ? (
+            <PageState type="error" description={loadError} onRetry={reload} />
           ) : allArticles.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-gray-200 bg-white py-12 text-center">
-              <div className="text-sm font-medium text-gray-500">暂无文章</div>
-              <div className="mt-1 text-xs text-gray-400">点击右上角「+ 新增文章」创建第一篇</div>
-            </div>
+            <PageState type="empty" title="暂无文章" description="点击右上角「+ 新增文章」创建第一篇" />
           ) : (
             allArticles.map((a, idx) => (
               <div
@@ -1712,7 +1807,7 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
   if (loading) {
     return (
       <div className="mt-2 pb-4">
-        <LoadingDots />
+        <PageState type="loading" />
       </div>
     )
   }
@@ -1964,13 +2059,15 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
   )
 }
 
-function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm }) {
+function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm, initialCategory = null, dynamicCats = [] }) {
   const [pendingDelete, setPendingDelete] = useState(null)
   // 数据唯一来源：kb_stage_resources（左侧目录节点上传的资源）
   const forms = extraForms
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState(() => new Set())
   const [toast, setToast] = useState('')
+  // 从首页分类卡片带参跳转时，预选的分类（null = 展示全部）
+  const [activeCategory, setActiveCategory] = useState(initialCategory)
   const kw = query.trim().toLowerCase()
 
   useEffect(() => {
@@ -1979,8 +2076,9 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm }) {
     return () => clearTimeout(t)
   }, [toast])
 
-  // 标准 5 个业务场景分类（只显示有上传条目的分类）
-  const grouped = formCategories
+  // 分类分组：仅按当前端动态分类分组，空则不回退到写死分类
+  const catSource = dynamicCats.length > 0 ? dynamicCats.map((c) => ({ label: c.name, desc: c.description })) : []
+  const grouped = catSource
     .map((c) => ({
       ...c,
       items: forms
@@ -1990,8 +2088,8 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm }) {
         .sort((a, b) => (a.updated || '').localeCompare(b.updated || '')),
     }))
     .filter((g) => g.items.length > 0)
-  // 兜底分组：category 不属于标准 5 类的统一归到这里
-  const standardLabels = new Set(formCategories.map((c) => c.label))
+  // 兜底分组：category 不属于动态分类列表的统一归到这里
+  const standardLabels = new Set((dynamicCats.length > 0 ? dynamicCats : []).map((c) => c.name || c.label))
   const fallbackItems = forms
     .filter((f) => !standardLabels.has(f.category) && (!kw || f.title.toLowerCase().includes(kw)))
     .sort((a, b) => (a.updated || '').localeCompare(b.updated || ''))
@@ -2003,8 +2101,11 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm }) {
       items: fallbackItems,
     })
   }
-  const visibleGroups = kw ? grouped.filter((g) => g.items.length > 0) : grouped
-  const matchedTotal = grouped.reduce((s, g) => s + g.items.length, 0)
+  // 按预选分类过滤：activeCategory 非空时只显示该分组
+  const visibleGroups = activeCategory
+    ? grouped.filter((g) => g.label === activeCategory)
+    : (kw ? grouped.filter((g) => g.items.length > 0) : grouped)
+  const matchedTotal = visibleGroups.reduce((s, g) => s + g.items.length, 0)
 
   const toggleCollapse = (label) => {
     setCollapsed((prev) => {
@@ -2025,7 +2126,7 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm }) {
   return (
     <div className="mt-2 pb-4">
       <BackLink onClick={onOverview} />
-      <p className="mt-3 text-sm text-gray-500">从左侧「我的目录」各节点上传的配套资源会统一展示在这里，按业务场景分组。点击「下载」获取文件，点击「删除」彻底清理（云端文件 + 数据库记录）。</p>
+      <p className="mt-3 text-sm text-gray-500">从左侧「我的知识库」各节点上传的配套资源会统一展示在这里，按业务场景分组。点击「下载」获取文件，点击「删除」彻底清理（云端文件 + 数据库记录）。</p>
 
       {toast && (
         <div className="pointer-events-none fixed right-6 top-6 z-50 rounded-lg bg-gray-900 px-4 py-2.5 text-sm font-medium text-white shadow-lg">
@@ -2049,8 +2150,18 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm }) {
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="在手边表单中搜索..."
-          className="w-full rounded-lg border border-gray-200 bg-white py-2.5 pl-9 pr-3 text-sm text-gray-800 shadow-sm outline-none transition placeholder:text-gray-400 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+          className="w-full rounded-lg border border-gray-200 bg-white py-2.5 pl-9 pr-9 text-sm text-gray-800 shadow-sm outline-none transition placeholder:text-gray-400 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
         />
+        {query.trim() && (
+          <button
+            onClick={() => setQuery('')}
+            className="absolute right-2.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full bg-gray-200 text-gray-500 transition hover:bg-gray-300 hover:text-gray-700"
+          >
+            <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+            </svg>
+          </button>
+        )}
       </div>
       {kw && (
         <p className="mt-2 text-xs text-gray-400">
@@ -2059,15 +2170,44 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm }) {
         </p>
       )}
 
+      {/* 分类筛选条 */}
+      {forms.length > 0 && (
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => setActiveCategory(null)}
+            className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              !activeCategory
+                ? 'bg-blue-600 text-white'
+                : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+            }`}
+          >
+            全部
+          </button>
+          {catSource.map((c) => {
+            const count = grouped.find((g) => g.label === c.label)?.items.length || 0
+            return (
+              <button
+                key={c.label}
+                onClick={() => setActiveCategory(activeCategory === c.label ? null : c.label)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  activeCategory === c.label
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                }`}
+              >
+                {c.label}
+                <span className="ml-1 opacity-70">{count}</span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+
       {/* 分类分组（可收起/展开） */}
       {kw && matchedTotal === 0 ? (
-        <div className="mt-5 rounded-xl border border-dashed border-gray-200 bg-white py-12 text-center text-sm text-gray-400">
-          没有找到匹配的表单，换个关键词试试。
-        </div>
+        <PageState type="empty" title="没有找到匹配的表单" description="换个关键词试试" />
       ) : forms.length === 0 ? (
-        <div className="mt-5 rounded-xl border border-dashed border-gray-200 bg-white py-12 text-center text-sm text-gray-400">
-          还没有表单。请到左侧「我的目录」中选择一个节点，在节点详情页上传配套资源。
-        </div>
+        <PageState type="empty" title="还没有表单" description="请到左侧「我的知识库」中选择一个节点，在节点详情页上传配套资源" />
       ) : (
         <div className="mt-5 space-y-3">
           {visibleGroups.map((g) => {
@@ -2112,9 +2252,12 @@ const NODE_TOPICS_MOCK = [
 ]
 
 function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUploaded, onResourceDeleted, onNodeMetaLoaded }) {
+  const { currentPlatform, currentWorkspace } = usePlatform()
   // 从 fetchTreeNodes 中找到当前节点，提取 title / no / desc
   const [node, setNode] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [nodeError, setNodeError] = useState(null)
+  const [nodeReloadNonce, setNodeReloadNonce] = useState(0)
   const [uploadModalOpen, setUploadModalOpen] = useState(false)
   const [uploadResourceName, setUploadResourceName] = useState('')
   const [selectedFile, setSelectedFile] = useState(null)
@@ -2123,8 +2266,41 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
   const [uploading, setUploading] = useState(false)
   // 防重复提交：useRef 在组件生命周期内不会被 StrictMode 双重执行重置
   const uploadingRef = useRef(false)
-  // 业务场景分类（上传时必须选，便于在手边表单页统一归类）
-  const [resourceCategory, setResourceCategory] = useState(formCategories[0].label)
+  // 业务场景分类：完全动态从 kb_categories 拉取，不写死、不回退到别的端
+  const [resourceCategory, setResourceCategory] = useState('')
+  const [dynamicCategories, setDynamicCategories] = useState([])
+
+  // 拉取当前工作空间下的分类（.eq('workspace_id', currentWorkspace.id)，空则返回空数组）
+  const loadResourceCategories = async () => {
+    try {
+      const rows = await fetchCategories(currentWorkspace?.id, currentPlatform)
+      const list = (rows || []).filter((c) => c.is_active).map((c) => ({ label: c.name, ...c }))
+      setDynamicCategories(list)
+      // 空分类时清空已选分类；否则保持当前选择（若不在列表内则回退到第一个）
+      setResourceCategory((prev) => {
+        if (list.length === 0) return ''
+        return list.some((c) => c.label === prev) ? prev : list[0].label
+      })
+    } catch (e) {
+      console.warn('[NodeDetailView loadResourceCategories]', e?.message)
+      setDynamicCategories([])
+    }
+  }
+
+  // 初次进入 / 切换端 / 工作空间变化时拉取
+  useEffect(() => {
+    loadResourceCategories()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentPlatform, currentWorkspace?.id])
+
+  // 每次打开上传弹窗时，按当前工作空间重新拉取最新分类
+  useEffect(() => {
+    if (uploadModalOpen) loadResourceCategories()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [uploadModalOpen])
+
+  // 动态分类列表；空时由下方 UI 显示「暂无分类」占位
+  const categoryOptions = dynamicCategories
 
   // 专题目录列表（真实数据从 kb_topics 拉取；若为空则用内置示例占位）
   const [topics, setTopics] = useState([])
@@ -2264,6 +2440,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
   useEffect(() => {
     let cancelled = false
     setLoading(true)
+    setNodeError(null)
     // 重置页面内其它依赖 nodeId 的本地状态，避免上一个节点的残留数据串到新节点
     setTopics([])
     setUploadedResources([])
@@ -2297,7 +2474,10 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
         reloadTopics(nodeId)
       } catch (err) {
         console.warn('[fetch tree node by id]', err)
-        if (!cancelled) setNode(null)
+        if (!cancelled) {
+          setNode(null)
+          setNodeError(err.message || '加载节点失败')
+        }
       } finally {
         if (!cancelled) setLoading(false)
       }
@@ -2307,7 +2487,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
       cancelled = true
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nodeId])
+  }, [nodeId, nodeReloadNonce])
 
   // 从 Supabase 加载配套资源列表
   useEffect(() => {
@@ -2464,7 +2644,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
   if (loading) {
     return (
       <div className="mt-2 pb-4">
-        <LoadingDots />
+        <PageState type="loading" />
       </div>
     )
   }
@@ -2472,7 +2652,15 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
   if (!node) {
     return (
       <div className="mt-2 pb-4">
-        <div className="py-12 text-center text-sm text-gray-400">未找到该节点</div>
+        {nodeError ? (
+          <PageState
+            type="error"
+            description={nodeError}
+            onRetry={() => setNodeReloadNonce((n) => n + 1)}
+          />
+        ) : (
+          <PageState type="empty" title="未找到该节点" description="该目录可能已被删除，请返回总览后刷新" />
+        )}
       </div>
     )
   }
@@ -2526,9 +2714,8 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
         </div>
         {/* 空状态：该节点下没有任何专题 */}
         {topics.length === 0 ? (
-          <div className="mt-4 rounded-xl border border-dashed border-gray-200 bg-white py-12 text-center">
-            <div className="text-sm font-medium text-gray-500">暂无专题</div>
-            <div className="mt-1 text-xs text-gray-400">点击右上角「+ 新增专题」创建第一个</div>
+          <div className="mt-4">
+            <PageState type="empty" title="暂无专题" description="点击右上角「+ 新增专题」创建第一个" />
           </div>
         ) : (
         <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -2649,9 +2836,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
         {/* 资源列表 / 空状态 */}
         <div className="mt-3 space-y-2">
           {uploadedResources.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-gray-200 bg-white py-8 text-center text-sm text-gray-400">
-              本阶段暂无可下载的模板，点击右上角「上传到本阶段」添加
-            </div>
+            <PageState type="empty" compact title="本阶段暂无可下载的模板" description="点击右上角「上传到本阶段」添加" />
           ) : (
             uploadedResources.map((r) => (
               <div
@@ -2720,7 +2905,10 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
                 onChange={(e) => setResourceCategory(e.target.value)}
                 className="mt-1.5 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
               >
-                {formCategories.map((c) => (
+                {categoryOptions.length === 0 && (
+                  <option value="" disabled>暂无分类，请去管理中心添加</option>
+                )}
+                {categoryOptions.map((c) => (
                   <option key={c.label} value={c.label}>{c.label}</option>
                 ))}
                 <option value="其他分类">其他分类</option>
@@ -2907,6 +3095,7 @@ function SimpleListView({ title, desc, entries, onOverview, onNavigate, badge })
 function KbEntryView({ entryType, title, desc, onOverview, notify }) {
   const [entries, setEntries] = useState([])
   const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState(null)
   const [editorOpen, setEditorOpen] = useState(false)
   const [editing, setEditing] = useState(null)
   const [titleInput, setTitleInput] = useState('')
@@ -2915,11 +3104,12 @@ function KbEntryView({ entryType, title, desc, onOverview, notify }) {
 
   const reload = async () => {
     setLoading(true)
+    setLoadError(null)
     try {
       const rows = await fetchKbEntries(entryType)
       setEntries(rows)
     } catch (err) {
-      notify?.(`加载${title}失败：${err.message}`)
+      setLoadError(err.message || `加载${title}失败`)
     } finally {
       setLoading(false)
     }
@@ -2994,11 +3184,11 @@ function KbEntryView({ entryType, title, desc, onOverview, notify }) {
 
       <div className="mt-5 space-y-2">
         {loading ? (
-          <LoadingDots />
+          <PageState type="loading" />
+        ) : loadError ? (
+          <PageState type="error" description={loadError} onRetry={reload} />
         ) : entries.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-gray-200 bg-white py-12 text-center text-sm text-gray-400">
-            暂无条目，点击右上角「新增条目」添加
-          </div>
+          <PageState type="empty" title="暂无条目" description="点击右上角「新增条目」添加" />
         ) : (
           entries.map((entry) => (
             <div
@@ -3129,7 +3319,7 @@ function RecentView({ onOverview, onNavigate, entries = [], loading = false }) {
       </p>
       <div className="mt-5">
         {loading ? (
-          <LoadingDots />
+          <PageState type="loading" />
         ) : (
           <EntryList
             entries={entries}
@@ -3167,6 +3357,9 @@ function titleFor(view) {
   if (view === 'overview') return '总览'
   if (view === 'recent') return '最近更新'
   if (view === 'forms') return '手边表单'
+  if (view === 'admin') return ''
+  if (view === 'profile') return ''
+  if (view === 'logout') return ''
   if (view === 'p0') return 'P0 必查'
   if (view === 'templates') return '高频模板'
   if (view === 'pending') return '待补充'
@@ -3191,18 +3384,1045 @@ function titleFor(view) {
   return '总览'
 }
 
+// ============ 登录页视图 ============
+function LoginView({ onClose, notify }) {
+  const [mode, setMode] = useState('login') // login / register / forgot
+  const [name, setName] = useState('')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [confirmPwd, setConfirmPwd] = useState('')
+  const [showPwd, setShowPwd] = useState(false)
+  const [captchaA, setCaptchaA] = useState(() => Math.floor(Math.random() * 9) + 1)
+  const [captchaB, setCaptchaB] = useState(() => Math.floor(Math.random() * 9) + 1)
+  const [captchaAnswer, setCaptchaAnswer] = useState('')
+
+  const [submitting, setSubmitting] = useState(false)
+  const [errorMsg, setErrorMsg] = useState('')
+
+  const setErr = (msg) => {
+    setErrorMsg(msg)
+    notify?.(msg)
+  }
+
+  // 生成新的算术验证码（简单防刷，后续可替换为 hCaptcha）
+  const genCaptcha = () => {
+    setCaptchaA(Math.floor(Math.random() * 9) + 1)
+    setCaptchaB(Math.floor(Math.random() * 9) + 1)
+    setCaptchaAnswer('')
+  }
+
+  const submit = async () => {
+    if (submitting) return
+    setErrorMsg('')
+    if (mode === 'forgot') {
+      if (!email) {
+        setErr('请输入邮箱地址')
+        return
+      }
+      setSubmitting(true)
+      try {
+        await resetPasswordForEmail(email.trim())
+        setErr('重置邮件已发送，请前往邮箱点击链接重置密码')
+        setMode('login')
+      } catch (err) {
+        setErr(err.message)
+      } finally {
+        setSubmitting(false)
+      }
+      return
+    }
+    if (mode === 'register') {
+      if (!name || !email || !password || !confirmPwd) {
+        setErr('请完整填写所有字段')
+        return
+      }
+      if (password !== confirmPwd) {
+        setErr('两次输入的密码不一致')
+        return
+      }
+      if (password.length < 6) {
+        setErr('密码太短，至少需要 6 个字符')
+        return
+      }
+      if (parseInt(captchaAnswer, 10) !== captchaA + captchaB) {
+        setErr('验证码错误，请重新计算')
+        genCaptcha()
+        return
+      }
+      setSubmitting(true)
+      try {
+        const { session } = await signUpUser(email.trim(), password, name.trim())
+        if (!session) {
+          // 开启邮箱验证时，signUp 不会立即返回 session
+          setErr('验证邮件已发送，请前往邮箱点击链接激活账号')
+          setMode('login')
+          return
+        }
+        // 有 session：onAuthStateChange 会自动把 user 置为已登录并跳转
+        notify?.('验证邮件已发送，请前往邮箱点击链接激活账号')
+      } catch (err) {
+        setErr(err.message)
+      } finally {
+        setSubmitting(false)
+      }
+      return
+    }
+    if (!email || !password) {
+      setErr('请填写邮箱和密码')
+      return
+    }
+    setSubmitting(true)
+    try {
+      await signInUser(email.trim(), password)
+      // 成功后由 onAuthStateChange 触发跳转到总览，无需手动关闭
+    } catch (err) {
+      setErr(err.message)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/40 p-6 backdrop-blur-sm">
+      <div className="flex w-full max-w-[900px] overflow-hidden rounded-2xl bg-white shadow-2xl">
+        {/* ===== 左栏：品牌展示 ===== */}
+        <div className="relative hidden w-[45%] flex-col justify-between overflow-hidden bg-gradient-to-br from-blue-50 to-indigo-50 p-10 md:flex">
+          {/* 顶部 Logo */}
+          <div className="flex items-center gap-3">
+            <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-blue-600 text-lg font-bold text-white shadow-md">
+              知
+            </div>
+            <div>
+              <div className="text-lg font-bold text-gray-900">产品知识库</div>
+              <div className="text-xs tracking-widest text-gray-400">PRODUCT KNOWLEDGE</div>
+            </div>
+          </div>
+
+          {/* 中间标语 */}
+          <div className="relative z-10">
+            <div className="text-sm font-semibold tracking-widest text-blue-600">YOUR KNOWLEDGE SPACE</div>
+            <h2 className="mt-4 text-[32px] font-bold leading-snug text-gray-900">
+              让知识沉淀，<br />让每一步更有依据。
+            </h2>
+            <p className="mt-5 text-sm leading-relaxed text-gray-500">
+              从产品方法到实用模板，在这里找到工作所需的思路与工具。
+            </p>
+          </div>
+
+          {/* 底部 */}
+          <div className="relative z-10 flex items-center gap-2 text-xs text-gray-400">
+            <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />
+            为产品工作者打造的知识空间
+          </div>
+
+          {/* 装饰弧线 */}
+          <div className="pointer-events-none absolute -bottom-24 -left-16 h-64 w-64 rounded-full border-[30px] border-white/50" />
+        </div>
+
+        {/* ===== 右栏：表单 ===== */}
+        <div className="relative w-full p-10 md:w-[55%]">
+          {/* 关闭按钮（作为页面时无 onClose，即不显示） */}
+          {onClose && (
+            <button
+              onClick={onClose}
+              className="absolute right-6 top-6 flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 transition hover:bg-gray-100 hover:text-gray-600"
+            >
+              <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            </button>
+          )}
+
+          <div className="text-xs font-semibold tracking-widest text-blue-600">
+            {mode === 'login' ? 'WELCOME BACK' : 'GET STARTED'}
+          </div>
+          <h2 className="mt-3 text-3xl font-bold text-gray-900">
+            {mode === 'forgot' ? '重置密码' : mode === 'login' ? '欢迎回来' : '创建你的账号'}
+          </h2>
+          <p className="mt-2 text-sm text-gray-400">
+            {mode === 'forgot'
+              ? '输入注册邮箱，我们会发送重置链接。'
+              : mode === 'login'
+                ? '登录后继续使用你的产品知识空间。'
+                : '注册后即可拥有属于自己的知识库账号。'}
+          </p>
+
+          {/* Tab 切换 */}
+          {mode !== 'forgot' && (
+            <div className="mt-6 flex gap-6 border-b border-gray-100">
+              {[
+                { key: 'login', label: '登录' },
+                { key: 'register', label: '注册' },
+              ].map((t) => (
+                <button
+                  key={t.key}
+                  onClick={() => { setErrorMsg(''); setMode(t.key) }}
+                  className={`relative pb-3 text-sm font-medium transition ${
+                    mode === t.key ? 'text-blue-600' : 'text-gray-400 hover:text-gray-600'
+                  }`}
+                >
+                  {t.label}
+                  {mode === t.key && <span className="absolute inset-x-0 bottom-0 h-0.5 bg-blue-600" />}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* 表单 */}
+          <div className="mt-6 space-y-5">
+            {mode === 'register' && (
+              <div>
+                <label className="text-sm font-medium text-gray-700">称呼</label>
+                <input
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="怎么称呼你"
+                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                />
+              </div>
+            )}
+            <div>
+              <label className="text-sm font-medium text-gray-700">邮箱</label>
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="请输入邮箱地址"
+                className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+              />
+            </div>
+            {mode !== 'forgot' && (
+            <div>
+              <label className="text-sm font-medium text-gray-700">密码</label>
+              <div className="relative mt-2">
+                <input
+                  type={showPwd ? 'text' : 'password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder={mode === 'login' ? '请输入密码' : '至少 8 个字符'}
+                  className="w-full rounded-xl border border-gray-200 bg-white px-4 py-3 pr-14 text-sm outline-none transition placeholder:text-gray-300 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                />
+                <button
+                  onClick={() => setShowPwd((v) => !v)}
+                  className="absolute right-4 top-1/2 -translate-y-1/2 text-xs text-gray-400 transition hover:text-gray-600"
+                >
+                  {showPwd ? '隐藏' : '显示'}
+                </button>
+              </div>
+              {mode === 'login' && (
+                <div className="mt-2 flex justify-end">
+                  <button
+                    onClick={() => { setErrorMsg(''); setMode('forgot') }}
+                    className="text-xs text-gray-400 transition hover:text-blue-600"
+                  >
+                    忘记密码？
+                  </button>
+                </div>
+              )}
+            </div>
+            )}
+            {mode === 'register' && (
+              <div>
+                <label className="text-sm font-medium text-gray-700">确认密码</label>
+                <input
+                  type={showPwd ? 'text' : 'password'}
+                  value={confirmPwd}
+                  onChange={(e) => setConfirmPwd(e.target.value)}
+                  placeholder="再次输入密码"
+                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                />
+              </div>
+            )}
+            {mode === 'register' && (
+              <div>
+                <label className="text-sm font-medium text-gray-700">验证码</label>
+                <div className="mt-2 flex items-center gap-2">
+                  <input
+                    value={captchaAnswer}
+                    onChange={(e) => setCaptchaAnswer(e.target.value)}
+                    placeholder="计算结果"
+                    inputMode="numeric"
+                    className="min-w-0 flex-1 rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                  />
+                  <div className="flex shrink-0 items-center rounded-xl border border-gray-200 bg-gray-50 px-3 py-3 text-sm font-semibold text-gray-700">
+                    {captchaA} + {captchaB} = ?
+                  </div>
+                  <button
+                    onClick={genCaptcha}
+                    type="button"
+                    className="shrink-0 text-xs text-blue-600 transition hover:underline"
+                  >
+                    换一题
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {errorMsg && (
+              <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs leading-relaxed text-red-600">
+                {errorMsg}
+              </p>
+            )}
+
+            <button
+              onClick={submit}
+              disabled={submitting}
+              className="w-full rounded-xl bg-blue-600 py-3.5 text-sm font-semibold text-white shadow-md transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {submitting ? '处理中…' : mode === 'forgot' ? '发送重置邮件' : mode === 'login' ? '登录知识库' : '创建账号'}
+            </button>
+
+            {mode === 'forgot' ? (
+              <p className="text-center text-xs text-gray-400">
+                <button
+                  onClick={() => { setErrorMsg(''); setMode('login') }}
+                  className="font-medium text-blue-600 hover:underline"
+                >
+                  返回登录
+                </button>
+              </p>
+            ) : (
+              <p className="text-center text-xs text-gray-400">
+                {mode === 'login' ? '还没有账号？' : '已有账号？'}{' '}
+                <button
+                  onClick={() => { setErrorMsg(''); setMode(mode === 'login' ? 'register' : 'login') }}
+                  className="font-medium text-blue-600 hover:underline"
+                >
+                  {mode === 'login' ? '立即注册' : '返回登录'}
+                </button>
+              </p>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ============ 个人设置视图 ============
+function ProfileView({ user, notify, onBack, onUserUpdated }) {
+  const [name, setName] = useState(user?.user_metadata?.name || '')
+  const [saving, setSaving] = useState(false)
+  const [msg, setMsg] = useState('')
+
+  // 用户变化时（如登录后恢复会话）同步输入框
+  useEffect(() => {
+    setName(user?.user_metadata?.name || '')
+  }, [user?.id])
+
+  const save = async () => {
+    const trimmed = name.trim()
+    if (!trimmed) {
+      setMsg('称呼不能为空')
+      notify?.('称呼不能为空')
+      return
+    }
+    setSaving(true)
+    setMsg('')
+    try {
+      const updated = await updateUserProfile({ name: trimmed })
+      onUserUpdated?.(updated)
+      setMsg('保存成功')
+      notify?.('已更新称呼')
+    } catch (err) {
+      setMsg(err.message)
+      notify?.(err.message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div>
+      <BackLink onClick={onBack} />
+      <div className="max-w-2xl rounded-2xl border border-gray-200 bg-white p-8 shadow-sm">
+        <h2 className="text-xl font-semibold text-gray-900">个人设置</h2>
+        <p className="mt-1 text-sm text-gray-400">管理你的账号资料与称呼。</p>
+
+        <div className="mt-8 space-y-6">
+          <div>
+            <label className="text-sm font-medium text-gray-700">邮箱（不可修改）</label>
+            <input
+              value={user?.email || ''}
+              disabled
+              className="mt-2 w-full rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 text-sm text-gray-500"
+            />
+          </div>
+          <div>
+            <label className="text-sm font-medium text-gray-700">称呼</label>
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="怎么称呼你"
+              className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+            />
+          </div>
+
+          {msg && (
+            <p className="rounded-lg border border-blue-100 bg-blue-50 px-3 py-2 text-xs text-blue-600">{msg}</p>
+          )}
+
+          <div className="flex justify-end gap-3">
+            <button
+              onClick={() => { setName(user?.user_metadata?.name || ''); setMsg('') }}
+              className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
+            >
+              重置
+            </button>
+            <button
+              onClick={save}
+              disabled={saving}
+              className="rounded-lg bg-blue-600 px-5 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {saving ? '保存中…' : '保存'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ============ 管理中心视图 ============
+function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategoriesChanged }) {
+  const { currentPlatform, currentWorkspace, setCurrentPlatform } = usePlatform()
+  const [tab, setTab] = useState('workspace') // workspace / category
+
+  // ---- 工作空间数据 ----
+  const [workspaces, setWorkspaces] = useState([])
+  const [wsLoading, setWsLoading] = useState(false)
+
+  // ---- 分类数据 ----
+  const [categories, setCategories] = useState([])
+  const [catLoading, setCatLoading] = useState(false)
+
+  // ---- 大盘统计（跨端汇总） ----
+  const [dashboard, setDashboard] = useState(null)
+
+  const loadDashboard = async () => {
+    try {
+      const data = await fetchGlobalDashboard()
+      setDashboard(data)
+    } catch (e) {
+      console.warn('[loadDashboard]', e?.message)
+    }
+  }
+
+  const loadWorkspaces = async () => {
+    setWsLoading(true)
+    try {
+      const rows = await fetchWorkspaces()
+      setWorkspaces(rows || [])
+    } catch (e) {
+      notify?.(`加载工作空间失败：${e.message}`)
+    } finally {
+      setWsLoading(false)
+    }
+  }
+
+  const loadCategories = async () => {
+    setCatLoading(true)
+    try {
+      const rows = await fetchCategories(currentWorkspace?.id, currentPlatform)
+      setCategories(rows || [])
+    } catch (e) {
+      notify?.(`加载分类失败：${e.message}`)
+    } finally {
+      setCatLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    loadWorkspaces()
+    loadDashboard()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
+    if (tab === 'category') loadCategories()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, currentPlatform])
+
+  // ---- 工作空间编辑弹窗 ----
+  const [wsEdit, setWsEdit] = useState(null) // null / { id?, platform, name, ... }
+  const [wsSaving, setWsSaving] = useState(false)
+
+  const saveWorkspace = async () => {
+    if (!wsEdit?.platform || !wsEdit?.name) {
+      notify?.('请填写端标识和名称')
+      return
+    }
+    setWsSaving(true)
+    try {
+      if (wsEdit.id) {
+        await updateWorkspace(wsEdit.id, wsEdit)
+        notify?.('工作空间已更新')
+      } else {
+        await insertWorkspace(wsEdit)
+        notify?.('工作空间已新增')
+      }
+      setWsEdit(null)
+      loadWorkspaces()
+      onWorkspacesChanged?.() // 同步刷新侧边栏下拉
+      loadDashboard()
+    } catch (e) {
+      notify?.(`保存失败：${e.message}`)
+    } finally {
+      setWsSaving(false)
+    }
+  }
+
+  const removeWorkspace = async (row) => {
+    if (!window.confirm(`确定删除「${row.name}」？该端下的数据不会自动删除。`)) return
+    try {
+      await deleteWorkspace(row.id)
+      notify?.('工作空间已删除')
+      loadWorkspaces()
+      onWorkspacesChanged?.() // 同步刷新侧边栏下拉
+      loadDashboard()
+    } catch (e) {
+      notify?.(`删除失败：${e.message}`)
+    }
+  }
+
+  // ---- 分类编辑弹窗 ----
+  const [catEdit, setCatEdit] = useState(null)
+  const [catSaving, setCatSaving] = useState(false)
+
+  const saveCategory = async () => {
+    if (!catEdit?.name) {
+      notify?.('请填写分类名')
+      return
+    }
+    setCatSaving(true)
+    try {
+      if (catEdit.id) {
+        await updateCategory(catEdit.id, catEdit)
+        notify?.('分类已更新')
+      } else {
+        await insertCategory({ ...catEdit, platform: currentPlatform, workspaceId: currentWorkspace?.id })
+        notify?.('分类已新增')
+      }
+      setCatEdit(null)
+      loadCategories()
+      onCategoriesChanged?.()
+    } catch (e) {
+      notify?.(`保存失败：${e.message}`)
+    } finally {
+      setCatSaving(false)
+    }
+  }
+
+  const removeCategory = async (row) => {
+    if (!window.confirm(`确定删除分类「${row.name}」？已上传的文件不会自动删除。`)) return
+    try {
+      await deleteCategory(row.id)
+      notify?.('分类已删除')
+      loadCategories()
+      onCategoriesChanged?.()
+    } catch (e) {
+      notify?.(`删除失败：${e.message}`)
+    }
+  }
+
+  return (
+    <section className="mt-2">
+      {/* 页头 */}
+      <div>
+        <h2 className="text-[22px] font-bold text-gray-900">管理中心</h2>
+        <p className="mt-1 text-sm text-gray-500">管理工作空间（端）与手边表单分类配置，配置只对当前账号生效。</p>
+      </div>
+
+      {/* 大盘统计卡片 */}
+      <div className="mt-6">
+        <div className="flex items-center justify-between">
+          <h3 className="text-base font-semibold text-gray-900">数据概览</h3>
+          <span className="text-xs text-gray-400">当前账号可见内容</span>
+        </div>
+        <div className="mt-3 grid grid-cols-2 gap-3 md:grid-cols-5">
+          {[
+            { label: '工作空间', value: dashboard?.workspaceCount, color: 'bg-blue-500' },
+            { label: '表单分类', value: dashboard?.categoryCount, color: 'bg-indigo-500' },
+            { label: '累计文件', value: dashboard?.resourceCount, color: 'bg-emerald-500' },
+            { label: '正文文章', value: dashboard?.articleCount, color: 'bg-amber-500' },
+            { label: '专题目录', value: dashboard?.topicCount, color: 'bg-rose-500' },
+          ].map((s) => (
+            <div key={s.label} className="rounded-xl border border-gray-200 bg-white p-4">
+              <div className="flex items-center gap-2">
+                <span className={`h-2 w-2 rounded-full ${s.color}`} />
+                <span className="text-xs text-gray-500">{s.label}</span>
+              </div>
+              <div className="mt-2 text-2xl font-bold text-gray-900">
+                {s.value != null ? s.value : '—'}
+              </div>
+            </div>
+          ))}
+        </div>
+        <p className="mt-3 text-xs text-gray-400">文件数沿用内置库的展示统计，文章和专题按内置目录汇总；新增个人空间目前为空。</p>
+      </div>
+
+      {/* Tab 切换 */}
+      <div className="mt-5 flex gap-1 border-b border-gray-200">
+        {[
+          { key: 'workspace', label: '工作空间管理' },
+          { key: 'category', label: '表单分类管理' },
+        ].map((t) => (
+          <button
+            key={t.key}
+            onClick={() => setTab(t.key)}
+            className={`relative px-4 py-2.5 text-sm font-medium transition ${
+              tab === t.key ? 'text-blue-600' : 'text-gray-500 hover:text-gray-700'
+            }`}
+          >
+            {t.label}
+            {tab === t.key && <span className="absolute inset-x-0 bottom-0 h-0.5 bg-blue-600" />}
+          </button>
+        ))}
+      </div>
+
+      {/* ===== 工作空间管理 ===== */}
+      {tab === 'workspace' && (
+        <div className="mt-6">
+          {/* 访客模式提示条 */}
+          {!user && (
+            <div className="rounded-xl border border-blue-100 bg-blue-50/60 px-5 py-4">
+              <p className="text-sm text-gray-600">当前为访客模式，可以查看内置配置。请使用右上角 "登录 / 注册" 后新增或修改个人配置。</p>
+            </div>
+          )}
+
+          <div className="mt-5 flex items-end justify-between">
+            <div>
+              <h3 className="text-base font-semibold text-gray-900">工作空间</h3>
+              <p className="mt-1 text-xs text-gray-400">共 {workspaces.length} 个端</p>
+            </div>
+            <button
+              onClick={() => setWsEdit({ platform: '', name: '', description: '', icon: '知', color: '#2563eb', sortOrder: 99 })}
+              className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700"
+            >
+              + 新增端
+            </button>
+          </div>
+          <p className="mt-2 text-xs text-gray-400">内置 B/C 端保留原有内容；新增的端从空目录开始。</p>
+
+          {wsLoading ? (
+            <PageState type="loading" />
+          ) : (
+            <div className="mt-4 overflow-hidden rounded-xl border border-gray-200 bg-white">
+              {workspaces.map((ws, idx) => (
+                <div
+                  key={ws.id}
+                  className={`flex items-center justify-between px-5 py-4 ${idx > 0 ? 'border-t border-gray-100' : ''}`}
+                >
+                  <div className="flex items-center gap-4">
+                    <div
+                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-base font-bold"
+                      style={{ backgroundColor: `${ws.color || '#2563eb'}14`, color: ws.color || '#2563eb' }}
+                    >
+                      {ws.icon || (ws.platform || '知').charAt(0)}
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[15px] font-semibold text-gray-900">{ws.name}</span>
+                        {ws.is_default && (
+                          <span className="rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-500">内置</span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 text-xs text-gray-400">{ws.description || '面向企业产品全流程'}</div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {currentWorkspace?.id !== ws.id ? (
+                      <button
+                        onClick={() => setCurrentPlatform(ws.platform)}
+                        className="rounded-lg border border-blue-200 px-4 py-2 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
+                      >
+                        启用
+                      </button>
+                    ) : (
+                      <span className="rounded-lg border border-blue-100 bg-blue-50 px-4 py-2 text-xs font-medium text-blue-600">
+                        使用中
+                      </span>
+                    )}
+                    <button
+                      onClick={() => setWsEdit({ ...wsEdit, id: ws.id, platform: ws.platform, name: ws.name, description: ws.description, icon: ws.icon, color: ws.color, sortOrder: ws.sort_order, isActive: ws.is_active, is_default: ws.is_default })}
+                      className="rounded-lg border border-gray-200 px-4 py-2 text-xs font-medium text-gray-600 transition hover:bg-gray-50"
+                    >
+                      编辑
+                    </button>
+                    {!ws.is_default && (
+                      <button
+                        onClick={() => removeWorkspace(ws)}
+                        className="rounded-lg border border-red-200 px-4 py-2 text-xs font-medium text-red-500 transition hover:bg-red-50"
+                      >
+                        删除
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+              {workspaces.length === 0 && (
+                <div className="px-5 py-10 text-center text-sm text-gray-400">暂无工作空间</div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ===== 表单分类管理 ===== */}
+      {tab === 'category' && (
+        <div className="mt-6">
+          <div className="flex items-end justify-between">
+            <div>
+              <h3 className="text-base font-semibold text-gray-900">表单分类</h3>
+              <p className="mt-1 text-xs text-gray-400">当前端：{currentPlatform} · 共 {categories.length} 个分类</p>
+            </div>
+            <button
+              onClick={() => setCatEdit({ name: '', description: '', icon: '📁', color: '#eff6ff', sortOrder: 99, isActive: true })}
+              className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700"
+            >
+              + 新增分类
+            </button>
+          </div>
+
+          {catLoading ? (
+            <PageState type="loading" />
+          ) : (
+            <div className="mt-4 overflow-hidden rounded-xl border border-gray-200 bg-white">
+              <table className="w-full text-sm">
+                <thead className="bg-gray-50 text-left text-xs text-gray-500">
+                  <tr>
+                    <th className="px-4 py-2.5 font-medium">图标</th>
+                    <th className="px-4 py-2.5 font-medium">分类名</th>
+                    <th className="px-4 py-2.5 font-medium">描述</th>
+                    <th className="px-4 py-2.5 font-medium">排序</th>
+                    <th className="px-4 py-2.5 font-medium">状态</th>
+                    <th className="px-4 py-2.5 font-medium text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100 bg-white">
+                  {categories.map((c) => (
+                    <tr key={c.id} className="text-gray-700">
+                      <td className="px-4 py-3">
+                        <span
+                          className="flex h-8 w-8 items-center justify-center rounded-lg text-base"
+                          style={{ backgroundColor: c.color || '#eff6ff' }}
+                        >
+                          {c.icon || '📁'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 font-medium">{c.name}</td>
+                      <td className="px-4 py-3 text-xs text-gray-500">{c.description || '-'}</td>
+                      <td className="px-4 py-3 text-xs text-gray-400">{c.sort_order}</td>
+                      <td className="px-4 py-3">
+                        <span className={`rounded-full px-2 py-0.5 text-[11px] ${c.is_active ? 'bg-green-50 text-green-600' : 'bg-gray-100 text-gray-400'}`}>
+                          {c.is_active ? '启用中' : '已停用'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          onClick={() => setCatEdit({ id: c.id, platform: c.platform, name: c.name, description: c.description, icon: c.icon, color: c.color, sortOrder: c.sort_order, isActive: c.is_active })}
+                          className="mr-2 rounded-md border border-gray-200 px-2.5 py-1 text-xs text-gray-600 transition hover:bg-gray-50"
+                        >
+                          编辑
+                        </button>
+                        <button
+                          onClick={() => removeCategory(c)}
+                          className="rounded-md border border-red-100 px-2.5 py-1 text-xs text-red-500 transition hover:bg-red-50"
+                        >
+                          删除
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {categories.length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-xs text-gray-400">
+                        暂无分类
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ===== 工作空间编辑弹窗 ===== */}
+      {wsEdit && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" onClick={() => !wsSaving && setWsEdit(null)}>
+          <div className="w-[420px] rounded-xl bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-base font-semibold text-gray-900">{wsEdit.id ? '编辑工作空间' : '新增工作空间'}</h3>
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="text-xs text-gray-500">平台标识（如 B端 / C端 / 小程序端）</label>
+                <input
+                  value={wsEdit.platform || ''}
+                  onChange={(e) => setWsEdit({ ...wsEdit, platform: e.target.value })}
+                  className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
+                  disabled={!!wsEdit.id}
+                />
+              </div>
+              <div>
+                <label className="text-xs text-gray-500">显示名</label>
+                <input
+                  value={wsEdit.name || ''}
+                  onChange={(e) => setWsEdit({ ...wsEdit, name: e.target.value })}
+                  className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-gray-500">描述</label>
+                <textarea
+                  value={wsEdit.description || ''}
+                  onChange={(e) => setWsEdit({ ...wsEdit, description: e.target.value })}
+                  className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
+                  rows={2}
+                />
+              </div>
+              <div className="flex gap-3">
+                <div className="flex-1">
+                  <label className="text-xs text-gray-500">图标</label>
+                  <input
+                    value={wsEdit.icon || ''}
+                    onChange={(e) => setWsEdit({ ...wsEdit, icon: e.target.value })}
+                    className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
+                  />
+                </div>
+                <div className="flex-1">
+                  <label className="text-xs text-gray-500">主题色</label>
+                  <input
+                    type="color"
+                    value={wsEdit.color || '#2563eb'}
+                    onChange={(e) => setWsEdit({ ...wsEdit, color: e.target.value })}
+                    className="mt-1 h-[38px] w-full cursor-pointer rounded-lg border border-gray-200"
+                  />
+                </div>
+              </div>
+              <label className="flex items-center gap-2 text-xs text-gray-500">
+                <input
+                  type="checkbox"
+                  checked={!!wsEdit.isActive}
+                  onChange={(e) => setWsEdit({ ...wsEdit, isActive: e.target.checked })}
+                />
+                启用
+              </label>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                onClick={() => setWsEdit(null)}
+                className="rounded-lg border border-gray-200 px-3.5 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
+              >
+                取消
+              </button>
+              <button
+                onClick={saveWorkspace}
+                disabled={wsSaving}
+                className="rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-50"
+              >
+                {wsSaving ? '保存中...' : '保存'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===== 分类编辑弹窗 ===== */}
+      {catEdit && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" onClick={() => !catSaving && setCatEdit(null)}>
+          <div className="w-[420px] rounded-xl bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-base font-semibold text-gray-900">{catEdit.id ? '编辑分类' : '新增分类'}</h3>
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="text-xs text-gray-500">分类名</label>
+                <input
+                  value={catEdit.name || ''}
+                  onChange={(e) => setCatEdit({ ...catEdit, name: e.target.value })}
+                  className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-gray-500">描述</label>
+                <textarea
+                  value={catEdit.description || ''}
+                  onChange={(e) => setCatEdit({ ...catEdit, description: e.target.value })}
+                  className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
+                  rows={2}
+                />
+              </div>
+              <div className="flex gap-3">
+                <div className="flex-1">
+                  <label className="text-xs text-gray-500">图标</label>
+                  <input
+                    value={catEdit.icon || ''}
+                    onChange={(e) => setCatEdit({ ...catEdit, icon: e.target.value })}
+                    className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
+                  />
+                </div>
+                <div className="flex-1">
+                  <label className="text-xs text-gray-500">色块背景</label>
+                  <input
+                    type="color"
+                    value={catEdit.color || '#eff6ff'}
+                    onChange={(e) => setCatEdit({ ...catEdit, color: e.target.value })}
+                    className="mt-1 h-[38px] w-full cursor-pointer rounded-lg border border-gray-200"
+                  />
+                </div>
+              </div>
+              <label className="flex items-center gap-2 text-xs text-gray-500">
+                <input
+                  type="checkbox"
+                  checked={!!catEdit.isActive}
+                  onChange={(e) => setCatEdit({ ...catEdit, isActive: e.target.checked })}
+                />
+                启用
+              </label>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                onClick={() => setCatEdit(null)}
+                className="rounded-lg border border-gray-200 px-3.5 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
+              >
+                取消
+              </button>
+              <button
+                onClick={saveCategory}
+                disabled={catSaving}
+                className="rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-50"
+              >
+                {catSaving ? '保存中...' : '保存'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  )
+}
+
+// ============ 顶部栏右侧操作区（管理中心 + 个人中心） ============
+function TopbarActions({ onNavigate, user }) {
+  const [userMenuOpen, setUserMenuOpen] = useState(false)
+  const menuRef = useRef(null)
+  const displayName = user?.user_metadata?.name || user?.email?.split('@')[0] || '我'
+
+  // 点击外部关闭下拉
+  useEffect(() => {
+    if (!userMenuOpen) return
+    const onClick = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) setUserMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onClick)
+    return () => document.removeEventListener('mousedown', onClick)
+  }, [userMenuOpen])
+
+  return (
+    <div className="flex shrink-0 items-center gap-1.5">
+      {/* 管理中心 */}
+      <button
+        onClick={() => onNavigate('admin')}
+        title="管理中心"
+        className="flex h-9 w-9 items-center justify-center rounded-lg text-gray-500 transition hover:bg-gray-100 hover:text-gray-700"
+      >
+        <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
+          <path strokeLinecap="round" strokeLinejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
+          <path strokeLinecap="round" strokeLinejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+        </svg>
+      </button>
+
+      {/* 个人中心 */}
+      <div ref={menuRef} className="relative">
+        <button
+          onClick={() => setUserMenuOpen((v) => !v)}
+          title={`个人中心：${displayName}`}
+          className="flex h-9 items-center gap-2 rounded-full bg-blue-600 px-3 text-sm font-medium text-white transition hover:bg-blue-700"
+        >
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-white/20 text-xs font-semibold">
+            {displayName[0]}
+          </span>
+          <span className="max-w-[120px] truncate">{displayName}</span>
+        </button>
+        {userMenuOpen && (
+          <div className="absolute right-0 top-full z-50 mt-1.5 w-40 overflow-hidden rounded-xl border border-gray-200 bg-white py-1 shadow-lg">
+            <button
+              onClick={() => {
+                setUserMenuOpen(false)
+                onNavigate('profile')
+              }}
+              className="flex w-full items-center gap-2 px-4 py-2 text-sm text-gray-700 transition hover:bg-gray-50"
+            >
+              <svg className="h-4 w-4 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
+              </svg>
+              个人设置
+            </button>
+            <button
+              onClick={() => {
+                setUserMenuOpen(false)
+                onNavigate('logout')
+              }}
+              className="flex w-full items-center gap-2 px-4 py-2 text-sm text-gray-700 transition hover:bg-gray-50"
+            >
+              <svg className="h-4 w-4 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
+              </svg>
+              退出登录
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
 export default function App() {
   const routerNavigate = useNavigate()
   const location = useLocation()
   const [view, setView] = useState('overview')
   const [search, setSearch] = useState('')
+  // 多端知识库平台（B端 / C端 / 小程序端），默认 B端；优先读取 localStorage 持久化的上次选择
+  const PLATFORM_STORAGE_KEY = 'current_workspace'
+  const readSavedPlatform = () => {
+    try {
+      return localStorage.getItem(PLATFORM_STORAGE_KEY) || 'B端'
+    } catch {
+      return 'B端'
+    }
+  }
+  const [currentPlatform, _setCurrentPlatform] = useState(readSavedPlatform)
+
+  // 切换端时：进入加载中状态（带全屏遮罩）+ 请求锁（防止连续切换时旧请求回写）
+  const [switchLoading, setSwitchLoading] = useState(false)
+  const switchLockRef = useRef(0)
+  // 标记「首次 currentPlatform 变化 effect」，mount 时不弹遮罩
+  const firstPlatformRunRef = useRef(true)
+
+  // 切换工作空间：同时更新全局状态与 localStorage，刷新后仍保留上次选择
+  const setCurrentPlatform = (platform) => {
+    if (!platform || platform === currentPlatform) return
+    _setCurrentPlatform(platform)
+    try {
+      localStorage.setItem(PLATFORM_STORAGE_KEY, platform)
+    } catch {
+      // localStorage 不可用（如隐私模式）时静默降级，不影响切换本身
+    }
+  }
   const [uploadedForms, setUploadedForms] = useState([])
   const [uploadedFormsLoading, setUploadedFormsLoading] = useState(false)
+  const [overviewStats, setOverviewStats] = useState(null) // 首页总览聚合统计（一次性拉取）
+  const [dynamicCategories, setDynamicCategories] = useState([]) // kb_categories 动态分类列表
+  const [formsCategory, setFormsCategory] = useState(null) // 从首页分类卡片带参跳转到手边表单时，预选中的分类
   const [appToast, setAppToast] = useState('')
+  const [user, setUser] = useState(null) // 当前登录用户（Supabase Auth session.user）
+  const [authReady, setAuthReady] = useState(false) // 是否已完成会话恢复/初始检查
+  const [workspaces, setWorkspaces] = useState([]) // kb_workspaces 表动态工作空间列表
   const [sidebarRefreshSignal, setSidebarRefreshSignal] = useState(0) // 文章/附件变化时 +1，触发 Sidebar 重新拉角标
   const mainRef = useRef(null)
   // 当前自定义节点的元信息（由 NodeDetailView 拉取后回传，供顶栏显示真实名称）
   const [currentNodeMeta, setCurrentNodeMeta] = useState(null)
+
+  // 当前激活的工作空间对象：从 workspaces 中匹配 currentPlatform（含 id，供 workspace_id 过滤使用）
+  const currentWorkspace = workspaces.find((w) => w.platform === currentPlatform) || null
 
   // === URL ↔ view 双向同步 ===
 
@@ -3266,14 +4486,136 @@ export default function App() {
     return () => clearTimeout(t)
   }, [appToast])
 
+  // === Supabase Auth：会话恢复 + 状态监听 + 路由守卫 ===
+
+  const isLoginPath = location.pathname === '/login'
+
+  // 恢复会话 + 监听登录状态变化（避免直接依赖数据函数导致死循环）
+  useEffect(() => {
+    if (!isSupabaseConfigured) {
+      setAuthReady(true)
+      return
+    }
+    let mounted = true
+    // 1) 立即恢复本地会话（刷新后不闪登录页）
+    getCurrentSession().then((session) => {
+      if (mounted) {
+        setUser(session?.user ?? null)
+        setAuthReady(true)
+      }
+    })
+    // 2) 监听后续状态变化（登录/登出/令牌刷新）
+    const { data } = onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null)
+      setAuthReady(true)
+    })
+    return () => {
+      mounted = false
+      data?.subscription?.unsubscribe?.()
+    }
+  }, [])
+
+  // 路由守卫：未登录 → /login；已登录访问 /login → /
+  useEffect(() => {
+    if (!isSupabaseConfigured || !authReady) return
+    if (!user && !isLoginPath) {
+      routerNavigate('/login', { replace: true })
+    } else if (user && isLoginPath) {
+      routerNavigate('/', { replace: true })
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isSupabaseConfigured, authReady, user, isLoginPath])
+
+  // === 极简平台缓存（切回时秒出） ===
+  const platformCacheRef = useRef(new Map()) // platform → { uploadedForms, overviewStats, dynamicCategories }
+  const PLATFORM_CACHE_TTL = 5 * 60 * 1000
+  const platformCacheTSRef = useRef(new Map())
+
+  // === 统一的「切换端 → 全量刷新」函数 ===
+  // 1) 立刻清空旧数据（防止旧数据残留误导）
+  // 2) 展示全屏加载遮罩（switchLoading）
+  // 3) 用请求锁（switchLockRef）拦截旧请求晚回包的覆盖
+  // 4) 并行发起：uploadedForms / overviewStats / categories / sidebar 角标
+  // 5) 平台缓存命中时直接秒出，跳过所有网络请求
+  const reloadAllForPlatform = async (platform, { silent = false } = {}) => {
+    if (!platform) return
+    const token = ++switchLockRef.current
+
+    // 0) 缓存命中：秒出
+    const cached = platformCacheRef.current.get(platform)
+    const cacheAge = Date.now() - (platformCacheTSRef.current.get(platform) || 0)
+    if (cached && cacheAge < PLATFORM_CACHE_TTL) {
+      if (token !== switchLockRef.current) return
+      setUploadedForms(cached.uploadedForms)
+      setOverviewStats(cached.overviewStats)
+      setDynamicCategories(cached.dynamicCategories)
+      setSidebarRefreshSignal((n) => n + 1)
+      return
+    }
+
+    // 1) 清空旧数据
+    setUploadedForms([])
+    setOverviewStats(null)
+    setDynamicCategories([])
+
+    // 2) 展示遮罩
+    if (!silent) setSwitchLoading(true)
+
+    // 3) 注入 platform
+    setPlatform(platform)
+
+    try {
+      // 并行发起（互不依赖）
+      const [stageResourceRows, stats, catRows] = await Promise.all([
+        fetchAllStageResources(),
+        fetchOverviewStats(),
+        fetchCategories(currentWorkspace?.id, platform),
+      ])
+      // 请求锁：只接受最新一次切换的回包，旧的直接丢弃
+      if (token !== switchLockRef.current) return
+
+      const stageResourceEntries = (stageResourceRows || [])
+        .filter((r) => r.name || r.file_name)
+        .map((r) => ({
+          id: r.id,
+          title: r.name || (r.file_name || '').replace(/\.[^.]+$/, ''),
+          category: r.category || '其他分类',
+          updated: formatDate(r.created_at),
+          type: '上传',
+          fileType: r.file_type,
+          fileName: r.file_name,
+          fileUrl: r.file_url || '',
+          objectPath: r.storage_path || '',
+          view: 'forms',
+          downloadable: !!r.file_url,
+          source: 'kb_stage_resources',
+        }))
+      setUploadedForms(stageResourceEntries)
+      setOverviewStats(stats)
+      setDynamicCategories(catRows || [])
+      // 写入平台缓存（下次切回秒出）
+      platformCacheRef.current.set(platform, {
+        uploadedForms: stageResourceEntries,
+        overviewStats: stats,
+        dynamicCategories: catRows || [],
+      })
+      platformCacheTSRef.current.set(platform, Date.now())
+      // 触发 Sidebar 重新拉角标（一次）
+      setSidebarRefreshSignal((n) => n + 1)
+    } catch (err) {
+      if (token !== switchLockRef.current) return
+      setAppToast(`切换端数据加载失败：${err.message}`)
+    } finally {
+      if (token === switchLockRef.current) setSwitchLoading(false)
+    }
+  }
+
   // 从 Supabase 拉取所有配套资源（唯一数据源：kb_stage_resources）
-  // 提取为独立函数，方便在切换到 forms 视图时重新拉取
-  const refreshUploadedForms = async () => {
+  // 用于切回 forms 视图时的静默刷新（不影响切换端时的遮罩）
+  const refreshUploadedFormsSilent = async () => {
     setUploadedFormsLoading(true)
     try {
       const stageResourceRows = await fetchAllStageResources()
-      // kb_stage_resources → 左侧目录节点上传的资源
-      // 保留条件：只要有 name 或 file_name 就算有效条目（兼容旧数据没有 file_url 的情况）
       const stageResourceEntries = (stageResourceRows || [])
         .filter((r) => r.name || r.file_name)
         .map((r) => ({
@@ -3298,26 +4640,113 @@ export default function App() {
     }
   }
 
-  // 启动时拉取一次
+  // 拉取工作空间列表（动态端切换器）
+  const refreshWorkspaces = async () => {
+    try {
+      const rows = await fetchWorkspaces()
+      setWorkspaces(rows || [])
+    } catch (err) {
+      console.error('[refreshWorkspaces]', err)
+      setAppToast(`工作空间加载失败：${err.message}`)
+    }
+  }
+
+  // 静默刷新总览统计 + 分类（切回 forms 视图、管理中心增删分类后用，不阻塞、不清空旧数据）
+  const refreshOverviewStatsSilent = async () => {
+    try {
+      const [stats, catRows] = await Promise.all([
+        fetchOverviewStats(),
+        fetchCategories(currentWorkspace?.id, currentPlatform),
+      ])
+      setOverviewStats(stats)
+      setDynamicCategories(catRows || [])
+      // 同步更新平台缓存，避免下次切换端命中旧分类
+      const cached = platformCacheRef.current.get(currentPlatform)
+      if (cached) {
+        platformCacheRef.current.set(currentPlatform, {
+          ...cached,
+          overviewStats: stats,
+          dynamicCategories: catRows || [],
+        })
+        platformCacheTSRef.current.set(currentPlatform, Date.now())
+      }
+    } catch (err) {
+      console.warn('[refreshOverviewStatsSilent]', err?.message)
+    }
+  }
+
+  // ---- 启动时只跑一次 ----
   useEffect(() => {
-    refreshUploadedForms()
+    reloadAllForPlatform(currentPlatform, { silent: true })
+    ensureDefaultWorkspaces().then(() => refreshWorkspaces())
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // 每次切换到"手边表单"视图时强制重新拉取，确保左侧删除后立即生效
+  // ---- 切换端：触发统一 reloadAllForPlatform ----
+  useEffect(() => {
+    if (firstPlatformRunRef.current) {
+      // mount 首次 currentPlatform effect 与启动 effect 重复，直接跳过
+      firstPlatformRunRef.current = false
+      return
+    }
+    reloadAllForPlatform(currentPlatform)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentPlatform])
+
+  // ---- 登录成功：带 token 重拉一次（匿名阶段 RLS 拦截返回空） ----
+  useEffect(() => {
+    if (!user) return
+    reloadAllForPlatform(currentPlatform, { silent: true })
+    ensureDefaultWorkspaces().then(() => refreshWorkspaces())
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id])
+
+  // ---- 每次切到「手边表单」视图时静默刷新一次（保持左侧删除后立即生效） ----
   useEffect(() => {
     if (view === 'forms') {
-      refreshUploadedForms()
+      refreshUploadedFormsSilent()
+      refreshOverviewStatsSilent()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view])
 
   const searching = search.trim().length > 0
 
-  const navigate = (v) => {
+  // 右上角「退出登录」：调用 signOut 后跳登录页
+  const handleLogout = async () => {
+    try {
+      await signOutUser()
+    } catch (err) {
+      setAppToast(`退出失败：${err.message}`)
+      return
+    }
+    // === 清空所有内存缓存，防止下一个登录账号看到上一个账号的残留数据 ===
+    // 1) 清平台缓存（per-platform 的 uploadedForms / stats / categories）
+    platformCacheRef.current.clear()
+    platformCacheTSRef.current.clear()
+    // 2) 使在途请求 token 失效（旧请求回包直接丢弃）
+    switchLockRef.current++
+    // 3) 重置 App 级数据 state
+    setUploadedForms([])
+    setOverviewStats(null)
+    setDynamicCategories([])
+    setUser(null)
+    // 4) 清空 treeStore（Zustand）里的目录树 + 其内部缓存
+    useTreeStore.getState().resetAll()
+    routerNavigate('/login', { replace: true })
+  }
+
+  const navigate = (v, category) => {
+    if (v === 'logout') {
+      handleLogout()
+      return
+    }
     setSearch('')
     // 切走 node 视图时清空之前缓存的节点元信息，避免顶栏残留旧标题
     if (!v.startsWith('node:')) setCurrentNodeMeta(null)
+    // 手边表单带分类参数跳转：category 为字符串则预选，为 undefined / null 则展示全部
+    if (v === 'forms') setFormsCategory(typeof category === 'string' ? category : null)
+    else setFormsCategory(null)
     setView(v)
     // 同步 URL（不重复 push，如果 URL 已经相同则跳过）
     const url = viewToUrl(v)
@@ -3329,8 +4758,9 @@ export default function App() {
   const goOverview = () => navigate('overview')
 
   // 顶栏标题：node:xxx 时优先用 NodeDetailView 拉取到的真实节点名，未拉到前留空（内容区已有 LoadingDots）
+  // 搜索时留空，因为 SearchView 内部已渲染「搜索结果」标题，避免重复
   const pageTitle = searching
-    ? '搜索结果'
+    ? ''
     : view.startsWith('node:')
       ? (currentNodeMeta?.name || '')
       : titleFor(view)
@@ -3341,7 +4771,9 @@ export default function App() {
   }, [view, searching])
 
   const renderView = () => {
-    if (view === 'overview') return <OverviewView onNavigate={navigate} formCount={uploadedForms.length} />
+    if (view === 'admin') return <AdminView user={user} notify={setAppToast} onNavigate={navigate} onWorkspacesChanged={refreshWorkspaces} onCategoriesChanged={refreshOverviewStatsSilent} />
+    if (view === 'profile') return <ProfileView user={user} notify={setAppToast} onBack={goOverview} onUserUpdated={setUser} />
+    if (view === 'overview') return <OverviewView onNavigate={navigate} formCount={uploadedForms.length} overviewStats={overviewStats} dynamicCategories={dynamicCategories} />
     if (view === 'pending')
       return (
         <KbEntryView
@@ -3387,9 +4819,12 @@ export default function App() {
     if (view === 'forms')
       return (
         <FormsView
+          key={formsCategory || '__all__'}
           onOverview={goOverview}
           onNavigate={navigate}
           extraForms={uploadedForms}
+          initialCategory={formsCategory}
+          dynamicCats={dynamicCategories}
           onDeleteForm={async (id) => {
             try {
               // 软删除：只改 DB 标记，不删 Storage 文件，文件可在回收站恢复
@@ -3470,42 +4905,64 @@ export default function App() {
         />
       )
     }
-    return <OverviewView onNavigate={navigate} formCount={uploadedForms.length} />
+    return <OverviewView onNavigate={navigate} formCount={uploadedForms.length} overviewStats={overviewStats} dynamicCategories={dynamicCategories} />
   }
 
   return (
-    <div className="flex h-screen overflow-hidden bg-[#f5f6f8] text-gray-900">
-      <Sidebar
-        activeView={view}
-        onNavigate={navigate}
-        search={search}
-        onSearch={setSearch}
-        notify={setAppToast}
-        formCount={uploadedForms.length}
-        refreshSignal={sidebarRefreshSignal}
-      />
+    <PlatformContext.Provider value={{ currentPlatform, setCurrentPlatform, workspaces, currentWorkspace }}>
+      {!authReady ? (
+        // 会话恢复中：极简 loading，避免闪登录页/闪主界面
+        <div className="flex h-screen items-center justify-center bg-[#f5f6f8]">
+          <PageState type="loading" />
+        </div>
+      ) : isSupabaseConfigured && !user ? (
+        // 未登录：整页登录/注册
+        <LoginView notify={setAppToast} />
+      ) : (
+        <div className="flex h-screen overflow-hidden bg-[#f5f6f8] text-gray-900">
+          <Sidebar
+            activeView={view}
+            onNavigate={navigate}
+            search={search}
+            onSearch={setSearch}
+            notify={setAppToast}
+            formCount={uploadedForms.length}
+            overviewStats={overviewStats}
+            refreshSignal={sidebarRefreshSignal}
+          />
 
-      {/* 主内容区（独立滚动） */}
-      <main ref={mainRef} className="scrollbar-thin min-w-0 flex-1 overflow-y-auto">
-        <div className="mx-auto w-full px-[30px] py-6">
-          {/* 顶部栏 */}
-          <div className="flex items-center justify-between">
-            {pageTitle && (
-              <h1 className="text-lg font-semibold text-gray-900">{pageTitle}</h1>
-            )}
+          {/* 右侧主区域：固定 header + 独立滚动内容 */}
+          <div className="flex min-w-0 flex-1 flex-col">
+            {/* 顶部栏（固定 66px，不随内容滚动） */}
+            <header className="flex h-[66px] shrink-0 items-center justify-between border-b border-gray-200 bg-white px-[30px]">
+              {pageTitle && (
+                <h1 className="min-w-0 truncate text-lg font-semibold text-gray-900">{pageTitle}</h1>
+              )}
+              <div className="ml-auto flex shrink-0 items-center gap-3">
+                <TopbarActions onNavigate={navigate} user={user} />
+              </div>
+            </header>
+
+            {/* 内容区（独立滚动） */}
+            <main ref={mainRef} className="scrollbar-thin min-w-0 flex-1 overflow-y-auto">
+              <div className="mx-auto w-full px-[30px] py-6">
+                {searching ? (
+                  <SearchView keyword={search} onNavigate={navigate} extraEntries={uploadedForms} />
+                ) : (
+                  renderView()
+                )}
+              </div>
+            </main>
           </div>
 
-          {searching ? (
-            <SearchView keyword={search} onNavigate={navigate} extraEntries={uploadedForms} />
-          ) : (
-            renderView()
-          )}
+          {/* 切换端时：全屏加载遮罩（复用 PageState loading） */}
+          {switchLoading && <PageState type="loading" mask />}
         </div>
-      </main>
+      )}
 
-      {/* 全局 Toast */}
+      {/* 全局 Toast（登录/注册/退出错误也走这里） */}
       {appToast && (
-        <div className="fixed right-6 top-6 z-50 flex items-center gap-2 rounded-lg border border-blue-100 bg-white px-4 py-3 text-sm text-gray-700 shadow-lg">
+        <div className="fixed right-6 top-6 z-[120] flex items-center gap-2 rounded-lg border border-blue-100 bg-white px-4 py-3 text-sm text-gray-700 shadow-lg">
           <span className="flex h-5 w-5 items-center justify-center rounded-full bg-blue-100 text-blue-600">
             <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-3 w-3">
               <path d="M2 6.5 L4.8 9 L10 3.5" />
@@ -3514,6 +4971,6 @@ export default function App() {
           {appToast}
         </div>
       )}
-    </div>
+    </PlatformContext.Provider>
   )
 }

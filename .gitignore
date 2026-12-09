@@ -38,3 +38,9 @@ Desktop.ini
 *.bak
 *.swp
 *~
+
+# Test coverage + screenshots + misc artifacts
+coverage/
+.screenshots/
+*.zip
+update-auth.js

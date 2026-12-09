@@ -128,6 +128,35 @@ export const supabase = isSupabaseConfigured
   ? createClient(url, publishableKey)
   : null
 
+// ============ 多端知识库平台（B端 / C端 / 小程序端） ============
+// 由 App.jsx 在 currentPlatform 变化时调用 setPlatform() 注入。
+// 所有查询自动加 .eq('platform', currentPlatform)，所有插入自动写入 platform。
+let currentPlatform = 'B端'
+export function setPlatform(p) {
+  currentPlatform = p || 'B端'
+}
+export function getPlatform() {
+  return currentPlatform
+}
+
+// 判断错误是否为「列不存在」（platform 列尚未加时 PGRST204）
+export function isColumnNotExistError(err) {
+  return /column .*does not exist|PGRST204/i.test(err?.message || '')
+}
+
+// 通用：先按 platform 查询，如果 platform 列不存在则降级为不带 platform 重试。
+// qBuilder: (withPlatform: boolean) => PostgrestFilterBuilder
+export async function queryWithPlatformFallback(qBuilder) {
+  let { data, error } = await qBuilder(true)
+  if (error && isColumnNotExistError(error)) {
+    // platform 列不存在 → 降级不带 platform
+    const retry = await qBuilder(false)
+    data = retry.data
+    error = retry.error
+  }
+  return { data, error }
+}
+
 // 统一错误文案：把 Supabase / 网络异常转成友好中文
 function friendlyError(err, fallback = '操作失败') {
   if (!isSupabaseConfigured) {
@@ -146,6 +175,86 @@ function friendlyError(err, fallback = '操作失败') {
     return 'Supabase 密钥无效或未填写正确，请检查 .env 中的 VITE_SUPABASE_PUBLISHABLE_KEY'
   }
   return `${fallback}：${msg || '未知错误'}`
+}
+
+// ============ Auth（Supabase Authentication） ============
+
+// 把 Supabase Auth 错误转成友好中文
+function friendlyAuthError(err) {
+  const msg = err?.message || ''
+  if (/already registered|already been registered/i.test(msg)) return '该邮箱已被注册，请直接登录'
+  if (/password should be at least|at least \d+ characters|must be at least \d+ characters/i.test(msg)) return '密码太短，至少需要 6 个字符'
+  if (/invalid login credentials/i.test(msg)) return '邮箱或密码错误'
+  if (/email not confirmed|not confirmed/i.test(msg)) return '邮箱尚未验证，请先查收验证邮件'
+  if (/rate limit|too many requests/i.test(msg)) return '操作过于频繁，请稍后再试'
+  if (/valid email|invalid email|Invalid email/i.test(msg)) return '请输入有效的邮箱地址'
+  return `认证失败：${msg || '未知错误'}`
+}
+
+/** 注册：把「称呼」写入 options.data */
+export async function signUpUser(email, password, name) {
+  if (!supabase) throw new Error(friendlyError(null, '注册失败'))
+  const { data, error } = await supabase.auth.signUp({
+    email,
+    password,
+    options: { data: { name } },
+  })
+  if (error) throw new Error(friendlyAuthError(error))
+  return data
+}
+
+/** 登录 */
+export async function signInUser(email, password) {
+  if (!supabase) throw new Error(friendlyError(null, '登录失败'))
+  const { data, error } = await supabase.auth.signInWithPassword({ email, password })
+  if (error) throw new Error(friendlyAuthError(error))
+  return data
+}
+
+/** 退出登录 */
+export async function signOutUser() {
+  if (!supabase) throw new Error(friendlyError(null, '退出失败'))
+  const { error } = await supabase.auth.signOut()
+  if (error) throw new Error(friendlyAuthError(error))
+}
+
+/** 读取当前会话（无会话返回 null） */
+export async function getCurrentSession() {
+  if (!supabase) return null
+  const { data } = await supabase.auth.getSession()
+  return data.session
+}
+
+/** 监听登录状态变化 */
+export function onAuthStateChange(cb) {
+  if (!supabase) return { data: { subscription: { unsubscribe: () => {} } } }
+  return supabase.auth.onAuthStateChange(cb)
+}
+
+/** 发送「重置密码」邮件（忘记密码） */
+export async function resetPasswordForEmail(email) {
+  if (!supabase) throw new Error(friendlyError(null, '发送失败'))
+  const { error } = await supabase.auth.resetPasswordForEmail(email)
+  if (error) throw new Error(friendlyAuthError(error))
+}
+
+/** 更新当前登录用户资料（如「称呼」name），返回更新后的 user */
+export async function updateUserProfile({ name }) {
+  if (!supabase) throw new Error(friendlyError(null, '更新失败'))
+  const { data, error } = await supabase.auth.updateUser({ data: { name } })
+  if (error) throw new Error(friendlyAuthError(error))
+  return data.user
+}
+
+/** 获取当前登录用户 id（用于数据隔离：查询过滤 / 插入归属；未登录返回 null） */
+export async function getCurrentUserId() {
+  if (!supabase) return null
+  try {
+    const { data } = await supabase.auth.getUser()
+    return data?.user?.id ?? null
+  } catch {
+    return null
+  }
 }
 
 // ============ Storage ============
@@ -179,9 +288,12 @@ export async function removeFile(path) {
 /** 拉取某专题下的正文列表 */
 export async function fetchArticles(stageNo, topicNo) {
   if (!supabase) throw new Error(friendlyError(null, '加载失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) return []
   let q = supabase
     .from('articles')
     .select('*')
+    .eq('user_id', uid)
     .order('updated_at', { ascending: false })
   if (stageNo !== undefined) q = q.eq('stage_no', stageNo)
   if (topicNo !== undefined) q = q.eq('topic_no', topicNo)
@@ -193,9 +305,11 @@ export async function fetchArticles(stageNo, topicNo) {
 /** 新增正文 */
 export async function insertArticle(payload) {
   if (!supabase) throw new Error(friendlyError(null, '保存失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   const { data, error } = await supabase
     .from('articles')
-    .insert(payload)
+    .insert({ ...payload, user_id: uid })
     .select()
     .single()
   if (error) throw new Error(friendlyError(error, '新增正文失败'))
@@ -205,10 +319,13 @@ export async function insertArticle(payload) {
 /** 更新正文 */
 export async function updateArticle(id, payload) {
   if (!supabase) throw new Error(friendlyError(null, '保存失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   const { data, error } = await supabase
     .from('articles')
     .update({ ...payload, updated_at: new Date().toISOString() })
     .eq('id', id)
+    .eq('user_id', uid)
     .select()
     .single()
   if (error) throw new Error(friendlyError(error, '更新正文失败'))
@@ -218,17 +335,20 @@ export async function updateArticle(id, payload) {
 /** 删除正文（连带删除其 Storage 附件） */
 export async function deleteArticle(id) {
   if (!supabase) throw new Error(friendlyError(null, '删除失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   // 先取附件路径
   try {
     const { data: atts } = await supabase
       .from('article_attachments')
       .select('object_path')
       .eq('article_id', id)
+      .eq('user_id', uid)
     if (atts?.length) {
       await supabase.storage.from(BUCKET_NAME).remove(atts.map((a) => a.object_path))
     }
   } catch { /* 忽略 */ }
-  const { error } = await supabase.from('articles').delete().eq('id', id)
+  const { error } = await supabase.from('articles').delete().eq('id', id).eq('user_id', uid)
   if (error) throw new Error(friendlyError(error, '删除正文失败'))
 }
 
@@ -237,10 +357,13 @@ export async function deleteArticle(id) {
 /** 拉取某正文的附件列表 */
 export async function fetchAttachments(articleId) {
   if (!supabase) return []
+  const uid = await getCurrentUserId()
+  if (!uid) return []
   const { data, error } = await supabase
     .from('article_attachments')
     .select('*')
     .eq('article_id', articleId)
+    .eq('user_id', uid)
     .order('created_at', { ascending: false })
   if (error) return []
   return data || []
@@ -249,9 +372,11 @@ export async function fetchAttachments(articleId) {
 /** 写入一条附件记录 */
 export async function insertAttachment(payload) {
   if (!supabase) throw new Error(friendlyError(null, '保存附件失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   const { data, error } = await supabase
     .from('article_attachments')
-    .insert(payload)
+    .insert({ ...payload, user_id: uid })
     .select()
     .single()
   if (error) throw new Error(friendlyError(error, '保存附件失败'))
@@ -261,8 +386,10 @@ export async function insertAttachment(payload) {
 /** 删除附件（含 Storage 文件） */
 export async function deleteAttachment(id, objectPath) {
   if (!supabase) return
+  const uid = await getCurrentUserId()
+  if (!uid) return
   if (objectPath) await removeFile(objectPath)
-  await supabase.from('article_attachments').delete().eq('id', id)
+  await supabase.from('article_attachments').delete().eq('id', id).eq('user_id', uid)
 }
 
 // ============ kb_entries（待补充 / 元信息 / 源料归档） ============
@@ -270,10 +397,13 @@ export async function deleteAttachment(id, objectPath) {
 /** 拉取某一类条目（entryType: 'pending' | 'meta' | 'archive'） */
 export async function fetchKbEntries(entryType) {
   if (!supabase) return []
+  const uid = await getCurrentUserId()
+  if (!uid) return []
   const { data, error } = await supabase
     .from('kb_entries')
     .select('*')
     .eq('entry_type', entryType)
+    .eq('user_id', uid)
     .order('updated_at', { ascending: false })
   if (error) return []
   return data || []
@@ -282,9 +412,11 @@ export async function fetchKbEntries(entryType) {
 /** 新增一条条目 */
 export async function insertKbEntry(payload) {
   if (!supabase) throw new Error(friendlyError(null, '新增失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   const { data, error } = await supabase
     .from('kb_entries')
-    .insert(payload)
+    .insert({ ...payload, user_id: uid })
     .select()
     .single()
   if (error) throw new Error(friendlyError(error, '新增失败'))
@@ -294,10 +426,13 @@ export async function insertKbEntry(payload) {
 /** 更新一条条目 */
 export async function updateKbEntry(id, payload) {
   if (!supabase) throw new Error(friendlyError(null, '更新失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   const { data, error } = await supabase
     .from('kb_entries')
     .update({ ...payload, updated_at: new Date().toISOString() })
     .eq('id', id)
+    .eq('user_id', uid)
     .select()
     .single()
   if (error) throw new Error(friendlyError(error, '更新失败'))
@@ -307,20 +442,42 @@ export async function updateKbEntry(id, payload) {
 /** 删除一条条目 */
 export async function deleteKbEntry(id) {
   if (!supabase) throw new Error(friendlyError(null, '删除失败'))
-  const { error } = await supabase.from('kb_entries').delete().eq('id', id)
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
+  const { error } = await supabase.from('kb_entries').delete().eq('id', id).eq('user_id', uid)
   if (error) throw new Error(friendlyError(error, '删除失败'))
 }
 
 // ============ kb_tree_nodes（左侧知识目录树） ============
 
 /** 拉取所有未删除的树节点 */
-export async function fetchTreeNodes() {
+export async function fetchTreeNodes(platform = currentPlatform) {
   if (!supabase) return []
-  const { data, error } = await supabase
+  const uid = await getCurrentUserId()
+  if (!uid) return []
+
+  // 严格按 platform 过滤。禁止"0 条就降级不按 platform"——
+  // 那会把其他端（如 B端）的全套目录泄露到新端（如小程序端），破坏隔离。
+  let { data, error } = await supabase
     .from('kb_tree_nodes')
     .select('*')
+    .eq('user_id', uid)
+    .eq('platform', platform)
     .eq('is_deleted', false)
     .order('sort_order', { ascending: true })
+
+  // platform 列不存在 → 降级不按 platform（仅在建表迁移早期用，一次性）
+  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
+    const retry = await supabase
+      .from('kb_tree_nodes')
+      .select('*')
+      .eq('user_id', uid)
+      .eq('is_deleted', false)
+      .order('sort_order', { ascending: true })
+    data = retry.data
+    error = retry.error
+  }
+
   if (error) return []
   return data || []
 }
@@ -328,11 +485,25 @@ export async function fetchTreeNodes() {
 /** 拉取回收站中的节点 */
 export async function fetchDeletedNodes() {
   if (!supabase) return []
-  const { data, error } = await supabase
+  const uid = await getCurrentUserId()
+  if (!uid) return []
+  let { data, error } = await supabase
     .from('kb_tree_nodes')
     .select('*')
+    .eq('user_id', uid)
+    .eq('platform', currentPlatform)
     .eq('is_deleted', true)
     .order('deleted_at', { ascending: false })
+  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
+    const retry = await supabase
+      .from('kb_tree_nodes')
+      .select('*')
+      .eq('user_id', uid)
+      .eq('is_deleted', true)
+      .order('deleted_at', { ascending: false })
+    data = retry.data
+    error = retry.error
+  }
   if (error) return []
   return data || []
 }
@@ -340,11 +511,23 @@ export async function fetchDeletedNodes() {
 /** 新增节点 */
 export async function insertTreeNode(payload) {
   if (!supabase) throw new Error(friendlyError(null, '新增失败'))
-  const { data, error } = await supabase
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
+  let { data, error } = await supabase
     .from('kb_tree_nodes')
-    .insert(payload)
+    .insert({ ...payload, platform: currentPlatform, user_id: uid })
     .select()
     .single()
+  // 容错：platform 列尚未加时降级为不带该字段
+  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
+    const retry = await supabase
+      .from('kb_tree_nodes')
+      .insert({ ...payload, user_id: uid })
+      .select()
+      .single()
+    data = retry.data
+    error = retry.error
+  }
   if (error) throw new Error(friendlyError(error, '新增节点失败'))
   return data
 }
@@ -352,10 +535,13 @@ export async function insertTreeNode(payload) {
 /** 更新节点（重命名 / 改父 / 改顺序） */
 export async function updateTreeNode(id, payload) {
   if (!supabase) throw new Error(friendlyError(null, '更新失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   const { data, error } = await supabase
     .from('kb_tree_nodes')
     .update({ ...payload, updated_at: new Date().toISOString() })
     .eq('id', id)
+    .eq('user_id', uid)
     .select()
     .single()
   if (error) throw new Error(friendlyError(error, '更新节点失败'))
@@ -365,6 +551,8 @@ export async function updateTreeNode(id, payload) {
 /** 软删除（进回收站）：把节点及其所有后代 is_deleted 置 true */
 export async function softDeleteTreeNode(id) {
   if (!supabase) throw new Error(friendlyError(null, '删除失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   // 先递归找出所有后代节点 id
   const allNodes = await fetchTreeNodes()
   const toDelete = new Set([id])
@@ -382,16 +570,20 @@ export async function softDeleteTreeNode(id) {
     .from('kb_tree_nodes')
     .update({ is_deleted: true, deleted_at: new Date().toISOString() })
     .in('id', [...toDelete])
+    .eq('user_id', uid)
   if (error) throw new Error(friendlyError(error, '删除节点失败'))
 }
 
 /** 回收站恢复 */
 export async function restoreTreeNode(id) {
   if (!supabase) throw new Error(friendlyError(null, '恢复失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   const { error } = await supabase
     .from('kb_tree_nodes')
     .update({ is_deleted: false, deleted_at: null })
     .eq('id', id)
+    .eq('user_id', uid)
   if (error) throw new Error(friendlyError(error, '恢复节点失败'))
 }
 
@@ -400,11 +592,14 @@ export async function restoreTreeNode(id) {
  */
 export async function purgeTreeNode(id) {
   if (!supabase) return
+  const uid = await getCurrentUserId()
+  if (!uid) return
   // 强校验：先查这条记录是否真的处于已删除状态
   const { data: record, error: fetchErr } = await supabase
     .from('kb_tree_nodes')
     .select('id, is_deleted')
     .eq('id', id)
+    .eq('user_id', uid)
     .single()
   if (fetchErr || !record) {
     console.warn('[kb_tree_nodes purge] 记录不存在或查询失败，已跳过：', fetchErr?.message)
@@ -420,6 +615,7 @@ export async function purgeTreeNode(id) {
     .delete()
     .eq('id', id)
     .eq('is_deleted', true)
+    .eq('user_id', uid)
   if (error) console.warn('[kb_tree_nodes purge]', error.message)
 }
 
@@ -428,11 +624,25 @@ export async function purgeTreeNode(id) {
 /** 按文章 id 拉取单条文章 */
 export async function fetchArticleById(id) {
   if (!supabase) throw new Error(friendlyError(null, '加载失败'))
-  const { data, error } = await supabase
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
+  let { data, error } = await supabase
     .from('kb_articles')
     .select('*')
     .eq('id', id)
+    .eq('user_id', uid)
+    .eq('platform', currentPlatform)
     .single()
+  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
+    const retry = await supabase
+      .from('kb_articles')
+      .select('*')
+      .eq('id', id)
+      .eq('user_id', uid)
+      .single()
+    data = retry.data
+    error = retry.error
+  }
   if (error) throw new Error(friendlyError(error, '加载文章失败'))
   return data
 }
@@ -440,12 +650,28 @@ export async function fetchArticleById(id) {
 /** 按专题 id 拉取文章列表 */
 export async function fetchArticlesByTopic(topicId) {
   if (!supabase) return []
+  const uid = await getCurrentUserId()
+  if (!uid) return []
   let q = supabase
     .from('kb_articles')
     .select('id, title, summary, tags, word_count, updated_at')
+    .eq('user_id', uid)
+    .eq('platform', currentPlatform)
     .order('updated_at', { ascending: false })
   if (topicId) q = q.eq('topic_id', topicId)
-  const { data, error } = await q
+  let { data, error } = await q
+  // 容错：platform 列尚未加时降级
+  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
+    let q2 = supabase
+      .from('kb_articles')
+      .select('id, title, summary, tags, word_count, updated_at')
+      .eq('user_id', uid)
+      .order('updated_at', { ascending: false })
+    if (topicId) q2 = q2.eq('topic_id', topicId)
+    const retry = await q2
+    data = retry.data
+    error = retry.error
+  }
   if (error) return []
   return data || []
 }
@@ -478,18 +704,30 @@ function mapKbArticlePayload(payload) {
 /** 新增文章 */
 export async function insertKbArticle(payload) {
   if (!supabase) throw new Error(friendlyError(null, '保存失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   const row = mapKbArticlePayload(payload)
   let { data, error } = await supabase
     .from('kb_articles')
-    .insert({ ...row, updated_at: new Date().toISOString() })
+    .insert({ ...row, platform: currentPlatform, user_id: uid, updated_at: new Date().toISOString() })
     .select()
     .single()
   // 老表没有 attachment_* 列 → 降级：去掉附件字段再插一次
   if (error && /attachment_(path|url|name)/i.test(error.message || '')) {
-    const slim = { ...row }
+    const slim = { ...row, platform: currentPlatform, user_id: uid }
     delete slim.attachment_path
     delete slim.attachment_url
     delete slim.attachment_name
+    ;({ data, error } = await supabase
+      .from('kb_articles')
+      .insert({ ...slim, updated_at: new Date().toISOString() })
+      .select()
+      .single())
+  }
+  // 老表没有 platform 列 → 再降级一次
+  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message || '')) {
+    const slim = { ...row, user_id: uid }
+    delete slim.platform
     ;({ data, error } = await supabase
       .from('kb_articles')
       .insert({ ...slim, updated_at: new Date().toISOString() })
@@ -503,11 +741,14 @@ export async function insertKbArticle(payload) {
 /** 更新文章（标题 / 摘要 / 富文本 / 标签 / 字数） */
 export async function updateKbArticle(id, payload) {
   if (!supabase) throw new Error(friendlyError(null, '保存失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   const row = mapKbArticlePayload(payload)
   let { data, error } = await supabase
     .from('kb_articles')
     .update({ ...row, updated_at: new Date().toISOString() })
     .eq('id', id)
+    .eq('user_id', uid)
     .select()
     .single()
   // 老表没有 attachment_* 列 → 降级：去掉附件字段再 update 一次
@@ -520,6 +761,7 @@ export async function updateKbArticle(id, payload) {
       .from('kb_articles')
       .update({ ...slim, updated_at: new Date().toISOString() })
       .eq('id', id)
+      .eq('user_id', uid)
       .select()
       .single())
   }
@@ -530,7 +772,9 @@ export async function updateKbArticle(id, payload) {
 /** 删除文章 */
 export async function deleteKbArticle(id) {
   if (!supabase) throw new Error(friendlyError(null, '删除失败'))
-  const { error } = await supabase.from('kb_articles').delete().eq('id', id)
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
+  const { error } = await supabase.from('kb_articles').delete().eq('id', id).eq('user_id', uid)
   if (error) throw new Error(friendlyError(error, '删除文章失败'))
 }
 
@@ -567,10 +811,14 @@ export function estimateReadTime(wordCount) {
  */
 export async function fetchStageResources(nodeId) {
   if (!supabase || !nodeId) return []
+  const uid = await getCurrentUserId()
+  if (!uid) return []
   // 优先用带 is_deleted 过滤的查询
   let { data, error } = await supabase
     .from('kb_stage_resources')
     .select('*')
+    .eq('user_id', uid)
+    .eq('platform', currentPlatform)
     .eq('stage_no', nodeId)
     .eq('is_deleted', false)
     .order('created_at', { ascending: false })
@@ -580,10 +828,23 @@ export async function fetchStageResources(nodeId) {
     const fallback = await supabase
       .from('kb_stage_resources')
       .select('*')
+      .eq('user_id', uid)
+      .eq('platform', currentPlatform)
       .eq('stage_no', nodeId)
       .order('created_at', { ascending: false })
     data = fallback.data
     error = fallback.error
+  }
+  // 如果 platform 列不存在，最终降级为不带 platform
+  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
+    const retry = await supabase
+      .from('kb_stage_resources')
+      .select('*')
+      .eq('user_id', uid)
+      .eq('stage_no', nodeId)
+      .order('created_at', { ascending: false })
+    data = retry.data
+    error = retry.error
   }
   if (error) return []
   return data ?? []
@@ -594,10 +855,14 @@ export async function fetchStageResources(nodeId) {
  */
 export async function fetchAllStageResources() {
   if (!supabase) return []
+  const uid = await getCurrentUserId()
+  if (!uid) return []
   // 优先用带 is_deleted 过滤的查询
   let { data, error } = await supabase
     .from('kb_stage_resources')
     .select('*')
+    .eq('user_id', uid)
+    .eq('platform', currentPlatform)
     .eq('is_deleted', false)
     .order('created_at', { ascending: false })
   // 如果 is_deleted 列不存在（PGRST204），降级为不带该条件
@@ -606,9 +871,21 @@ export async function fetchAllStageResources() {
     const fallback = await supabase
       .from('kb_stage_resources')
       .select('*')
+      .eq('user_id', uid)
+      .eq('platform', currentPlatform)
       .order('created_at', { ascending: false })
     data = fallback.data
     error = fallback.error
+  }
+  // 如果 platform 列不存在，最终降级
+  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
+    const retry = await supabase
+      .from('kb_stage_resources')
+      .select('*')
+      .eq('user_id', uid)
+      .order('created_at', { ascending: false })
+    data = retry.data
+    error = retry.error
   }
   if (error) return []
   return data ?? []
@@ -619,10 +896,14 @@ export async function fetchAllStageResources() {
  */
 export async function fetchDeletedStageResources() {
   if (!supabase) return []
+  const uid = await getCurrentUserId()
+  if (!uid) return []
   // 优先按 deleted_at 排序
   let { data, error } = await supabase
     .from('kb_stage_resources')
     .select('*')
+    .eq('user_id', uid)
+    .eq('platform', currentPlatform)
     .eq('is_deleted', true)
     .order('deleted_at', { ascending: false })
   // 如果 deleted_at 列不存在，降级为按 created_at 排序
@@ -631,10 +912,23 @@ export async function fetchDeletedStageResources() {
     const fallback = await supabase
       .from('kb_stage_resources')
       .select('*')
+      .eq('user_id', uid)
+      .eq('platform', currentPlatform)
       .eq('is_deleted', true)
       .order('created_at', { ascending: false })
     data = fallback.data
     error = fallback.error
+  }
+  // 如果 platform 列不存在，最终降级
+  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
+    const retry = await supabase
+      .from('kb_stage_resources')
+      .select('*')
+      .eq('user_id', uid)
+      .eq('is_deleted', true)
+      .order('created_at', { ascending: false })
+    data = retry.data
+    error = retry.error
   }
   if (error) {
     console.warn('[fetchDeletedStageResources] 查询失败：', error.message)
@@ -649,10 +943,14 @@ export async function fetchDeletedStageResources() {
  */
 export async function insertStageResource(payload) {
   if (!supabase) throw new Error(friendlyError(null, '上传失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   // 优先完整插入
   let { data, error } = await supabase
     .from('kb_stage_resources')
     .insert({
+      platform: currentPlatform,
+      user_id: uid,
       stage_no: payload.nodeId,
       name: payload.name,
       file_name: payload.fileName,
@@ -670,6 +968,8 @@ export async function insertStageResource(payload) {
     const fallback = await supabase
       .from('kb_stage_resources')
       .insert({
+        platform: currentPlatform,
+        user_id: uid,
         stage_no: payload.nodeId,
         name: payload.name,
         file_name: payload.fileName,
@@ -681,6 +981,23 @@ export async function insertStageResource(payload) {
     data = fallback.data
     error = fallback.error
   }
+  // 如果 platform 列不存在，最终降级
+  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
+    const retry = await supabase
+      .from('kb_stage_resources')
+      .insert({
+        user_id: uid,
+        stage_no: payload.nodeId,
+        name: payload.name,
+        file_name: payload.fileName,
+        file_type: payload.fileType,
+        size: payload.size,
+      })
+      .select()
+      .single()
+    data = retry.data
+    error = retry.error
+  }
   if (error) throw new Error(friendlyError(error, '上传资源失败'))
   return data
 }
@@ -690,12 +1007,15 @@ export async function insertStageResource(payload) {
  */
 export async function softDeleteStageResource(id) {
   if (!supabase || !id) return { ok: false, error: 'Supabase 未初始化' }
+  const uid = await getCurrentUserId()
+  if (!uid) return { ok: false, error: '登录已过期，请重新登录' }
 
   // 优先完整软删除（is_deleted + deleted_at）
   let { error } = await supabase
     .from('kb_stage_resources')
     .update({ is_deleted: true, deleted_at: new Date().toISOString() })
     .eq('id', id)
+    .eq('user_id', uid)
 
   // 如果 deleted_at 列不存在，降级为只更新 is_deleted
   if (error && /column .*deleted_at.* does not exist|Could not find the 'deleted_at'/i.test(error.message)) {
@@ -704,6 +1024,7 @@ export async function softDeleteStageResource(id) {
       .from('kb_stage_resources')
       .update({ is_deleted: true })
       .eq('id', id)
+      .eq('user_id', uid)
     if (fallback.error) {
       console.warn('[softDeleteStageResource fallback is_deleted only]', fallback.error.message)
       return { ok: false, error: fallback.error.message }
@@ -732,17 +1053,21 @@ export async function softDeleteStageResource(id) {
  */
 export async function restoreStageResource(id) {
   if (!supabase || !id) return { ok: false, error: 'Supabase 未初始化' }
+  const uid = await getCurrentUserId()
+  if (!uid) return { ok: false, error: '登录已过期，请重新登录' }
   // 优先完整恢复
   let { error } = await supabase
     .from('kb_stage_resources')
     .update({ is_deleted: false, deleted_at: null })
     .eq('id', id)
+    .eq('user_id', uid)
   // 如果 deleted_at 列不存在，降级为只更新 is_deleted
   if (error && /column .*deleted_at.* does not exist|Could not find the 'deleted_at'/i.test(error.message)) {
     const fallback = await supabase
       .from('kb_stage_resources')
       .update({ is_deleted: false })
       .eq('id', id)
+      .eq('user_id', uid)
     if (fallback.error) {
       console.warn('[restoreStageResource fallback]', fallback.error.message)
       return { ok: false, error: fallback.error.message }
@@ -762,11 +1087,14 @@ export async function restoreStageResource(id) {
  */
 export async function purgeStageResource(id, storagePath) {
   if (!supabase || !id) return
+  const uid = await getCurrentUserId()
+  if (!uid) return
   // 强校验：先查这条记录是否真的处于已删除状态
   const { data: record, error: fetchErr } = await supabase
     .from('kb_stage_resources')
     .select('id, is_deleted')
     .eq('id', id)
+    .eq('user_id', uid)
     .single()
 
   // 如果是因为 is_deleted 列不存在（PGRST204），降级为直接删除
@@ -787,7 +1115,7 @@ export async function purgeStageResource(id, storagePath) {
     await removeFile(storagePath)
   }
   // 再删 DB 记录
-  let deleteQuery = supabase.from('kb_stage_resources').delete().eq('id', id)
+  let deleteQuery = supabase.from('kb_stage_resources').delete().eq('id', id).eq('user_id', uid)
   // 只有列存在时才附加双重保险条件
   if (!skipCheck) {
     deleteQuery = deleteQuery.eq('is_deleted', true)
@@ -829,9 +1157,13 @@ export async function purgeStageResource(id, storagePath) {
 /** 根据 stageId 查询专题列表（一级页面用） */
 export async function fetchTopicsByStage(stageId) {
   if (!supabase) return []
-  const { data, error } = await supabase
+  const uid = await getCurrentUserId()
+  if (!uid) return []
+  let { data, error } = await supabase
     .from('kb_topics')
     .select('*')
+    .eq('user_id', uid)
+    .eq('platform', currentPlatform)
     .eq('stage_id', stageId)
     // 兼容老表：如果没有 is_deleted 列就忽略；有则过滤掉已软删除
     .or('is_deleted.is.null,is_deleted.eq.false')
@@ -841,10 +1173,24 @@ export async function fetchTopicsByStage(stageId) {
     const retry = await supabase
       .from('kb_topics')
       .select('*')
+      .eq('user_id', uid)
+      .eq('platform', currentPlatform)
       .eq('stage_id', stageId)
       .order('sort_order', { ascending: true })
     if (retry.error) console.warn('[kb_topics fetch]', retry.error.message)
-    return retry.data || []
+    data = retry.data
+    error = retry.error
+  }
+  // 如果 platform 列不存在，最终降级
+  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
+    const retry2 = await supabase
+      .from('kb_topics')
+      .select('*')
+      .eq('user_id', uid)
+      .eq('stage_id', stageId)
+      .order('sort_order', { ascending: true })
+    if (retry2.error) console.warn('[kb_topics fetch no platform]', retry2.error.message)
+    return retry2.data || []
   }
   return data || []
 }
@@ -852,9 +1198,13 @@ export async function fetchTopicsByStage(stageId) {
 /** 新增专题 */
 export async function insertTopic(payload) {
   if (!supabase) throw new Error(friendlyError(null, '新增专题失败'))
-  const { data, error } = await supabase
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
+  let { data, error } = await supabase
     .from('kb_topics')
     .insert({
+      platform: currentPlatform,
+      user_id: uid,
       title: payload.title,
       description: payload.description || null,
       stage_id: payload.stageId,
@@ -864,6 +1214,24 @@ export async function insertTopic(payload) {
     })
     .select()
     .single()
+  // 容错：platform 列尚未加时降级
+  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
+    const retry = await supabase
+      .from('kb_topics')
+      .insert({
+        user_id: uid,
+        title: payload.title,
+        description: payload.description || null,
+        stage_id: payload.stageId,
+        article_count: payload.articleCount ?? 0,
+        status: payload.status || '待补充',
+        sort_order: payload.sortOrder ?? 999,
+      })
+      .select()
+      .single()
+    data = retry.data
+    error = retry.error
+  }
   if (error) throw new Error(friendlyError(error, '新增专题失败'))
   return data
 }
@@ -877,10 +1245,13 @@ export async function updateTopic(topicId, payload) {
   if (payload.status !== undefined) update.status = payload.status
   if (payload.articleCount !== undefined) update.article_count = payload.articleCount
   if (payload.sortOrder !== undefined) update.sort_order = payload.sortOrder
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   const { data, error } = await supabase
     .from('kb_topics')
     .update(update)
     .eq('id', topicId)
+    .eq('user_id', uid)
     .select()
     .single()
   if (error) throw new Error(friendlyError(error, '更新专题失败'))
@@ -890,13 +1261,16 @@ export async function updateTopic(topicId, payload) {
 /** 软删除专题（标记 is_deleted=true）；若表无此列则降级为物理删除 */
 export async function softDeleteTopic(topicId) {
   if (!supabase) throw new Error(friendlyError(null, '删除专题失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   const { error: updateErr } = await supabase
     .from('kb_topics')
     .update({ is_deleted: true, deleted_at: new Date().toISOString() })
     .eq('id', topicId)
+    .eq('user_id', uid)
   if (!updateErr) return { ok: true, softDeleted: true }
   // 表没有 is_deleted 列 → 降级物理删除
-  const { error: delErr } = await supabase.from('kb_topics').delete().eq('id', topicId)
+  const { error: delErr } = await supabase.from('kb_topics').delete().eq('id', topicId).eq('user_id', uid)
   if (delErr) throw new Error(friendlyError(delErr, '删除专题失败'))
   return { ok: true, softDeleted: false }
 }
@@ -904,11 +1278,26 @@ export async function softDeleteTopic(topicId) {
 /** 根据 topicId 查询文章列表（二级页面用） */
 export async function fetchArticlesByTopicId(topicId) {
   if (!supabase) return []
-  const { data, error } = await supabase
+  const uid = await getCurrentUserId()
+  if (!uid) return []
+  let { data, error } = await supabase
     .from('kb_articles')
     .select('*')
+    .eq('user_id', uid)
+    .eq('platform', currentPlatform)
     .eq('topic_id', topicId)
     .order('updated_at', { ascending: false })
+  // 容错：platform 列不存在时降级
+  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
+    const retry = await supabase
+      .from('kb_articles')
+      .select('*')
+      .eq('user_id', uid)
+      .eq('topic_id', topicId)
+      .order('updated_at', { ascending: false })
+    data = retry.data
+    error = retry.error
+  }
   if (error) {
     console.warn('[kb_articles fetch]', error.message)
     return []
@@ -929,6 +1318,8 @@ export async function fetchArticlesByTopicId(topicId) {
 export async function fetchStageStats(stageId) {
   const fallback = { topicCount: 0, articleCount: 0, resourceCount: 0, tagCounts: {} }
   if (!supabase || !stageId) return fallback
+  const uid = await getCurrentUserId()
+  if (!uid) return fallback
 
   let topicCount = 0
   let articleCount = 0
@@ -937,20 +1328,30 @@ export async function fetchStageStats(stageId) {
 
   try {
     // 1) 专题数 + 拿 topicIds
-    const { data: topics } = await supabase
-      .from('kb_topics')
-      .select('id')
-      .eq('stage_id', stageId)
-      .or('is_deleted.is.null,is_deleted.eq.false')
+    const { data: topics } = await queryWithPlatformFallback((withP) => {
+      let q = supabase
+        .from('kb_topics')
+        .select('id')
+        .eq('user_id', uid)
+        .eq('stage_id', stageId)
+        .or('is_deleted.is.null,is_deleted.eq.false')
+      if (withP) q = q.eq('platform', currentPlatform)
+      return q
+    })
     const topicIds = (topics || []).map((t) => t.id)
     topicCount = topicIds.length
 
     // 2) 文章数 + tags 分布（只统计 P0-P3 这四个标准分级）
     if (topicIds.length > 0) {
-      const { data: articles } = await supabase
-        .from('kb_articles')
-        .select('tags')
-        .in('topic_id', topicIds)
+      const { data: articles } = await queryWithPlatformFallback((withP) => {
+        let q = supabase
+          .from('kb_articles')
+          .select('tags')
+          .eq('user_id', uid)
+          .in('topic_id', topicIds)
+        if (withP) q = q.eq('platform', currentPlatform)
+        return q
+      })
       articleCount = articles?.length || 0
       const LEVEL_RE = /^P([0-3])$/i // 只认 P0/P1/P2/P3，大小写不敏感
       ;(articles || []).forEach((a) => {
@@ -972,11 +1373,16 @@ export async function fetchStageStats(stageId) {
     }
 
     // 3) 附件数
-    const { data: resources } = await supabase
-      .from('kb_stage_resources')
-      .select('id')
-      .eq('stage_no', stageId)
-      .or('is_deleted.is.null,is_deleted.eq.false')
+    const { data: resources } = await queryWithPlatformFallback((withP) => {
+      let q = supabase
+        .from('kb_stage_resources')
+        .select('id')
+        .eq('user_id', uid)
+        .eq('stage_no', stageId)
+        .or('is_deleted.is.null,is_deleted.eq.false')
+      if (withP) q = q.eq('platform', currentPlatform)
+      return q
+    })
     resourceCount = resources?.length || 0
   } catch (e) {
     console.warn('[fetchStageStats]', e.message)
@@ -999,16 +1405,23 @@ export async function fetchStageStats(stageId) {
  */
 export async function fetchNodeBadges(nodeIds) {
   if (!supabase || !Array.isArray(nodeIds) || nodeIds.length === 0) return {}
+  const uid = await getCurrentUserId()
+  if (!uid) return {}
   const result = {}
   nodeIds.forEach((id) => (result[id] = { articleCount: 0, resourceCount: 0 }))
 
   // 1) 拉所有 topics（按 stage_id in nodeIds）
   let topicsByNode = {}
   try {
-    const { data: topics } = await supabase
-      .from('kb_topics')
-      .select('id, stage_id')
-      .in('stage_id', nodeIds)
+    const { data: topics } = await queryWithPlatformFallback((withP) => {
+      let q = supabase
+        .from('kb_topics')
+        .select('id, stage_id')
+        .eq('user_id', uid)
+        .in('stage_id', nodeIds)
+      if (withP) q = q.eq('platform', currentPlatform)
+      return q
+    })
     ;(topics || []).forEach((t) => {
       if (!topicsByNode[t.stage_id]) topicsByNode[t.stage_id] = []
       topicsByNode[t.stage_id].push(t.id)
@@ -1022,10 +1435,15 @@ export async function fetchNodeBadges(nodeIds) {
   // 2) 一次拉所有 articles（按 topic_id in allTopicIds）
   if (allTopicIds.length > 0) {
     try {
-      const { data: articles } = await supabase
-        .from('kb_articles')
-        .select('topic_id')
-        .in('topic_id', allTopicIds)
+      const { data: articles } = await queryWithPlatformFallback((withP) => {
+        let q = supabase
+          .from('kb_articles')
+          .select('topic_id')
+          .eq('user_id', uid)
+          .in('topic_id', allTopicIds)
+        if (withP) q = q.eq('platform', currentPlatform)
+        return q
+      })
       // 建 topicId → nodeId 反查表
       const topicToNode = {}
       Object.entries(topicsByNode).forEach(([nodeId, tids]) => {
@@ -1042,11 +1460,16 @@ export async function fetchNodeBadges(nodeIds) {
 
   // 3) 一次拉所有 resources（按 stage_no in nodeIds）
   try {
-    const { data: resources } = await supabase
-      .from('kb_stage_resources')
-      .select('stage_no')
-      .in('stage_no', nodeIds)
-      .or('is_deleted.is.null,is_deleted.eq.false')
+    const { data: resources } = await queryWithPlatformFallback((withP) => {
+      let q = supabase
+        .from('kb_stage_resources')
+        .select('stage_no')
+        .eq('user_id', uid)
+        .in('stage_no', nodeIds)
+        .or('is_deleted.is.null,is_deleted.eq.false')
+      if (withP) q = q.eq('platform', currentPlatform)
+      return q
+    })
     ;(resources || []).forEach((r) => {
       if (result[r.stage_no]) result[r.stage_no].resourceCount += 1
     })
@@ -1060,14 +1483,354 @@ export async function fetchNodeBadges(nodeIds) {
 /** 根据 articleId 查询单条文章（三级页面用，查 kb_articles 表） */
 export async function fetchKbArticleById(articleId) {
   if (!supabase) return null
-  const { data, error } = await supabase
+  const uid = await getCurrentUserId()
+  if (!uid) return null
+  let { data, error } = await supabase
     .from('kb_articles')
     .select('*')
+    .eq('user_id', uid)
+    .eq('platform', currentPlatform)
     .eq('id', articleId)
     .single()
+  // 容错：platform 列不存在时降级
+  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
+    const retry = await supabase
+      .from('kb_articles')
+      .select('*')
+      .eq('user_id', uid)
+      .eq('id', articleId)
+      .single()
+    data = retry.data
+    error = retry.error
+  }
   if (error) {
     console.warn('[kb_article fetch]', error.message)
     return null
   }
   return data
+}
+
+/**
+ * 首页「总览」一次性聚合统计。
+ * 只发 3 次请求，前端 reduce 出所有指标，避免页面循环发请求：
+ *   1) kb_articles 全量（topic_id, updated_at）→ 文章总数、近 30 天文章数、按阶段号聚合
+ *   2) kb_topics 全量（stage_id, updated_at）→ 专题总数、按阶段号聚合
+ *   3) kb_stage_resources 全量（category, stage_no, updated_at, is_deleted）→ 附件总数、按 category 分组、按阶段号聚合、近 30 天文件数
+ *
+ * 返回结构：
+ * {
+ *   articleCount, topicCount, resourceCount,
+ *   recentResourceCount,          // 近 30 天更新的文件数
+ *   archivedNodeCount,           // 有内容（文章或专题）的阶段号数
+ *   categoryCounts: { [category]: n },
+ *   stageStats: { [stageNo]: { articles, resources } }
+ * }
+ */
+export async function fetchOverviewStats() {
+  const fallback = {
+    articleCount: 0,
+    topicCount: 0,
+    resourceCount: 0,
+    recentResourceCount: 0,
+    archivedNodeCount: 0,
+    categoryCounts: {},
+    stageStats: {},
+  }
+  if (!supabase) return fallback
+  const uid = await getCurrentUserId()
+  if (!uid) return fallback
+
+  const monthAgo = Date.now() - 30 * 24 * 60 * 60 * 1000
+
+  // 并行发起 3 个查询（互不依赖）
+  const [articlesResult, topicsResult, resourcesResult] = await Promise.all([
+    // 1) 文章全量
+    queryWithPlatformFallback((withP) => {
+      let q = supabase.from('kb_articles').select('topic_id, updated_at').eq('user_id', uid)
+      if (withP) q = q.eq('platform', currentPlatform)
+      return q
+    }).catch((e) => { console.warn('[fetchOverviewStats articles]', e?.message); return { data: null } }),
+
+    // 2) 专题全量
+    queryWithPlatformFallback((withP) => {
+      let q = supabase
+        .from('kb_topics')
+        .select('id, stage_id, updated_at')
+        .eq('user_id', uid)
+        .or('is_deleted.is.null,is_deleted.eq.false')
+      if (withP) q = q.eq('platform', currentPlatform)
+      return q
+    }).catch((e) => { console.warn('[fetchOverviewStats topics]', e?.message); return { data: null } }),
+
+    // 3) 附件全量
+    queryWithPlatformFallback((withP) => {
+      let q = supabase
+        .from('kb_stage_resources')
+        .select('category, stage_no, created_at, is_deleted')
+        .eq('user_id', uid)
+      if (withP) q = q.eq('platform', currentPlatform)
+      return q
+    }).catch((e) => { console.warn('[fetchOverviewStats resources]', e?.message); return { data: null } }),
+  ])
+
+  if (articlesResult?.error) console.warn('[fetchOverviewStats articles]', articlesResult.error.message)
+  if (topicsResult?.error) console.warn('[fetchOverviewStats topics]', topicsResult.error.message)
+  if (resourcesResult?.error) console.warn('[fetchOverviewStats resources]', resourcesResult.error.message)
+
+  const articles = articlesResult?.data ?? []
+  const topics = topicsResult?.data ?? []
+  const resources = (resourcesResult?.data ?? []).filter((r) => r.is_deleted !== true)
+
+  // ---- 前端 reduce ----
+  const stageStats = {}
+  const ensureStage = (no) => {
+    if (!no) return null
+    if (!stageStats[no]) stageStats[no] = { articles: 0, resources: 0 }
+    return stageStats[no]
+  }
+
+  // 构建 topic_id → stage_no 映射（文章通过 topic_id 关联到阶段）
+  const topicToStage = {}
+  topics.forEach((t) => {
+    if (t.id && t.stage_id) topicToStage[t.id] = t.stage_id
+  })
+
+  // 文章 → 按阶段聚合
+  articles.forEach((a) => {
+    const no = topicToStage[a.topic_id]
+    const s = ensureStage(no)
+    if (s) s.articles += 1
+  })
+
+  // 附件 → 按 category 分组 + 按阶段聚合 + 近 30 天
+  const categoryCounts = {}
+  let recentResourceCount = 0
+  resources.forEach((r) => {
+    const cat = r.category || '其他分类'
+    categoryCounts[cat] = (categoryCounts[cat] || 0) + 1
+    const s = ensureStage(r.stage_no)
+    if (s) s.resources += 1
+    const t = r.updated_at || r.created_at
+    if (t && new Date(t).getTime() >= monthAgo) recentResourceCount += 1
+  })
+
+  // 有内容的阶段数：阶段下有文章或专题或附件
+  const stageNos = new Set()
+  Object.keys(stageStats).forEach((no) => {
+    if (stageStats[no].articles > 0 || stageStats[no].resources > 0) stageNos.add(no)
+  })
+  topics.forEach((t) => {
+    if (t.stage_id) stageNos.add(t.stage_id)
+  })
+
+  return {
+    articleCount: articles.length,
+    topicCount: topics.length,
+    resourceCount: resources.length,
+    recentResourceCount,
+    archivedNodeCount: stageNos.size,
+    categoryCounts,
+    stageStats,
+  }
+}
+
+// ============================================================
+// 管理中心：工作空间（kb_workspaces）+ 表单分类（kb_categories）
+// ============================================================
+
+// ---- 跨端大盘统计（管理中心用，不带 platform 过滤） ----
+export async function fetchGlobalDashboard() {
+  if (!supabase) {
+    return { workspaceCount: 0, categoryCount: 0, resourceCount: 0, articleCount: 0, topicCount: 0 }
+  }
+  const uid = await getCurrentUserId()
+  // 工作空间与分类属平台级默认配置，保持全局计数；内容表按 user 隔离
+  const [wsRes, catRes, resRes, artRes, topicRes] = await Promise.all([
+    supabase.from('kb_workspaces').select('id', { count: 'exact', head: true }),
+    supabase.from('kb_categories').select('id', { count: 'exact', head: true }),
+    supabase.from('kb_stage_resources').select('id', { count: 'exact', head: true }).eq('user_id', uid),
+    supabase.from('kb_articles').select('id', { count: 'exact', head: true }).eq('user_id', uid),
+    supabase.from('kb_topics').select('id', { count: 'exact', head: true }).eq('user_id', uid),
+  ])
+  return {
+    workspaceCount: wsRes.count || 0,
+    categoryCount: catRes.count || 0,
+    resourceCount: resRes.count || 0,
+    articleCount: artRes.count || 0,
+    topicCount: topicRes.count || 0,
+  }
+}
+
+// ---- 工作空间 ----
+export async function fetchWorkspaces() {
+  if (!supabase) throw new Error('Supabase 未配置')
+  const { data, error } = await supabase
+    .from('kb_workspaces')
+    .select('*')
+    .order('sort_order', { ascending: true })
+  if (error) {
+    console.error('[fetchWorkspaces]', error)
+    throw new Error(error.message || '查询 kb_workspaces 失败')
+  }
+  return data || []
+}
+
+// 默认工作空间（首次启动时自动初始化）
+const DEFAULT_WORKSPACES = [
+  { platform: 'B端', name: 'B端产品知识库', description: '面向 B端产品全流程的个人知识资产库', icon: '知', color: '#2563eb', sort_order: 1 },
+  { platform: 'C端', name: 'C端产品知识库', description: '面向 C端产品的增长与体验知识库', icon: '知', color: '#7c3aed', sort_order: 2 },
+  { platform: '小程序端', name: '小程序端知识库', description: '微信 / 支付宝小程序产品与运营知识库', icon: '知', color: '#059669', sort_order: 3 },
+]
+
+// 确保默认工作空间存在（如果表为空则自动插入）
+export async function ensureDefaultWorkspaces() {
+  if (!supabase) return
+  const { data: existing, error } = await supabase
+    .from('kb_workspaces')
+    .select('platform')
+    .limit(1)
+  if (error) {
+    console.error('[ensureDefaultWorkspaces] 查询失败', error)
+    return
+  }
+  if (existing && existing.length > 0) return // 已有数据，不重复插入
+  // 表为空，批量插入默认数据
+  const { error: insErr } = await supabase
+    .from('kb_workspaces')
+    .insert(DEFAULT_WORKSPACES)
+  if (insErr) {
+    console.error('[ensureDefaultWorkspaces] 插入默认数据失败', insErr)
+  } else {
+    console.log('[ensureDefaultWorkspaces] 已自动初始化 3 个默认工作空间')
+  }
+}
+
+export async function insertWorkspace(payload) {
+  if (!supabase) throw new Error(friendlyError(null, '新增失败'))
+  const { data, error } = await supabase
+    .from('kb_workspaces')
+    .insert({
+      platform: payload.platform,
+      name: payload.name,
+      description: payload.description || null,
+      icon: payload.icon || '知',
+      color: payload.color || '#2563eb',
+      sort_order: payload.sortOrder ?? 999,
+      is_active: payload.isActive ?? true,
+    })
+    .select()
+    .single()
+  if (error) throw new Error(friendlyError(error, '新增工作空间失败'))
+  return data
+}
+
+export async function updateWorkspace(id, payload) {
+  if (!supabase) throw new Error(friendlyError(null, '更新失败'))
+  const update = {}
+  if (payload.platform !== undefined) update.platform = payload.platform
+  if (payload.name !== undefined) update.name = payload.name
+  if (payload.description !== undefined) update.description = payload.description
+  if (payload.icon !== undefined) update.icon = payload.icon
+  if (payload.color !== undefined) update.color = payload.color
+  if (payload.sortOrder !== undefined) update.sort_order = payload.sortOrder
+  if (payload.isActive !== undefined) update.is_active = payload.isActive
+  const { data, error } = await supabase
+    .from('kb_workspaces')
+    .update(update)
+    .eq('id', id)
+    .select()
+    .single()
+  if (error) throw new Error(friendlyError(error, '更新工作空间失败'))
+  return data
+}
+
+export async function deleteWorkspace(id) {
+  if (!supabase) throw new Error(friendlyError(null, '删除失败'))
+  const { error } = await supabase.from('kb_workspaces').delete().eq('id', id)
+  if (error) throw new Error(friendlyError(error, '删除工作空间失败'))
+}
+
+// ---- 表单分类（绑定工作空间：workspace_id 为主键过滤，platform 仅作降级） ----
+// workspaceId 存在时按 .eq('workspace_id', workspaceId) 过滤；
+// 若 workspace_id 列尚未加（PGRST204），自动降级为按 platform 过滤，保证平滑过渡。
+export async function fetchCategories(workspaceId, platform) {
+  if (!supabase) return []
+
+  const build = (withWorkspace) => {
+    let q = supabase.from('kb_categories').select('*')
+    if (withWorkspace && workspaceId) q = q.eq('workspace_id', workspaceId)
+    else if (platform) q = q.eq('platform', platform)
+    return q.order('sort_order', { ascending: true })
+  }
+
+  // 优先按 workspace_id 过滤
+  let { data, error } = await (workspaceId ? build(true) : build(false))
+  if (error && workspaceId && isColumnNotExistError(error)) {
+    const retry = await build(false)
+    data = retry.data
+    error = retry.error
+  }
+  // 兜底：workspace_id 查到 0 条时，再按 platform 查一次（兼容历史 workspace_id=NULL 的数据）
+  if (!error && workspaceId && (!data || data.length === 0)) {
+    const retry = await build(false)
+    if (!retry.error && retry.data && retry.data.length > 0) {
+      data = retry.data
+    }
+  }
+  if (error) {
+    console.warn('[fetchCategories]', error.message)
+    return []
+  }
+  return data || []
+}
+
+export async function insertCategory(payload) {
+  if (!supabase) throw new Error(friendlyError(null, '新增失败'))
+
+  const insert = async (withWorkspace) => {
+    const body: Record<string, unknown> = {
+      platform: payload.platform || currentPlatform,
+      name: payload.name,
+      description: payload.description || null,
+      icon: payload.icon || '📁',
+      color: payload.color || '#eff6ff',
+      sort_order: payload.sortOrder ?? 999,
+      is_active: payload.isActive ?? true,
+    }
+    if (withWorkspace && payload.workspaceId) body.workspace_id = payload.workspaceId
+    return supabase.from('kb_categories').insert(body).select().single()
+  }
+
+  let { data, error } = await insert(true)
+  if (error && isColumnNotExistError(error)) {
+    ;({ data, error } = await insert(false))
+  }
+  if (error) throw new Error(friendlyError(error, '新增分类失败'))
+  return data
+}
+
+export async function updateCategory(id, payload) {
+  if (!supabase) throw new Error(friendlyError(null, '更新失败'))
+  const update = {}
+  if (payload.platform !== undefined) update.platform = payload.platform
+  if (payload.name !== undefined) update.name = payload.name
+  if (payload.description !== undefined) update.description = payload.description
+  if (payload.icon !== undefined) update.icon = payload.icon
+  if (payload.color !== undefined) update.color = payload.color
+  if (payload.sortOrder !== undefined) update.sort_order = payload.sortOrder
+  if (payload.isActive !== undefined) update.is_active = payload.isActive
+  const { data, error } = await supabase
+    .from('kb_categories')
+    .update(update)
+    .eq('id', id)
+    .select()
+    .single()
+  if (error) throw new Error(friendlyError(error, '更新分类失败'))
+  return data
+}
+
+export async function deleteCategory(id) {
+  if (!supabase) throw new Error(friendlyError(null, '删除失败'))
+  const { error } = await supabase.from('kb_categories').delete().eq('id', id)
+  if (error) throw new Error(friendlyError(error, '删除分类失败'))
 }

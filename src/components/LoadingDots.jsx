@@ -4,8 +4,8 @@
  * 样式：白色圆角方块卡片（160×160），放置在内容区垂直偏下位置；
  *       卡片中央为 4 点顺时针旋转动画，下方显示固定文字「正在加载中」。
  * 用法：
- *   <LoadingDots />              // 页面级，160×160 卡片
- *   <LoadingDots compact />      // 紧凑版，用于抽屉/小区域
+ *   <LoadingDots />              // 页面级，160×160 卡片 + 顶部 35vh 偏移
+ *   <LoadingDots compact />      // 同样 160×160 卡片，不额外下移（位置由父容器居中控制）
  */
 export default function LoadingDots({ compact = false }) {
   // 4 个点的颜色（由深到浅，对应顺时针旋转时的视觉渐变）
@@ -15,13 +15,14 @@ export default function LoadingDots({ compact = false }) {
     { color: '#93c5fd', delay: '0.3s' },
     { color: '#bfdbfe', delay: '0.45s' },
   ]
-  const size = compact ? 28 : 40
+  // 尺寸统一固定为 160×160，不做 compact 缩小，保持与全局样式一致
+  const size = 40
   const dotSize = Math.round(size / 3)
 
   const inner = (
     <div
       className="flex flex-col items-center justify-center gap-3 rounded-2xl bg-white shadow-sm"
-      style={compact ? { width: 100, height: 100 } : { width: 160, height: 160 }}
+      style={{ width: 160, height: 160 }}
     >
       {/* 旋转容器 */}
       <div

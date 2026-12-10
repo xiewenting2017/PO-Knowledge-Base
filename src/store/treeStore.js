@@ -54,6 +54,11 @@ export const useTreeStore = create((set, get) => ({
     }
   },
 
+  // 注入缓存快照（二次登录秒出后写入，避免重新请求）
+  hydrate: (treeNodes, badgesMap) => {
+    set({ treeNodes: treeNodes || [], badgesMap: badgesMap || {} })
+  },
+
   // 手动失效缓存（增删改节点后调用，下次 loadTree 重新拉）
   invalidateTreeCache: (platform) => {
     if (platform) {
@@ -63,6 +68,14 @@ export const useTreeStore = create((set, get) => ({
       treeCache.clear()
       CACHE_TIMESTAMP.clear()
     }
+  },
+
+  // 乐观更新：新增节点后本地立即追加到扁平 treeNodes（不碰缓存），
+  // 渲染层 buildTree 会自动按 parent_id 挂到正确位置，实现「秒建」。
+  // 后续后台 loadTree 拉回真实数据会整体覆盖，修正为服务器最终值。
+  optimisticAppendNode: (node) => {
+    if (!node?.id) return
+    set((state) => ({ treeNodes: [...state.treeNodes, node] }))
   },
 
   // 退出登录时调用：清空所有缓存 + 重置内存状态，防止下一个登录账号看到上一个账号的残留数据

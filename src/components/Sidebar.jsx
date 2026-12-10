@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { navSections, stages } from '../data'
 import { stageNoOfView, topicKeyOfView } from '../lib/viewUtils'
 // 端切换器从数据库读取；platformMeta 仅用于副标题/搜索框的降级占位
@@ -184,6 +185,8 @@ function TreeNodeRow({
   const [dragOver, setDragOver] = useState(false)
   const [confirmDeleteTip, setConfirmDeleteTip] = useState(null)
   const inputRef = useRef(null)
+  const menuBtnRef = useRef(null)
+  const [menuPos, setMenuPos] = useState(null) // 「⋯」下拉菜单的 fixed 坐标（Portal 到 body）
 
   // dnd-kit sortable（仅顶层节点启用）
   const {
@@ -254,7 +257,6 @@ function TreeNodeRow({
         notify?.(`已新增同级目录「${name}」`)
       }
       setEditing(null)
-      invalidateTreeCache(currentPlatform)
       reload()
     } catch (err) {
       notify?.(`保存失败：${err.message}`)
@@ -421,13 +423,34 @@ function TreeNodeRow({
         {/* hover 时显示 ... 菜单 — 始终占位，仅透明度切换；隐藏时不拦截鼠标 */}
         <div className="relative shrink-0 opacity-0 transition-opacity group-hover:opacity-100 pointer-events-none group-hover:pointer-events-auto">
           <button
-            onClick={() => setMenuOpen((v) => !v)}
+            ref={menuBtnRef}
+            onClick={() => {
+              if (!menuOpen) {
+                const rect = menuBtnRef.current?.getBoundingClientRect()
+                if (rect) {
+                  const menuWidth = 144 // w-36 = 9rem
+                  const menuHeight = 152 // 预留最大项数高度
+                  const gap = 4
+                  const spaceBelow = window.innerHeight - rect.bottom
+                  const showAbove = spaceBelow < menuHeight + gap
+                  const top = showAbove ? rect.top - menuHeight - gap : rect.bottom + gap
+                  let left = rect.right - menuWidth
+                  if (left < 8) left = 8
+                  if (left + menuWidth > window.innerWidth - 8) left = window.innerWidth - menuWidth - 8
+                  setMenuPos({ top, left })
+                }
+              }
+              setMenuOpen((v) => !v)
+            }}
             className="flex h-5 w-5 items-center justify-center rounded text-gray-400 hover:bg-gray-200 hover:text-gray-700"
           >
             ⋯
           </button>
-          {menuOpen && (
-            <div className="absolute right-0 top-6 z-50 w-36 rounded-lg border border-gray-200 bg-white py-1 shadow-lg">
+          {menuOpen && menuPos && createPortal(
+            <div
+              className="fixed z-[9999] w-36 rounded-lg border border-gray-200 bg-white py-1 shadow-lg"
+              style={{ top: menuPos.top, left: menuPos.left }}
+            >
               {!locked && (
                 <button
                   onClick={() => {
@@ -476,7 +499,8 @@ function TreeNodeRow({
                   系统目录，已锁定
                 </div>
               )}
-            </div>
+            </div>,
+            document.body
           )}
         </div>
       </div>
@@ -755,7 +779,7 @@ export function PlatformSwitcher({ onHome }) {
   // 完全从数据库读取，不再写死
   const list = (workspaces || [])
     .filter((w) => w.is_active)
-    .map((w) => ({ key: w.platform, label: w.name, icon: w.icon, color: w.color }))
+    .map((w) => ({ key: w.platform, id: w.id, label: w.name, icon: w.icon, color: w.color }))
 
   // 当前选中端（取数据库里的）
   const currentW = (workspaces || []).find((w) => w.platform === currentPlatform)
@@ -772,6 +796,22 @@ export function PlatformSwitcher({ onHome }) {
     document.addEventListener('mousedown', onClick)
     return () => document.removeEventListener('mousedown', onClick)
   }, [open])
+
+  // 新用户「白板」：无任何激活工作空间时，不展示下拉框，只显示占位文案
+  if (list.length === 0) {
+    return (
+      <div className="relative px-3 pt-3">
+        <div className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-gray-100 text-base font-bold text-gray-400">
+            —
+          </div>
+          <span className="min-w-0 flex-1 truncate text-[15px] font-semibold text-gray-400">
+            暂无工作空间
+          </span>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div ref={ref} className="relative px-3 pt-3">
@@ -801,7 +841,7 @@ export function PlatformSwitcher({ onHome }) {
               <button
                 key={p.key}
                 onClick={() => {
-                  setCurrentPlatform(p.key)
+                  setCurrentPlatform(p.key, p.id)
                   setOpen(false)
                   onHome?.()
                 }}
@@ -834,6 +874,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
   const badgesMap = useTreeStore((s) => s.badgesMap)
   const loadTree = useTreeStore((s) => s.loadTree)
   const invalidateTreeCache = useTreeStore((s) => s.invalidateTreeCache)
+  const optimisticAppendNode = useTreeStore((s) => s.optimisticAppendNode)
   const [showRecycle, setShowRecycle] = useState(false)
   const [showNewRoot, setShowNewRoot] = useState(false)
   const kw = search.trim().toLowerCase()
@@ -851,6 +892,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
   // 请求锁由 store 内部处理（token + 缓存），此处不需要再加锁
   const reloadTree = async () => {
     try {
+      invalidateTreeCache(currentPlatform)
       await loadTree(currentPlatform)
     } catch (err) {
       notify?.(`加载目录树失败：${err.message}`)
@@ -1244,15 +1286,16 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
         onClose={() => setShowNewRoot(false)}
         onSubmit={async (name) => {
           try {
-            await insertTreeNode({
+            const created = await insertTreeNode({
               parent_id: null,
               name,
               node_type: 'dir',
               sort_order: 999,
             })
+            // 乐观更新：先本地追加，顶层节点瞬间可见（buildTree 自动按 parent_id 挂载）
+            optimisticAppendNode(created)
             notify?.(`已新增顶级目录「${name}」`)
-            // 失效 tree 缓存，强制重新拉取（左侧树 + 右侧阶段卡片共用 store）
-            invalidateTreeCache(currentPlatform)
+            // 后台静默同步：不阻塞 UI，拉真实数据覆盖临时节点（reloadTree 内部已失效缓存）
             reloadTree()
           } catch (err) {
             notify?.(`新增失败：${err.message}`)

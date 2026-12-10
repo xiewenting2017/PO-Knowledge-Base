@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from 'react-router-dom'
 import Sidebar, { PlatformSwitcher } from './components/Sidebar'
 import RichTextEditor from './components/RichTextEditor'
 import PageState from './components/PageState'
+import LoadingDots from './components/LoadingDots'
 import {
   ArrowRightIcon,
   ClockIcon,
@@ -66,12 +67,12 @@ import {
   insertWorkspace,
   updateWorkspace,
   deleteWorkspace,
+  countWorkspaceAssets,
   fetchCategories,
   insertCategory,
   updateCategory,
   deleteCategory,
   fetchGlobalDashboard,
-  ensureDefaultWorkspaces,
   isSupabaseConfigured,
   signUpUser,
   signInUser,
@@ -80,6 +81,9 @@ import {
   onAuthStateChange,
   resetPasswordForEmail,
   updateUserProfile,
+  fetchUserPreference,
+  saveActiveWorkspace,
+  abortAllRequests,
 } from './lib/supabase'
 import { PLATFORMS, PLATFORM_STATS, platformMeta } from './lib/platformData'
 import { useTreeStore } from './store/treeStore'
@@ -119,24 +123,33 @@ const CATEGORY_DESC = {
 }
 const CATEGORY_PALETTE = ['bg-indigo-500', 'bg-blue-500', 'bg-sky-500', 'bg-emerald-500', 'bg-amber-500', 'bg-violet-500', 'bg-teal-500', 'bg-rose-500']
 
-// 把数据库统计出的 categoryCounts 转成「手边表单」分类卡片数组
-// 优先从 kb_categories 动态读取分类列表，数字动态统计
-// B端在数据库无分类时回退到内置默认 5 个；其他端无数据时留空（避免跨端串数据）
-function buildCategoryCards(categoryCounts, dynamicCats, platform) {
-  const cc = categoryCounts || {}
-  let cats = []
-  if (dynamicCats && dynamicCats.length > 0) {
-    cats = dynamicCats.map((c) => ({ label: c.name, desc: c.description, color: c.color }))
-  } else if (platform === 'B端') {
-    // B端内置默认分类（未配置 kb_categories 时）
-    cats = [
-      { label: '市场与战略类', desc: '市场洞察、竞品分析与商业化战略' },
-      { label: '需求与调研类', desc: '需求采集、用户调研与竞品分析' },
-      { label: '规划与设计类', desc: '产品规划、方案设计与原型规范' },
-      { label: '研发与交付类', desc: '研发协同、测试验收与发布上线' },
-      { label: '运营与商业化类', desc: '数据运营、增长与客户成功' },
-    ]
+// === 二次登录「秒出」持久缓存（按 user.id + platform 隔离） ===
+// 退出登录再切回原账号时，先用这份 localStorage 快照秒出页面，再后台静默拉最新覆盖。
+const SNAPSHOT_PREFIX = 'kb_snapshot_'
+function readSnapshot(userId, platform) {
+  try {
+    const raw = localStorage.getItem(`${SNAPSHOT_PREFIX}${userId}_${platform}`)
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    return null
   }
+}
+function writeSnapshot(userId, platform, data) {
+  try {
+    localStorage.setItem(`${SNAPSHOT_PREFIX}${userId}_${platform}`, JSON.stringify(data))
+  } catch {
+    // localStorage 不可用（隐私模式）时静默降级
+  }
+}
+
+// 把数据库统计出的 categoryCounts 转成「手边表单」分类卡片数组
+// 仅按 kb_categories 动态分类列表生成；无分类时留空，
+// 不再回退到 B端写死默认分类（避免尚无任何目录/资源时凭空出现默认表单类型）
+function buildCategoryCards(categoryCounts, dynamicCats) {
+  const cc = categoryCounts || {}
+  const cats = (dynamicCats && dynamicCats.length > 0)
+    ? dynamicCats.map((c) => ({ label: c.name, desc: c.description, color: c.color }))
+    : []
   const cards = cats.map((c, i) => ({
     label: c.label || c.name,
     count: cc[c.label || c.name] || 0,
@@ -168,6 +181,16 @@ function formatDate(iso) {
   } catch {
     return ''
   }
+}
+
+// 给请求加超时兜底：后台休眠/网络假死会让 Supabase 请求一直 pending，
+// 超过 ms 毫秒立即 reject，避免 await 永不返回导致全局 Loading 无法被 finally 复位。
+function withTimeout(promise, ms = 8000, label = '请求') {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label}超时（${ms}ms）`)), ms)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
 // 下载条目绑定的文件：先 fetch 成 blob 再触发下载，确保 download 属性生效（跨域时浏览器会忽略 download 属性）
@@ -342,134 +365,294 @@ function ConfirmDialog({ open, title, desc, onCancel, onConfirm }) {
 }
 
 // ============ 各视图 ============
-function OverviewView({ onNavigate, formCount = 0, overviewStats = null, dynamicCategories = [] }) {
-  const { currentPlatform } = usePlatform()
+function OverviewView({ onNavigate, formCount = 0, overviewStats = null, dynamicCategories = [], notify, onWorkspaceCreated, isInitialLoading = false }) {
+  const { currentPlatform, workspaces } = usePlatform()
+  const [createOpen, setCreateOpen] = useState(false)
+  const [wsForm, setWsForm] = useState({ platform: '', name: '', description: '' })
+  const [wsSaving, setWsSaving] = useState(false)
   const meta = platformMeta(currentPlatform)
+
+  const submitCreate = async () => {
+    const platform = wsForm.platform.trim()
+    const name = wsForm.name.trim()
+    if (!platform || !name || wsSaving) return
+    setWsSaving(true)
+    try {
+      await onWorkspaceCreated?.({ platform, name, description: wsForm.description.trim(), icon: '知', color: '#2563eb', sortOrder: 99 })
+      notify?.('知识库已创建')
+      setCreateOpen(false)
+    } catch (e) {
+      notify?.(`创建失败：${e.message}`)
+    } finally {
+      setWsSaving(false)
+    }
+  }
+  // 顶部一排统计卡：全部来自 overviewStats 真实数据（md 文件 / 篇正文 / 个手边表单 / 个专题 / 有内容阶段 / 近30天更新）
   const stats = overviewStats
     ? [
-        { value: overviewStats.resourceCount, unit: '', label: '个附件', to: 'forms' },
-        { value: overviewStats.articleCount, unit: '', label: '篇正文', to: 'overview' },
-        { value: overviewStats.topicCount, unit: '', label: '个专题', to: 'overview' },
-        { value: overviewStats.archivedNodeCount, unit: '', label: '个有内容阶段', to: 'overview' },
-        { value: overviewStats.recentResourceCount, unit: '', label: '近30天更新文件', to: 'recent' },
+        { value: overviewStats.resourceCount, unit: '', label: '个手边表单', to: 'forms', accent: '#2563eb' },
+        { value: overviewStats.articleCount, unit: '', label: '篇正文', to: 'overview', accent: '#6b7280' },
+        { value: overviewStats.topicCount, unit: '', label: '个专题', to: 'overview', accent: '#6b7280' },
+        { value: overviewStats.recentResourceCount, unit: '', label: '近30天更新', to: 'recent', accent: '#6b7280' },
+        { value: overviewStats.archivedNodeCount, unit: '', label: '个有内容阶段', to: 'overview', accent: '#6b7280' },
+        { value: overviewStats.resourceCount + overviewStats.articleCount, unit: '', label: '个知识资产', to: 'forms', accent: '#6b7280' },
       ]
     : []
+  // 当前工作空间名（hero 大标题）
+  const currentWs = (workspaces || []).find((w) => w.platform === currentPlatform) || (workspaces || [])[0]
+  const heroTitle = currentWs?.name || meta.title || `${currentPlatform || ''}知识库`
+  // hero 说明文字：限制 60 字（超出截断 + …），前端单行不换行显示
+  const heroDescRaw = currentWs?.description || meta.overview.desc || '从战略洞察到产品交付，沿着工作路径沉淀知识、方法与实践。让每一次决策，都有迹可循。'
+  const heroDesc = heroDescRaw.length > 60 ? `${heroDescRaw.slice(0, 60)}…` : heroDescRaw
 
-  const categoryCards = buildCategoryCards(overviewStats?.categoryCounts, dynamicCategories, currentPlatform)
+  const categoryCards = buildCategoryCards(overviewStats?.categoryCounts, dynamicCategories)
 
   // 「阶段（目录）」区：从 Zustand 目录树 store 读取，与左侧目录共享同一份数据，增删改后自动联动
   const treeNodes = useTreeStore((s) => s.treeNodes)
+  const badgesMap = useTreeStore((s) => s.badgesMap)
   const idSet = new Set(treeNodes.map((n) => n.id))
   const stageNodes = treeNodes
     .filter((n) => !n.parent_id || !idSet.has(n.parent_id))
     .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
 
+  // 初始化加载中：不渲染引导页也不渲染卡片（顶层蓝色遮罩已覆盖）；等待数据彻底返回后再按空/有数据渲染
+  if (isInitialLoading) return null
+
+  // 新用户「白板」：尚未创建任何工作空间时，展示新手引导，替代普通总览
+  if (!workspaces || workspaces.length === 0) {
+    return (
+      <>
+        <section className="mt-5">
+          <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-gray-200 bg-white px-6 py-16 text-center">
+            <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-blue-50 text-blue-600">
+              <svg className="h-8 w-8" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 3l1.8 4.2L18 9l-4.2 1.8L12 15l-1.8-4.2L6 9l4.2-1.8L12 3z" />
+                <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" />
+              </svg>
+            </div>
+            <h2 className="mt-4 text-xl font-bold text-gray-900">欢迎使用产品知识库</h2>
+            <p className="mt-2 max-w-md text-sm leading-relaxed text-gray-500">
+              创建你的第一个知识库，开始沉淀产品全流程的方法、文档与配套资源。
+            </p>
+            <button
+              onClick={() => setCreateOpen(true)}
+              className="mt-6 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-blue-700"
+            >
+              立即创建知识库
+            </button>
+          </div>
+        </section>
+
+        {createOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" onClick={() => !wsSaving && setCreateOpen(false)}>
+            <div className="w-[420px] rounded-xl bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+              <h3 className="text-base font-semibold text-gray-900">创建知识库</h3>
+              <div className="mt-4 space-y-3">
+                <div>
+                  <label className="text-xs text-gray-500">平台标识（如 B端 / C端 / 小程序端）</label>
+                  <input
+                    value={wsForm.platform}
+                    onChange={(e) => setWsForm({ ...wsForm, platform: e.target.value })}
+                    onKeyDown={(e) => e.key === 'Enter' && submitCreate()}
+                    className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
+                    placeholder="B端"
+                    autoFocus
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-gray-500">显示名</label>
+                  <input
+                    value={wsForm.name}
+                    onChange={(e) => setWsForm({ ...wsForm, name: e.target.value })}
+                    onKeyDown={(e) => e.key === 'Enter' && submitCreate()}
+                    className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
+                    placeholder="产品知识库"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-gray-500">描述</label>
+                  <textarea
+                    value={wsForm.description}
+                    onChange={(e) => setWsForm({ ...wsForm, description: e.target.value })}
+                    className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
+                    rows={2}
+                    placeholder="一句话描述这个知识库"
+                  />
+                </div>
+              </div>
+              <div className="mt-5 flex justify-end gap-2">
+                <button
+                  onClick={() => setCreateOpen(false)}
+                  className="rounded-lg border border-gray-200 px-3.5 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
+                >
+                  取消
+                </button>
+                <button
+                  onClick={submitCreate}
+                  disabled={wsSaving || !wsForm.platform.trim() || !wsForm.name.trim()}
+                  className="rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {wsSaving ? '创建中...' : '创建'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </>
+    )
+  }
+
   return (
     <>
-      {/* 主标题区 */}
-      <section className="mt-5">
-        <h2 className="text-[26px] font-bold leading-tight text-gray-900">
-          {meta.title}
-        </h2>
-        <p className="mt-2 max-w-2xl text-sm leading-relaxed text-gray-500">
-          {meta.overview.desc}
-        </p>
+      {/* Hero 横幅（渐变蓝卡片 + 2px 白边 + 主色阴影 + 标签 + 大标题 + 描述 + CTA + 书本插画） */}
+      <section className="mt-5 overflow-hidden rounded-3xl border-2 border-[#ffffff] bg-gradient-to-br from-blue-50 via-white to-blue-100/60 px-8 py-10 [box-shadow:0_0_28px_rgba(37,99,235,0.10)]">
+        <div className="flex items-center justify-between gap-6">
+          <div className="min-w-0 flex-1">
+            <span className="inline-flex items-center gap-2 rounded-full bg-white/70 px-3 py-1 text-[11px] font-bold tracking-[0.15em] text-blue-600">
+              <span className="h-1.5 w-1.5 rounded-full bg-blue-600" />
+              PRODUCT KNOWLEDGE BASE
+            </span>
+            <h1 className="mt-5 text-[34px] font-extrabold leading-tight text-gray-900">
+              {heroTitle}
+            </h1>
+            <p className="mt-3 max-w-xl whitespace-nowrap overflow-hidden text-ellipsis text-sm leading-relaxed text-gray-500" title={heroDescRaw}>
+              {heroDesc}
+            </p>
+            <div className="mt-7 flex flex-wrap items-center gap-3">
+              <button
+                onClick={() => document.getElementById('knowledge-map-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-medium text-white shadow-md shadow-blue-200 transition hover:bg-blue-700"
+              >
+                探索知识阶段
+                <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round"><path d="M7 17L17 7M9 7h8v8" /></svg>
+              </button>
+              <button
+                onClick={() => onNavigate('forms')}
+                className="inline-flex items-center gap-2 rounded-xl border border-gray-200 bg-white px-5 py-2.5 text-sm font-medium text-gray-700 transition hover:border-gray-300 hover:bg-gray-50"
+              >
+                查看手边表单
+                <ArrowRightIcon className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+          {/* Hero 插画：3D 等距书本 + 悬浮文档（本地资源，边缘羽化与渐变卡片无缝融合） */}
+          <div className="hidden shrink-0 md:block">
+            <img
+              src="/assets/images/hero-knowledge-books.png"
+              alt="知识库插画"
+              className="h-auto w-[220px] lg:w-[260px] object-contain [mask-image:radial-gradient(ellipse_80%_80%_at_50%_52%,black_72%,transparent_100%)] [-webkit-mask-image:radial-gradient(ellipse_80%_80%_at_50%_52%,black_72%,transparent_100%)]"
+            />
+          </div>
+        </div>
       </section>
 
-      {/* 第一排数据卡片 */}
-      <section className="mt-6 grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-5">
+      {/* 第一排统计卡片（6 列） */}
+      <section className="mt-6 grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-6">
         {stats.map((s) => (
           <div
             key={s.label}
             onClick={() => s.to && onNavigate(s.to)}
-            className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md cursor-pointer"
+            className="cursor-pointer rounded-2xl border border-gray-100 bg-white p-4 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md"
           >
-            <div className="text-2xl font-bold tabular-nums text-gray-900">
-              {s.value}
-              {s.unit && (
-                <span className="ml-0.5 text-sm font-medium text-gray-500">
-                  {s.unit}
-                </span>
-              )}
+            <div className="flex items-center gap-1.5 text-[12px] text-gray-500">
+              <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: s.accent }} />
+              {s.label}
             </div>
-            <div className="mt-1 text-[13px] text-gray-500">{s.label}</div>
+            <div className="mt-2 text-[26px] font-bold tabular-nums leading-none text-gray-900">
+              {s.value}
+            </div>
           </div>
         ))}
       </section>
 
       {/* 手边表单 */}
-      <section className="mt-8">
-        <div className="mb-3 flex items-center justify-between">
-          <h3 className="text-base font-semibold text-gray-900">手边表单</h3>
+      <section className="mt-9">
+        <div className="flex items-end justify-between">
+          <div>
+            <h3 className="text-[22px] font-bold text-gray-900">手边表单</h3>
+            <p className="mt-1 text-[13px] text-gray-400">按场景找到趁手的资源 · 9 清单 / 37 模板 / 11 框架 / 6 速查表</p>
+          </div>
           <button
             onClick={() => onNavigate('forms')}
-            className="group flex items-center gap-1 text-sm text-blue-600 hover:text-blue-700"
+            className="group flex items-center gap-1 text-sm font-medium text-blue-600 hover:text-blue-700"
           >
-            全部 {formCount} 个
+            查看全部 {formCount} 个
             <ArrowRightIcon className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
           </button>
         </div>
         {categoryCards.length === 0 ? (
-          <PageState type="empty" title="暂无上传的配套资源" description="请先在「管理中心」为当前端添加业务分类，或上传配套资源后自动归入对应分类" />
+          <div className="mt-4">
+            <PageState type="empty" title="暂无上传的配套资源" description="请先在「管理中心」为当前端添加业务分类，或上传配套资源后自动归入对应分类" />
+          </div>
         ) : (
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 xl:grid-cols-5">
-            {categoryCards.map((f) => (
-              <div
-                key={f.label}
-                onClick={() => onNavigate('forms', f.label)}
-                className="flex cursor-pointer items-center gap-3 rounded-xl border border-gray-200 bg-white p-4 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md"
-              >
-                <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-lg font-bold text-white ${f.accent}`}>
-                  {f.count}
-                </div>
-                <div className="min-w-0">
-                  <div className="text-sm font-semibold text-gray-900">
-                    {f.label}
+          <div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-3 xl:grid-cols-5">
+            {categoryCards.map((f, i) => {
+              // 淡彩色底 + 浅色数字徽章（与现有 accent 色系一致的淡版）
+              const softBg = ['bg-blue-50', 'bg-indigo-50', 'bg-sky-50', 'bg-emerald-50', 'bg-amber-50'][i % 5]
+              const numBg = ['bg-blue-100 text-blue-700', 'bg-indigo-100 text-indigo-700', 'bg-sky-100 text-sky-700', 'bg-emerald-100 text-emerald-700', 'bg-amber-100 text-amber-700'][i % 5]
+              return (
+                <div
+                  key={f.label}
+                  onClick={() => onNavigate('forms', f.label)}
+                  className={`flex cursor-pointer items-start gap-3 rounded-2xl ${softBg} p-4 transition hover:-translate-y-0.5 hover:shadow-md`}
+                >
+                  <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-base font-bold ${numBg}`}>
+                    {f.count}
                   </div>
-                  <div className="truncate text-xs text-gray-400">{f.desc}</div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-gray-900">{f.label}</div>
+                    <div className="mt-0.5 line-clamp-2 text-xs leading-relaxed text-gray-500">{f.desc}</div>
+                  </div>
                 </div>
-              </div>
-            ))}
+              )
+            })}
           </div>
         )}
       </section>
 
-      {/* 阶段（目录） */}
-      <section className="mt-8 pb-4">
-        <div className="mb-1 flex items-baseline justify-between">
-          <h3 className="text-base font-semibold text-gray-900">{stageNodes.length} 个阶段</h3>
-          <span className="text-xs text-gray-400">
-            按工作流组织，点开即进入该阶段全部内容
-          </span>
+      {/* 知识阶段（目录） */}
+      <section id="knowledge-map-section" className="mt-9 scroll-mt-6 pb-6">
+        <div className="flex items-end justify-between">
+          <div>
+            <h3 className="text-[22px] font-bold text-gray-900">知识阶段 <span className="text-gray-300">{stageNodes.length}</span></h3>
+            <p className="mt-1 text-[13px] text-gray-400">从一个阶段出发，逐步深入每个工作场景</p>
+          </div>
+          <span className="text-[13px] text-gray-400">按产品工作路径组织</span>
         </div>
         {stageNodes.length === 0 ? (
-          <div className="mt-3">
+          <div className="mt-4">
             <PageState type="empty" title="暂无目录节点" description="请先到左侧「我的知识库」创建" />
           </div>
         ) : (
-          <div
-            className="mt-3 grid gap-4"
-            style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))' }}
-          >
-            {stageNodes.map((node, idx) => (
-              <div
-                key={node.id}
-                onClick={() => onNavigate(`node:${node.id}`)}
-                className="group cursor-pointer rounded-xl border border-gray-200 bg-white p-4 shadow-sm transition hover:-translate-y-0.5 hover:border-gray-300 hover:shadow-md"
-              >
-                <div className="flex items-start justify-between">
-                  <span className="text-lg font-bold tabular-nums leading-none text-gray-200 transition group-hover:text-blue-300">
-                    {String(idx).padStart(2, '0')}
-                  </span>
+          <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            {stageNodes.map((node, idx) => {
+              const badges = badgesMap[node.id] || {}
+              const articleN = badges.articleCount ?? 0
+              const resourceN = badges.resourceCount ?? 0
+              return (
+                <div
+                  key={node.id}
+                  onClick={() => onNavigate(`node:${node.id}`)}
+                  className="group flex min-h-[168px] cursor-pointer flex-col rounded-2xl border border-gray-100 bg-white p-5 shadow-sm transition hover:-translate-y-0.5 hover:border-blue-100 hover:shadow-md"
+                >
+                  <div className="flex items-start justify-between">
+                    <span className="text-[11px] font-bold tracking-[0.12em] text-blue-400">
+                      STAGE {String(idx).padStart(2, '0')}
+                    </span>
+                    <span className="flex h-7 w-7 items-center justify-center rounded-full bg-gray-50 text-gray-400 transition group-hover:bg-blue-50 group-hover:text-blue-500">
+                      <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round"><path d="M7 17L17 7M9 7h8v8" /></svg>
+                    </span>
+                  </div>
+                  <h4 className="mt-4 text-[15px] font-bold text-gray-900">{node.name}</h4>
+                  <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-gray-500">
+                    {node.description || '暂无描述'}
+                  </p>
+                  <div className="mt-auto pt-4 text-[11px] tabular-nums text-gray-400">
+                    {articleN} 篇正文 · {resourceN} 个表单
+                  </div>
                 </div>
-                <h4 className="mt-3 text-sm font-semibold text-gray-900">
-                  {node.name}
-                </h4>
-                <p className="mt-1 text-xs leading-relaxed text-gray-500">
-                  {node.description || '暂无描述'}
-                </p>
-              </div>
-            ))}
+              )
+            })}
           </div>
         )}
       </section>
@@ -2455,11 +2638,14 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
           setLoading(false)
           return
         }
-        // 生成显示用「编号」：优先使用 sort_order，格式化为两位补零
-        const noNum = Number(me.sort_order)
-        const no = Number.isFinite(noNum) && noNum >= 0
-          ? String(noNum).padStart(2, '0')
-          : '--'
+        // 生成显示用「编号」：按「我的知识库」目录顺序（顶层节点 + 按 sort_order 升序）
+        // 取当前节点在同级顶层目录中的实际排位（从 1 起），与左侧树的展示顺序一致
+        const siblings = (nodes || [])
+          .filter((n) => !n.parent_id)
+          .slice()
+          .sort((a, b) => Number(a.sort_order || 0) - Number(b.sort_order || 0))
+        const rank = siblings.findIndex((n) => n.id === me.id)
+        const no = rank >= 0 ? String(rank + 1).padStart(2, '0') : '--'
         // 描述：优先用节点上的 desc / description 字段（如果后续加列），否则根据节点名生成默认文案
         const desc = me.desc || me.description
           || `「${me.name}」下的知识内容，可在此管理专题目录与配套资源。`
@@ -3385,7 +3571,7 @@ function titleFor(view) {
 }
 
 // ============ 登录页视图 ============
-function LoginView({ onClose, notify }) {
+function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
   const [mode, setMode] = useState('login') // login / register / forgot
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
@@ -3472,11 +3658,13 @@ function LoginView({ onClose, notify }) {
       return
     }
     setSubmitting(true)
+    onLoginStart?.() // 立即遮罩 + 切断旧账号在途请求（不等 Supabase 返回）
     try {
       await signInUser(email.trim(), password)
-      // 成功后由 onAuthStateChange 触发跳转到总览，无需手动关闭
+      // 成功后由 onAuthStateChange 触发 setUser → loadLoginData → 数据就绪后关闭遮罩
     } catch (err) {
       setErr(err.message)
+      onLoginAbort?.() // 登录失败：关闭遮罩
     } finally {
       setSubmitting(false)
     }
@@ -3784,7 +3972,7 @@ function ProfileView({ user, notify, onBack, onUserUpdated }) {
 }
 
 // ============ 管理中心视图 ============
-function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategoriesChanged }) {
+function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategoriesChanged, onWorkspaceDeleted }) {
   const { currentPlatform, currentWorkspace, setCurrentPlatform } = usePlatform()
   const [tab, setTab] = useState('workspace') // workspace / category
 
@@ -3798,10 +3986,14 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
 
   // ---- 大盘统计（跨端汇总） ----
   const [dashboard, setDashboard] = useState(null)
+  // 「工作空间概况」区块的查看端：仅影响该区块的统计，不切换全局 currentPlatform（不影响左侧导航）
+  const [dashPlatform, setDashPlatform] = useState(currentPlatform)
 
   const loadDashboard = async () => {
     try {
-      const data = await fetchGlobalDashboard()
+      // 传入 dashPlatform：resource/article/topic 三项按所选端过滤；
+      // workspace/category 保持账号级（跨端总数），由「账号概况」区块展示
+      const data = await fetchGlobalDashboard(dashPlatform)
       setDashboard(data)
     } catch (e) {
       console.warn('[loadDashboard]', e?.message)
@@ -3838,6 +4030,18 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  // 「工作空间概况」查看端切换 / 全局激活端变化时同步重拉大盘
+  useEffect(() => {
+    loadDashboard()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dashPlatform])
+
+  // 全局激活端变化时，把查看端默认对齐到新激活端（用户未手动选过则跟随）
+  useEffect(() => {
+    setDashPlatform(currentPlatform)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentPlatform])
+
   useEffect(() => {
     if (tab === 'category') loadCategories()
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3858,8 +4062,10 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
         await updateWorkspace(wsEdit.id, wsEdit)
         notify?.('工作空间已更新')
       } else {
-        await insertWorkspace(wsEdit)
+        const created = await insertWorkspace(wsEdit)
         notify?.('工作空间已新增')
+        // 新增后自动切换到新工作空间，让左上角下拉与当前内容立即对应
+        setCurrentPlatform(created?.platform || wsEdit.platform, created?.id)
       }
       setWsEdit(null)
       loadWorkspaces()
@@ -3872,16 +4078,52 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
     }
   }
 
-  const removeWorkspace = async (row) => {
-    if (!window.confirm(`确定删除「${row.name}」？该端下的数据不会自动删除。`)) return
+  // ---- 删除工作空间（查资产 → 分级确认 → 删除） ----
+  const [deleteTarget, setDeleteTarget] = useState(null) // 待删除的工作空间 row
+  const [deleteCounts, setDeleteCounts] = useState(null) // { nodeCount, articleCount, resourceCount } | null（查询中）
+  const [deleteLoading, setDeleteLoading] = useState(false) // 查资产中
+  const [deleteDeleting, setDeleteDeleting] = useState(false) // 真正删除中
+  const [deleteAckChecked, setDeleteAckChecked] = useState(false) // 极度防误触：勾选确认
+  const [deleteTyped, setDeleteTyped] = useState('') // 极度防误触：输入「确认删除」
+
+  // 前置检查：点击删除后先静默查资产，再决定弹普通确认还是高危红色警告
+  const openDeleteDialog = async (row) => {
+    setDeleteTarget(row)
+    setDeleteCounts(null)
+    setDeleteLoading(true)
+    setDeleteDeleting(false)
+    setDeleteAckChecked(false)
+    setDeleteTyped('')
     try {
-      await deleteWorkspace(row.id)
+      const counts = await countWorkspaceAssets(row.platform)
+      setDeleteCounts(counts)
+    } catch (e) {
+      // 查资产失败：按「空空间」降级为普通确认，不阻塞删除
+      setDeleteCounts({ nodeCount: 0, articleCount: 0, resourceCount: 0 })
+    } finally {
+      setDeleteLoading(false)
+    }
+  }
+
+  const confirmDeleteWorkspace = async () => {
+    if (!deleteTarget || deleteDeleting) return
+    setDeleteDeleting(true)
+    try {
+      await deleteWorkspace(deleteTarget.id)
       notify?.('工作空间已删除')
-      loadWorkspaces()
-      onWorkspacesChanged?.() // 同步刷新侧边栏下拉
-      loadDashboard()
+      const deletedPlatform = deleteTarget.platform
+      const wasCurrent = deletedPlatform === currentPlatform
+      setDeleteTarget(null)
+      // 删除成功后：强制清空全局状态 + 切断子路由 + 全屏锁（内部已刷新全局工作空间列表）
+      await onWorkspaceDeleted?.(deletedPlatform)
+      // 删除的是非激活端：当前页（管理中心）仍停留，需刷新本页工作空间列表与大盘
+      if (!wasCurrent) {
+        loadDashboard()
+        loadWorkspaces()
+      }
     } catch (e) {
       notify?.(`删除失败：${e.message}`)
+      setDeleteDeleting(false)
     }
   }
 
@@ -3933,32 +4175,84 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
         <p className="mt-1 text-sm text-gray-500">管理工作空间（端）与手边表单分类配置，配置只对当前账号生效。</p>
       </div>
 
-      {/* 大盘统计卡片 */}
-      <div className="mt-6">
-        <div className="flex items-center justify-between">
-          <h3 className="text-base font-semibold text-gray-900">数据概览</h3>
-          <span className="text-xs text-gray-400">当前账号可见内容</span>
-        </div>
-        <div className="mt-3 grid grid-cols-2 gap-3 md:grid-cols-5">
-          {[
-            { label: '工作空间', value: dashboard?.workspaceCount, color: 'bg-blue-500' },
-            { label: '表单分类', value: dashboard?.categoryCount, color: 'bg-indigo-500' },
-            { label: '累计文件', value: dashboard?.resourceCount, color: 'bg-emerald-500' },
-            { label: '正文文章', value: dashboard?.articleCount, color: 'bg-amber-500' },
-            { label: '专题目录', value: dashboard?.topicCount, color: 'bg-rose-500' },
-          ].map((s) => (
-            <div key={s.label} className="rounded-xl border border-gray-200 bg-white p-4">
-              <div className="flex items-center gap-2">
-                <span className={`h-2 w-2 rounded-full ${s.color}`} />
-                <span className="text-xs text-gray-500">{s.label}</span>
-              </div>
-              <div className="mt-2 text-2xl font-bold text-gray-900">
-                {s.value != null ? s.value : '—'}
+      {/* 数据概览：账号概况（跨端） + 工作空间概况（按所选端） */}
+      <div className="mt-6 rounded-2xl border border-gray-200 bg-white shadow-sm">
+        {/* 账号概况：账号级，跨所有端汇总 */}
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-gray-100 px-6 py-5">
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-slate-300" />
+              <h3 className="text-base font-semibold text-gray-900">账号概况</h3>
+            </div>
+            <p className="mt-1 text-xs text-gray-400">跨所有端的账号级配置汇总</p>
+          </div>
+          <div className="flex items-center gap-8">
+            <div className="text-right">
+              <div className="text-xs text-gray-400">工作空间</div>
+              <div className="mt-1 text-2xl font-bold text-gray-900">
+                {dashboard?.workspaceCount != null ? dashboard.workspaceCount : '—'}
+                <span className="ml-1 text-xs font-normal text-gray-400">个</span>
               </div>
             </div>
-          ))}
+            <div className="h-10 w-px bg-gray-100" />
+            <div className="text-right">
+              <div className="text-xs text-gray-400">表单分类</div>
+              <div className="mt-1 text-2xl font-bold text-gray-900">
+                {dashboard?.categoryCount != null ? dashboard.categoryCount : '—'}
+                <span className="ml-1 text-xs font-normal text-gray-400">类</span>
+              </div>
+            </div>
+          </div>
         </div>
-        <p className="mt-3 text-xs text-gray-400">文件数沿用内置库的展示统计，文章和专题按内置目录汇总；新增个人空间目前为空。</p>
+
+        {/* 工作空间概况：仅按所选端统计，切换不影响左侧导航 */}
+        <div className="px-6 py-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="h-2 w-2 rounded-full bg-blue-500" />
+                <h3 className="text-base font-semibold text-gray-900">工作空间概况</h3>
+              </div>
+              <p className="mt-1 text-xs text-gray-400">以下内容仅统计所选空间，切换不影响左侧导航。</p>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-gray-400">查看空间</span>
+              <select
+                value={dashPlatform}
+                onChange={(e) => setDashPlatform(e.target.value)}
+                className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 outline-none transition hover:border-gray-300 focus:border-blue-400"
+              >
+                {(workspaces.length ? workspaces : [{ platform: currentPlatform, name: `${currentPlatform}知识库` }]).map((ws) => (
+                  <option key={ws.platform} value={ws.platform}>
+                    {ws.name || `${ws.platform}知识库`}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
+            {[
+              { label: 'MD 文件', value: dashboard?.resourceCount, unit: '个文件', foot: '当前空间已上传的配套文件', badge: '01', badgeBg: 'bg-blue-50 text-blue-600' },
+              { label: '正文文章', value: dashboard?.articleCount, unit: '篇文章', foot: '按阶段目录汇总', badge: '02', badgeBg: 'bg-indigo-50 text-indigo-600' },
+              { label: '专题目录', value: dashboard?.topicCount, unit: '个专题', foot: '按阶段目录汇总', badge: '03', badgeBg: 'bg-emerald-50 text-emerald-600' },
+            ].map((c) => (
+              <div key={c.label} className="rounded-xl border border-gray-200 bg-gray-50/40 p-5">
+                <div className="flex items-center justify-between">
+                  <span className="text-sm text-gray-500">{c.label}</span>
+                  <span className={`rounded-md px-2 py-0.5 text-xs font-semibold ${c.badgeBg}`}>{c.badge}</span>
+                </div>
+                <div className="mt-4 flex items-baseline gap-2">
+                  <span className="text-3xl font-bold text-gray-900">{c.value != null ? c.value : '—'}</span>
+                  <span className="text-xs text-gray-400">{c.unit}</span>
+                </div>
+                <p className="mt-2 text-xs text-gray-400">{c.foot}</p>
+              </div>
+            ))}
+          </div>
+
+          <p className="mt-4 text-xs text-gray-400">文件数沿用内置库的展示统计；文章和专题按内置目录汇总。新增个人空间目前为空，表单分类为账号级配置。</p>
+        </div>
       </div>
 
       {/* Tab 切换 */}
@@ -4005,7 +4299,9 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
           <p className="mt-2 text-xs text-gray-400">内置 B/C 端保留原有内容；新增的端从空目录开始。</p>
 
           {wsLoading ? (
-            <PageState type="loading" />
+            <div className="flex min-h-[50vh] items-center justify-center">
+              <LoadingDots compact />
+            </div>
           ) : (
             <div className="mt-4 overflow-hidden rounded-xl border border-gray-200 bg-white">
               {workspaces.map((ws, idx) => (
@@ -4033,7 +4329,7 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
                   <div className="flex items-center gap-2">
                     {currentWorkspace?.id !== ws.id ? (
                       <button
-                        onClick={() => setCurrentPlatform(ws.platform)}
+                        onClick={() => setCurrentPlatform(ws.platform, ws.id)}
                         className="rounded-lg border border-blue-200 px-4 py-2 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
                       >
                         启用
@@ -4051,7 +4347,7 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
                     </button>
                     {!ws.is_default && (
                       <button
-                        onClick={() => removeWorkspace(ws)}
+                        onClick={() => openDeleteDialog(ws)}
                         className="rounded-lg border border-red-200 px-4 py-2 text-xs font-medium text-red-500 transition hover:bg-red-50"
                       >
                         删除
@@ -4061,7 +4357,10 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
                 </div>
               ))}
               {workspaces.length === 0 && (
-                <div className="px-5 py-10 text-center text-sm text-gray-400">暂无工作空间</div>
+                <div className="px-5 py-12 text-center">
+                  <p className="text-sm font-medium text-gray-500">当前还没有任何工作空间</p>
+                  <p className="mt-1 text-xs text-gray-400">请先点击右上角「+ 新增端」创建第一个端（B端 / C端 / 小程序端），之后即可在该端下配置分类与上传资源。</p>
+                </div>
               )}
             </div>
           )}
@@ -4085,7 +4384,9 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
           </div>
 
           {catLoading ? (
-            <PageState type="loading" />
+            <div className="flex min-h-[50vh] items-center justify-center">
+              <LoadingDots compact />
+            </div>
           ) : (
             <div className="mt-4 overflow-hidden rounded-xl border border-gray-200 bg-white">
               <table className="w-full text-sm">
@@ -4296,6 +4597,88 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
           </div>
         </div>
       )}
+
+      {/* ===== 删除工作空间确认弹窗（查资产 → 分级确认） ===== */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/30" onClick={() => !deleteDeleting && !deleteLoading && setDeleteTarget(null)}>
+          <div className="w-[420px] rounded-xl bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+            {deleteLoading ? (
+              <div className="flex flex-col items-center py-8 text-gray-500">
+                <LoadingDots compact />
+                <p className="mt-3 text-sm">正在检查该知识库下的数据…</p>
+              </div>
+            ) : deleteCounts && (deleteCounts.nodeCount + deleteCounts.articleCount + deleteCounts.resourceCount) === 0 ? (
+              <>
+                <h3 className="text-base font-semibold text-gray-900">确定要删除工作空间吗？</h3>
+                <p className="mt-2 text-sm text-gray-500">「{deleteTarget.name}」下暂无任何数据，删除后不可恢复。</p>
+                <div className="mt-5 flex justify-end gap-2">
+                  <button
+                    onClick={() => setDeleteTarget(null)}
+                    disabled={deleteDeleting}
+                    className="rounded-lg border border-gray-200 px-3.5 py-2 text-sm text-gray-600 transition hover:bg-gray-50 disabled:opacity-50"
+                  >
+                    取消
+                  </button>
+                  <button
+                    onClick={confirmDeleteWorkspace}
+                    disabled={deleteDeleting}
+                    className="rounded-lg bg-red-500 px-3.5 py-2 text-sm font-medium text-white transition hover:bg-red-600 disabled:opacity-50"
+                  >
+                    {deleteDeleting ? '删除中...' : '确认删除'}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="flex items-center gap-2">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-full bg-red-50 text-base">⚠️</span>
+                  <h3 className="text-base font-bold text-red-600">危险操作</h3>
+                </div>
+                <p className="mt-3 text-sm leading-relaxed text-gray-700">
+                  该知识库下包含 <span className="font-semibold">{deleteCounts.nodeCount}</span> 个目录、
+                  <span className="font-semibold">{deleteCounts.articleCount}</span> 篇文章和
+                  <span className="font-semibold">{deleteCounts.resourceCount}</span> 个附件。
+                  删除后，这些数据将被移入回收站，请谨慎操作。
+                </p>
+                {deleteCounts.resourceCount > 10 && (
+                  <div className="mt-4 space-y-3 rounded-lg border border-red-100 bg-red-50/60 p-3">
+                    <label className="flex items-center gap-2 text-xs text-red-700">
+                      <input
+                        type="checkbox"
+                        checked={deleteAckChecked}
+                        onChange={(e) => setDeleteAckChecked(e.target.checked)}
+                      />
+                      我已知晓风险
+                    </label>
+                    <input
+                      value={deleteTyped}
+                      onChange={(e) => setDeleteTyped(e.target.value)}
+                      placeholder="输入「确认删除」四个字"
+                      className="w-full rounded-lg border border-red-200 bg-white px-3 py-2 text-sm outline-none focus:border-red-400"
+                    />
+                  </div>
+                )}
+                <div className="mt-5 flex justify-end gap-2">
+                  <button
+                    onClick={() => setDeleteTarget(null)}
+                    disabled={deleteDeleting}
+                    className="rounded-lg border border-gray-200 px-3.5 py-2 text-sm text-gray-600 transition hover:bg-gray-50 disabled:opacity-50"
+                  >
+                    取消
+                  </button>
+                  <button
+                    onClick={confirmDeleteWorkspace}
+                    disabled={deleteDeleting || (deleteCounts.resourceCount > 10 && !(deleteAckChecked || deleteTyped.trim() === '确认删除'))}
+                    className="rounded-lg bg-red-500 px-3.5 py-2 text-sm font-medium text-white transition hover:bg-red-600 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    {deleteDeleting ? '删除中...' : '确认删除'}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </section>
   )
 }
@@ -4394,11 +4777,18 @@ export default function App() {
   // 切换端时：进入加载中状态（带全屏遮罩）+ 请求锁（防止连续切换时旧请求回写）
   const [switchLoading, setSwitchLoading] = useState(false)
   const switchLockRef = useRef(0)
+  // 删除工作空间时的全屏锁：await 删除期间阻止切换工作空间/刷新等并发操作
+  const [deletingWorkspace, setDeletingWorkspace] = useState(false)
+  // 初始化数据加载（登录/切账号/会话恢复）：全局「加载中」状态，覆盖登录页与主界面
+  // 只要在发起初始化数据请求即为 true，数据彻底返回前绝不渲染引导页或卡片
+  const [isInitialLoading, setIsInitialLoading] = useState(false)
   // 标记「首次 currentPlatform 变化 effect」，mount 时不弹遮罩
   const firstPlatformRunRef = useRef(true)
+  // 登录时按偏好恢复工作空间：标记由 loadLoginData 统一加载，避免 [currentPlatform] effect 再重复加载一次
+  const prefResolvingRef = useRef(false)
 
-  // 切换工作空间：同时更新全局状态与 localStorage，刷新后仍保留上次选择
-  const setCurrentPlatform = (platform) => {
+  // 切换工作空间：同时更新全局状态 + localStorage + 服务端偏好（active_workspace_id）
+  const setCurrentPlatform = (platform, workspaceId) => {
     if (!platform || platform === currentPlatform) return
     _setCurrentPlatform(platform)
     try {
@@ -4406,6 +4796,9 @@ export default function App() {
     } catch {
       // localStorage 不可用（如隐私模式）时静默降级，不影响切换本身
     }
+    // 记录「上次启用的工作空间」，退出后再次登录自动恢复
+    const wsId = workspaceId || workspaces.find((w) => w.platform === platform)?.id
+    if (wsId) saveActiveWorkspace(wsId)
   }
   const [uploadedForms, setUploadedForms] = useState([])
   const [uploadedFormsLoading, setUploadedFormsLoading] = useState(false)
@@ -4433,6 +4826,10 @@ export default function App() {
     // 解析路径：/stage/00, /topic/00/01, /article/00/01/1
     if (path === '/' || path === '/overview') {
       setView('overview')
+    } else if (path === '/admin') {
+      setView('admin')
+    } else if (path === '/profile') {
+      setView('profile')
     } else if (path.startsWith('/stage/')) {
       const stageId = path.split('/')[2]
       setView(`stage:${stageId}`)
@@ -4460,6 +4857,8 @@ export default function App() {
   // 2) view → URL（view 状态变化时同步到地址栏）
   const viewToUrl = (v) => {
     if (v === 'overview') return '/'
+    if (v === 'admin') return '/admin'
+    if (v === 'profile') return '/profile'
     if (v === 'forms') return '/forms'
     if (v === 'p0') return '/p0'
     if (v === 'pending') return '/pending'
@@ -4500,12 +4899,14 @@ export default function App() {
     // 1) 立即恢复本地会话（刷新后不闪登录页）
     getCurrentSession().then((session) => {
       if (mounted) {
+        if (session?.user) setIsInitialLoading(true) // 会话恢复也进入加载态，避免先闪出引导页
         setUser(session?.user ?? null)
         setAuthReady(true)
       }
     })
     // 2) 监听后续状态变化（登录/登出/令牌刷新）
     const { data } = onAuthStateChange((_event, session) => {
+      if (session?.user) setIsInitialLoading(true)
       setUser(session?.user ?? null)
       setAuthReady(true)
     })
@@ -4531,13 +4932,14 @@ export default function App() {
   const PLATFORM_CACHE_TTL = 5 * 60 * 1000
   const platformCacheTSRef = useRef(new Map())
 
-  // === 统一的「切换端 → 全量刷新」函数 ===
+  // === 统一的「切换端 / 登录 → 全量刷新」函数 ===
   // 1) 立刻清空旧数据（防止旧数据残留误导）
-  // 2) 展示全屏加载遮罩（switchLoading）
+  // 2) 展示全屏加载遮罩（switchLoading；登录路径由 isInitialLoading 统一承担遮罩）
   // 3) 用请求锁（switchLockRef）拦截旧请求晚回包的覆盖
-  // 4) 并行发起：uploadedForms / overviewStats / categories / sidebar 角标
+  // 4) 并行发起：uploadedForms / overviewStats / categories / 目录树 / 工作空间
   // 5) 平台缓存命中时直接秒出，跳过所有网络请求
-  const reloadAllForPlatform = async (platform, { silent = false } = {}) => {
+  // 6) persistUserId 传入时写入 localStorage 快照（二次登录秒出）
+  const reloadAllForPlatform = async (platform, { silent = false, persistUserId = null, keepData = false } = {}) => {
     if (!platform) return
     const token = ++switchLockRef.current
 
@@ -4553,10 +4955,12 @@ export default function App() {
       return
     }
 
-    // 1) 清空旧数据
-    setUploadedForms([])
-    setOverviewStats(null)
-    setDynamicCategories([])
+    // 1) 清空旧数据（二次登录有持久快照时 keepData=true，保留快照避免闪烁）
+    if (!keepData) {
+      setUploadedForms([])
+      setOverviewStats(null)
+      setDynamicCategories([])
+    }
 
     // 2) 展示遮罩
     if (!silent) setSwitchLoading(true)
@@ -4565,12 +4969,31 @@ export default function App() {
     setPlatform(platform)
 
     try {
-      // 并行发起（互不依赖）
-      const [stageResourceRows, stats, catRows] = await Promise.all([
-        fetchAllStageResources(),
-        fetchOverviewStats(),
-        fetchCategories(currentWorkspace?.id, platform),
-      ])
+      // 工作空间列表【独立拉取、独立兜底】：绝不能放进下面的 Promise.all 里——
+      // 否则资源/统计/分类任一请求超时会把整个 Promise.all 拖进 catch，
+      // 连带把已经成功返回的 wsRows 一起丢弃，导致 workspaces 保持空 → 欢迎页/暂无工作空间（间歇性数据消失）。
+      // wsRowsCache 供下方 snapshot 使用（避免读闭包陈旧的 workspaces state）。
+      let wsRowsCache = null
+      const wsRows = await fetchWorkspaces().catch(() => null)
+      if (token !== switchLockRef.current) return
+      if (wsRows) {
+        wsRowsCache = wsRows
+        setWorkspaces(wsRows) // null=请求失败，保留旧值不覆盖；[]=真删空，同步清空
+      } else {
+        wsRowsCache = workspaces // 失败时用当前 state 兜底写缓存
+      }
+
+      // 并行发起（互不依赖）：资源 / 统计 / 分类 / 目录树，一次性拿全
+      const [stageResourceRows, stats, catRows] = await withTimeout(
+        Promise.all([
+          fetchAllStageResources(),
+          fetchOverviewStats(),
+          fetchCategories(currentWorkspace?.id, platform),
+          useTreeStore.getState().loadTree(platform).catch(() => []),
+        ]),
+        8000,
+        '切换端数据加载',
+      )
       // 请求锁：只接受最新一次切换的回包，旧的直接丢弃
       if (token !== switchLockRef.current) return
 
@@ -4593,13 +5016,28 @@ export default function App() {
       setUploadedForms(stageResourceEntries)
       setOverviewStats(stats)
       setDynamicCategories(catRows || [])
-      // 写入平台缓存（下次切回秒出）
-      platformCacheRef.current.set(platform, {
+      // 注意：workspaces 已在上面独立步骤里写入（不被本 Promise.all 超时拖死），此处不再重复 set
+
+      // 写入内存平台缓存（下次切回秒出）
+      const snapshot = {
         uploadedForms: stageResourceEntries,
         overviewStats: stats,
         dynamicCategories: catRows || [],
-      })
+        workspaces: wsRowsCache || [],
+      }
+      platformCacheRef.current.set(platform, snapshot)
       platformCacheTSRef.current.set(platform, Date.now())
+
+      // 写入 localStorage 持久快照（退出后再切回原账号秒出）
+      if (persistUserId) {
+        writeSnapshot(persistUserId, platform, {
+          ...snapshot,
+          treeNodes: useTreeStore.getState().treeNodes,
+          badgesMap: useTreeStore.getState().badgesMap,
+          ts: Date.now(),
+        })
+      }
+
       // 触发 Sidebar 重新拉角标（一次）
       setSidebarRefreshSignal((n) => n + 1)
     } catch (err) {
@@ -4607,6 +5045,95 @@ export default function App() {
       setAppToast(`切换端数据加载失败：${err.message}`)
     } finally {
       if (token === switchLockRef.current) setSwitchLoading(false)
+    }
+  }
+
+  // 页面可见性兜底：后台休眠可能让 Supabase 请求一直 pending，切回前台时强制复位全局 Loading，
+  // 并发起一次轻量静默刷新，避免「正在加载中」遮罩死锁只能靠 F5 恢复。
+  useEffect(() => {
+    const handleVisibility = () => {
+      // 切后台：立刻 abort 掉所有在途请求，杜绝「旧请求挂起 → 回包永不返回 → Loading 假死」
+      if (document.visibilityState === 'hidden') {
+        abortAllRequests()
+        return
+      }
+      if (document.visibilityState !== 'visible') return
+      // 切回前台：先同步强制复位全局遮罩（只改 Loading 状态，绝不让遮罩挡住屏幕），
+      // 再按需后台静默重拉一次，失败的旧请求的晚回包会被 switchLockRef 丢弃。
+      setIsInitialLoading(false)
+      setSwitchLoading(false)
+      // 尚未完成登录/会话恢复时不触发刷新，交给正常初始化流程
+      if (!user) return
+      // 轻量静默刷新：keepData 保留现有数据，silent 不弹新遮罩
+      reloadAllForPlatform(currentPlatform, { silent: true, keepData: true })
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
+    return () => document.removeEventListener('visibilitychange', handleVisibility)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, currentPlatform])
+
+  // 登录/注册点击「提交」时立即调用：立刻全屏遮罩 + 立刻失效在途旧请求 + 清空旧账号内存态
+  const startLogin = () => {
+    setIsInitialLoading(true)
+    switchLockRef.current++ // 使所有在途/挂起的旧请求 token 失效，回包直接丢弃
+    useTreeStore.getState().resetAll() // 清目录树 + 失效 tree 在途请求 + 清 tree 内存缓存
+    platformCacheRef.current.clear()
+    platformCacheTSRef.current.clear()
+    setUploadedForms([])
+    setOverviewStats(null)
+    setDynamicCategories([])
+    setWorkspaces([])
+  }
+
+  // 把持久缓存快照直接灌回状态（二次登录秒出；快照含 workspaces，避免误判为引导页）
+  const applySnapshot = (snap) => {
+    setUploadedForms(snap.uploadedForms || [])
+    setOverviewStats(snap.overviewStats || null)
+    setDynamicCategories(snap.dynamicCategories || [])
+    setWorkspaces(snap.workspaces || [])
+    if (snap.treeNodes) useTreeStore.getState().hydrate(snap.treeNodes, snap.badgesMap || {})
+  }
+
+  // 登录成功/会话恢复后：一次性并行加载全部初始化数据（含持久缓存秒出 + 后台静默更新）。
+  // 进入即置 isInitialLoading=true，无论新号老号，数据彻底返回前保持「加载中」遮罩，绝不渲染引导页或卡片。
+  const loadLoginData = async (userId) => {
+    setIsInitialLoading(true)
+    // 0) 先读用户偏好：确定本次要恢复的工作空间（拿到偏好前不渲染目录/总览，避免先闪默认端再跳回）
+    let platform = currentPlatform
+    try {
+      const [pref, wsList] = await withTimeout(
+        Promise.all([
+          fetchUserPreference().catch(() => null),
+          fetchWorkspaces().catch(() => []),
+        ]),
+        8000,
+        '用户偏好加载',
+      )
+      if (wsList.length) setWorkspaces(wsList)
+      let target = null
+      if (pref?.active_workspace_id && wsList.some((w) => w.id === pref.active_workspace_id)) {
+        target = wsList.find((w) => w.id === pref.active_workspace_id)?.platform
+      }
+      // 无记录 / 记录失效 → 默认第一个工作空间；连工作空间都没有则保持现状（走引导页）
+      if (!target && wsList.length) target = wsList[0].platform
+      if (target && target !== currentPlatform) {
+        prefResolvingRef.current = true // 抑制 [currentPlatform] effect，避免重复加载
+        _setCurrentPlatform(target)
+        try { localStorage.setItem(PLATFORM_STORAGE_KEY, target) } catch {}
+        platform = target
+      }
+    } catch {
+      // 偏好/工作空间读取失败则回退到 currentPlatform，不影响登录
+    }
+
+    // 1) 持久缓存命中：先秒出数据（含 workspaces/tree），遮罩仍保持到后台刷新完成
+    const snap = readSnapshot(userId, platform)
+    if (snap) applySnapshot(snap)
+    // 2) 后台拉最新（keepData 避免有快照时闪烁清空）
+    try {
+      await reloadAllForPlatform(platform, { silent: true, persistUserId: userId, keepData: !!snap })
+    } finally {
+      setIsInitialLoading(false)
     }
   }
 
@@ -4651,6 +5178,13 @@ export default function App() {
     }
   }
 
+  // 新手引导：当前页直接创建工作空间后，插入 + 刷新列表 + 自动切换
+  const handleCreateWorkspace = async (payload) => {
+    const created = await insertWorkspace(payload)
+    await refreshWorkspaces()
+    setCurrentPlatform(created?.platform || payload.platform, created?.id)
+  }
+
   // 静默刷新总览统计 + 分类（切回 forms 视图、管理中心增删分类后用，不阻塞、不清空旧数据）
   const refreshOverviewStatsSilent = async () => {
     try {
@@ -4675,29 +5209,27 @@ export default function App() {
     }
   }
 
-  // ---- 启动时只跑一次 ----
-  useEffect(() => {
-    reloadAllForPlatform(currentPlatform, { silent: true })
-    ensureDefaultWorkspaces().then(() => refreshWorkspaces())
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
   // ---- 切换端：触发统一 reloadAllForPlatform ----
   useEffect(() => {
     if (firstPlatformRunRef.current) {
-      // mount 首次 currentPlatform effect 与启动 effect 重复，直接跳过
+      // mount 首次 currentPlatform effect 跳过（登录后由 [user?.id] effect 统一加载一次）
       firstPlatformRunRef.current = false
+      return
+    }
+    // 登录按偏好恢复工作空间时，由 loadLoginData 统一加载，这里消费标记后跳过，避免双重加载
+    if (prefResolvingRef.current) {
+      prefResolvingRef.current = false
       return
     }
     reloadAllForPlatform(currentPlatform)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentPlatform])
 
-  // ---- 登录成功：带 token 重拉一次（匿名阶段 RLS 拦截返回空） ----
+  // ---- 登录成功：一次性并行加载全部初始化数据（含持久缓存秒出 + 后台静默更新） ----
+  // 依赖仅 [user?.id]，登录切换只触发一次，杜绝死循环
   useEffect(() => {
     if (!user) return
-    reloadAllForPlatform(currentPlatform, { silent: true })
-    ensureDefaultWorkspaces().then(() => refreshWorkspaces())
+    loadLoginData(user.id)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id])
 
@@ -4757,6 +5289,47 @@ export default function App() {
 
   const goOverview = () => navigate('overview')
 
+  // 删除工作空间成功后：清空残留状态、回退/切换激活端、切回总览切断子路由（由管理中心删除流程调用）
+  const handleWorkspaceDeleted = async (deletedPlatform) => {
+    setDeletingWorkspace(true)
+    switchLockRef.current++ // 使删除前发起的在途请求全部失效，防止旧回包覆盖回写
+    try {
+      const isCurrentDeleted = currentPlatform === deletedPlatform
+      if (isCurrentDeleted) {
+        // 1) 立即清空当前端残留数据（目录树 / 文章 / 统计 / 分类 / 节点元信息）
+        useTreeStore.getState().resetAll()
+        setUploadedForms([])
+        setOverviewStats(null)
+        setDynamicCategories([])
+        setCurrentNodeMeta(null)
+      }
+      // 2) 刷新工作空间列表（currentWorkspace 立即重算；侧边栏下拉同步更新）
+      const rows = (await fetchWorkspaces()) || []
+      setWorkspaces(rows)
+      // 3) 删除的是当前激活端：回退到剩余首个工作空间（触发 [currentPlatform] effect 重新加载）
+      if (isCurrentDeleted && rows.length > 0 && rows[0]?.platform) {
+        _setCurrentPlatform(rows[0].platform)
+        try { localStorage.setItem(PLATFORM_STORAGE_KEY, rows[0].platform) } catch {}
+      }
+      // 4) 删除的是当前激活端：切回总览，切断停留在被删空间下文章/目录等子路由
+      if (isCurrentDeleted) navigate('overview')
+    } finally {
+      setDeletingWorkspace(false)
+    }
+  }
+
+  // 工作空间被全部删除（或登录后无任何工作空间）时，自动回到总览的新手引导页，
+  // 避免停留在管理中心空面板等残留页面。
+  // 注意：管理中心（view === 'admin'）是无工作空间时唯一需要进入的页面，
+  // 它本身就是用来创建第一个端的入口，因此绝不能被这个守卫弹回总览。
+  useEffect(() => {
+    if (!authReady || isInitialLoading) return
+    if (workspaces.length === 0 && view !== 'overview' && view !== 'admin') {
+      navigate('overview')
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspaces.length, view, authReady, isInitialLoading])
+
   // 顶栏标题：node:xxx 时优先用 NodeDetailView 拉取到的真实节点名，未拉到前留空（内容区已有 LoadingDots）
   // 搜索时留空，因为 SearchView 内部已渲染「搜索结果」标题，避免重复
   const pageTitle = searching
@@ -4771,9 +5344,9 @@ export default function App() {
   }, [view, searching])
 
   const renderView = () => {
-    if (view === 'admin') return <AdminView user={user} notify={setAppToast} onNavigate={navigate} onWorkspacesChanged={refreshWorkspaces} onCategoriesChanged={refreshOverviewStatsSilent} />
+    if (view === 'admin') return <AdminView user={user} notify={setAppToast} onNavigate={navigate} onWorkspacesChanged={refreshWorkspaces} onCategoriesChanged={refreshOverviewStatsSilent} onWorkspaceDeleted={handleWorkspaceDeleted} />
     if (view === 'profile') return <ProfileView user={user} notify={setAppToast} onBack={goOverview} onUserUpdated={setUser} />
-    if (view === 'overview') return <OverviewView onNavigate={navigate} formCount={uploadedForms.length} overviewStats={overviewStats} dynamicCategories={dynamicCategories} />
+    if (view === 'overview') return <OverviewView onNavigate={navigate} formCount={uploadedForms.length} overviewStats={overviewStats} dynamicCategories={dynamicCategories} notify={setAppToast} onWorkspaceCreated={handleCreateWorkspace} isInitialLoading={isInitialLoading} />
     if (view === 'pending')
       return (
         <KbEntryView
@@ -4917,9 +5490,9 @@ export default function App() {
         </div>
       ) : isSupabaseConfigured && !user ? (
         // 未登录：整页登录/注册
-        <LoginView notify={setAppToast} />
+        <LoginView notify={setAppToast} onLoginStart={startLogin} onLoginAbort={() => setIsInitialLoading(false)} />
       ) : (
-        <div className="flex h-screen overflow-hidden bg-[#f5f6f8] text-gray-900">
+        <div key={currentWorkspace?.id || 'empty'} className="flex h-screen overflow-hidden bg-[#f5f6f8] text-gray-900">
           <Sidebar
             activeView={view}
             onNavigate={navigate}
@@ -4957,6 +5530,20 @@ export default function App() {
 
           {/* 切换端时：全屏加载遮罩（复用 PageState loading） */}
           {switchLoading && <PageState type="loading" mask />}
+        </div>
+      )}
+
+      {/* 初始化加载：全屏蓝色「加载中」遮罩（覆盖登录页与主界面；数据彻底返回前绝不渲染引导页/卡片） */}
+      {isInitialLoading && (
+        <div className="fixed inset-0 z-[130] bg-white/30 backdrop-blur-md">
+          <LoadingDots />
+        </div>
+      )}
+
+      {/* 删除工作空间：全屏 Loading 锁（覆盖删除弹窗，阻止切换工作空间/刷新等并发操作） */}
+      {deletingWorkspace && (
+        <div className="fixed inset-0 z-[140] bg-white/40 backdrop-blur-md">
+          <LoadingDots />
         </div>
       )}
 

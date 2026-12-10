@@ -124,8 +124,41 @@ export const BUCKET_NAME = import.meta.env.VITE_SUPABASE_BUCKET?.trim() || 'atta
 // 配置是否完整（未填密钥时导出一个带提示的状态，便于 UI 弹 Toast）
 export const isSupabaseConfigured = Boolean(url && publishableKey)
 
+// ---- 请求层熔断（底层兜底，杜绝「后台休眠 → fetch 挂起 → Loading 永不复位」死锁） ----
+// Supabase 所有请求底层都经过这份 fetch：
+//   1) 8s 超时自动 abort（超时熔断，promise 必然 settled，外层 finally 才能复位 Loading）
+//   2) 登记到 activeRequests，供切后台统一 abortAllRequests() 主动中断在途请求
+const REQUEST_TIMEOUT_MS = 8000
+const activeRequests = new Set()
+
+/** 主动中止当前所有在途请求（document 切后台时调用，避免旧请求挂起假死） */
+export function abortAllRequests() {
+  for (const ctrl of activeRequests) {
+    try { ctrl.abort() } catch {}
+  }
+  activeRequests.clear()
+}
+
+/** 包装原生 fetch：注入 AbortController + 8s 超时；上游若传了 signal 则一并联动。 */
+function fetchWithTimeout(input, init = {}) {
+  const controller = new AbortController()
+  const upstream = init.signal
+  const onUpstreamAbort = () => controller.abort()
+  if (upstream) {
+    if (upstream.aborted) controller.abort()
+    else upstream.addEventListener('abort', onUpstreamAbort, { once: true })
+  }
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  activeRequests.add(controller)
+  return fetch(input, { ...init, signal: controller.signal }).finally(() => {
+    clearTimeout(timer)
+    activeRequests.delete(controller)
+    if (upstream) upstream.removeEventListener('abort', onUpstreamAbort)
+  })
+}
+
 export const supabase = isSupabaseConfigured
-  ? createClient(url, publishableKey)
+  ? createClient(url, publishableKey, { global: { fetch: fetchWithTimeout } })
   : null
 
 // ============ 多端知识库平台（B端 / C端 / 小程序端） ============
@@ -1419,6 +1452,7 @@ export async function fetchNodeBadges(nodeIds) {
         .select('id, stage_id')
         .eq('user_id', uid)
         .in('stage_id', nodeIds)
+        .or('is_deleted.is.null,is_deleted.eq.false')
       if (withP) q = q.eq('platform', currentPlatform)
       return q
     })
@@ -1638,19 +1672,32 @@ export async function fetchOverviewStats() {
 // 管理中心：工作空间（kb_workspaces）+ 表单分类（kb_categories）
 // ============================================================
 
-// ---- 跨端大盘统计（管理中心用，不带 platform 过滤） ----
-export async function fetchGlobalDashboard() {
+// ---- 管理中心大盘统计 ----
+// 口径拆分（已确认历史数据 platform 已通过 backfill_platform_on_content_tables.sql 回填到位）：
+//   - workspaceCount / categoryCount：账号级（跨所有端），由「账号概况」区块展示
+//   - resourceCount / articleCount / topicCount：按 dashPlatform 过滤，由「工作空间概况」区块展示
+// 传入 platform 时，仅后三项追加 .eq('platform', platform)。
+export async function fetchGlobalDashboard(platform) {
   if (!supabase) {
     return { workspaceCount: 0, categoryCount: 0, resourceCount: 0, articleCount: 0, topicCount: 0 }
   }
   const uid = await getCurrentUserId()
-  // 工作空间与分类属平台级默认配置，保持全局计数；内容表按 user 隔离
+  // 账号级：仅按 user_id 过滤（跨端总数）
+  const accountLevel = (table) =>
+    supabase.from(table).select('id', { count: 'exact', head: true }).eq('user_id', uid)
+  // 空间级：user_id + platform 双重过滤；excludeDeleted 表带 is_deleted 软删，统计时排除已删行
+  const workspaceLevel = (table, excludeDeleted = false) => {
+    let q = supabase.from(table).select('id', { count: 'exact', head: true }).eq('user_id', uid)
+    if (platform) q = q.eq('platform', platform)
+    if (excludeDeleted) q = q.or('is_deleted.is.null,is_deleted.eq.false')
+    return q
+  }
   const [wsRes, catRes, resRes, artRes, topicRes] = await Promise.all([
-    supabase.from('kb_workspaces').select('id', { count: 'exact', head: true }),
-    supabase.from('kb_categories').select('id', { count: 'exact', head: true }),
-    supabase.from('kb_stage_resources').select('id', { count: 'exact', head: true }).eq('user_id', uid),
-    supabase.from('kb_articles').select('id', { count: 'exact', head: true }).eq('user_id', uid),
-    supabase.from('kb_topics').select('id', { count: 'exact', head: true }).eq('user_id', uid),
+    accountLevel('kb_workspaces'),
+    accountLevel('kb_categories'),
+    workspaceLevel('kb_stage_resources', true),
+    workspaceLevel('kb_articles'),
+    workspaceLevel('kb_topics', true),
   ])
   return {
     workspaceCount: wsRes.count || 0,
@@ -1661,55 +1708,32 @@ export async function fetchGlobalDashboard() {
   }
 }
 
-// ---- 工作空间 ----
+// ---- 工作空间（按 user_id 隔离；新用户默认无任何数据，即「白板」） ----
 export async function fetchWorkspaces() {
   if (!supabase) throw new Error('Supabase 未配置')
+  const uid = await getCurrentUserId()
+  if (!uid) return [] // 未登录：返回空，前端显示「暂无工作空间」
   const { data, error } = await supabase
     .from('kb_workspaces')
     .select('*')
+    .eq('user_id', uid)
     .order('sort_order', { ascending: true })
   if (error) {
+    if (isColumnNotExistError(error)) return [] // user_id 列尚未加（未执行迁移）时降级为空白
     console.error('[fetchWorkspaces]', error)
     throw new Error(error.message || '查询 kb_workspaces 失败')
   }
   return data || []
 }
 
-// 默认工作空间（首次启动时自动初始化）
-const DEFAULT_WORKSPACES = [
-  { platform: 'B端', name: 'B端产品知识库', description: '面向 B端产品全流程的个人知识资产库', icon: '知', color: '#2563eb', sort_order: 1 },
-  { platform: 'C端', name: 'C端产品知识库', description: '面向 C端产品的增长与体验知识库', icon: '知', color: '#7c3aed', sort_order: 2 },
-  { platform: '小程序端', name: '小程序端知识库', description: '微信 / 支付宝小程序产品与运营知识库', icon: '知', color: '#059669', sort_order: 3 },
-]
-
-// 确保默认工作空间存在（如果表为空则自动插入）
-export async function ensureDefaultWorkspaces() {
-  if (!supabase) return
-  const { data: existing, error } = await supabase
-    .from('kb_workspaces')
-    .select('platform')
-    .limit(1)
-  if (error) {
-    console.error('[ensureDefaultWorkspaces] 查询失败', error)
-    return
-  }
-  if (existing && existing.length > 0) return // 已有数据，不重复插入
-  // 表为空，批量插入默认数据
-  const { error: insErr } = await supabase
-    .from('kb_workspaces')
-    .insert(DEFAULT_WORKSPACES)
-  if (insErr) {
-    console.error('[ensureDefaultWorkspaces] 插入默认数据失败', insErr)
-  } else {
-    console.log('[ensureDefaultWorkspaces] 已自动初始化 3 个默认工作空间')
-  }
-}
-
 export async function insertWorkspace(payload) {
   if (!supabase) throw new Error(friendlyError(null, '新增失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   const { data, error } = await supabase
     .from('kb_workspaces')
     .insert({
+      user_id: uid,
       platform: payload.platform,
       name: payload.name,
       description: payload.description || null,
@@ -1726,6 +1750,8 @@ export async function insertWorkspace(payload) {
 
 export async function updateWorkspace(id, payload) {
   if (!supabase) throw new Error(friendlyError(null, '更新失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   const update = {}
   if (payload.platform !== undefined) update.platform = payload.platform
   if (payload.name !== undefined) update.name = payload.name
@@ -1738,6 +1764,7 @@ export async function updateWorkspace(id, payload) {
     .from('kb_workspaces')
     .update(update)
     .eq('id', id)
+    .eq('user_id', uid)
     .select()
     .single()
   if (error) throw new Error(friendlyError(error, '更新工作空间失败'))
@@ -1746,38 +1773,102 @@ export async function updateWorkspace(id, payload) {
 
 export async function deleteWorkspace(id) {
   if (!supabase) throw new Error(friendlyError(null, '删除失败'))
-  const { error } = await supabase.from('kb_workspaces').delete().eq('id', id)
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
+  const { error } = await supabase.from('kb_workspaces').delete().eq('id', id).eq('user_id', uid)
   if (error) throw new Error(friendlyError(error, '删除工作空间失败'))
 }
 
-// ---- 表单分类（绑定工作空间：workspace_id 为主键过滤，platform 仅作降级） ----
-// workspaceId 存在时按 .eq('workspace_id', workspaceId) 过滤；
-// 若 workspace_id 列尚未加（PGRST204），自动降级为按 platform 过滤，保证平滑过渡。
+/**
+ * 删除工作空间前的「查资产」防误删前置检查：
+ * 按 platform 统计该工作空间下的目录节点 / 文章 / 附件数量。
+ * 查询失败时降级返回全 0（前端按「空空间」走普通确认，不阻塞删除）。
+ */
+export async function countWorkspaceAssets(platform) {
+  const empty = { nodeCount: 0, articleCount: 0, resourceCount: 0 }
+  if (!supabase) return empty
+  const uid = await getCurrentUserId()
+  if (!uid) return empty
+
+  const [nodeRes, articleRes, resourceRes] = await Promise.all([
+    supabase
+      .from('kb_tree_nodes')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', uid)
+      .eq('platform', platform)
+      .eq('is_deleted', false),
+    supabase
+      .from('kb_articles')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', uid)
+      .eq('platform', platform),
+    supabase
+      .from('kb_stage_resources')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', uid)
+      .eq('platform', platform)
+      .eq('is_deleted', false),
+  ])
+
+  return {
+    nodeCount: nodeRes.count ?? 0,
+    articleCount: articleRes.count ?? 0,
+    resourceCount: resourceRes.count ?? 0,
+  }
+}
+
+// ---- 用户偏好：上次启用的工作空间（登录后自动恢复到该工作空间） ----
+
+/** 读取当前用户的偏好（active_workspace_id）。无记录/表未建/未登录均返回 null。 */
+export async function fetchUserPreference() {
+  if (!supabase) return null
+  const uid = await getCurrentUserId()
+  if (!uid) return null
+  const { data, error } = await supabase
+    .from('kb_user_preferences')
+    .select('user_id, active_workspace_id, updated_at')
+    .eq('user_id', uid)
+    .maybeSingle()
+  if (error) {
+    // 表未建（未执行迁移）时静默降级，走「第一个工作空间 / B端」兜底
+    if (/does not exist|schema cache|PGRST205|42P01/i.test(error?.message || '')) return null
+    console.warn('[fetchUserPreference]', error)
+    return null
+  }
+  return data
+}
+
+/** 记录「上次启用的工作空间」。切换/启用时调用，upsert 到 kb_user_preferences（按 user_id 唯一）。 */
+export async function saveActiveWorkspace(activeWorkspaceId) {
+  if (!supabase) return
+  if (!activeWorkspaceId) return
+  const uid = await getCurrentUserId()
+  if (!uid) return
+  const { error } = await supabase
+    .from('kb_user_preferences')
+    .upsert(
+      { user_id: uid, active_workspace_id: activeWorkspaceId, updated_at: new Date().toISOString() },
+      { onConflict: 'user_id' }
+    )
+  if (error) {
+    console.warn('[saveActiveWorkspace]', error)
+  }
+}
+
+// ---- 表单分类（按 user_id + workspace_id 隔离；platform 仅作无工作空间时的降级过滤） ----
 export async function fetchCategories(workspaceId, platform) {
   if (!supabase) return []
+  const uid = await getCurrentUserId()
+  if (!uid) return [] // 未登录：返回空
 
-  const build = (withWorkspace) => {
-    let q = supabase.from('kb_categories').select('*')
-    if (withWorkspace && workspaceId) q = q.eq('workspace_id', workspaceId)
-    else if (platform) q = q.eq('platform', platform)
-    return q.order('sort_order', { ascending: true })
-  }
+  let q = supabase.from('kb_categories').select('*').eq('user_id', uid)
+  if (workspaceId) q = q.eq('workspace_id', workspaceId)
+  else if (platform) q = q.eq('platform', platform)
+  q = q.order('sort_order', { ascending: true })
 
-  // 优先按 workspace_id 过滤
-  let { data, error } = await (workspaceId ? build(true) : build(false))
-  if (error && workspaceId && isColumnNotExistError(error)) {
-    const retry = await build(false)
-    data = retry.data
-    error = retry.error
-  }
-  // 兜底：workspace_id 查到 0 条时，再按 platform 查一次（兼容历史 workspace_id=NULL 的数据）
-  if (!error && workspaceId && (!data || data.length === 0)) {
-    const retry = await build(false)
-    if (!retry.error && retry.data && retry.data.length > 0) {
-      data = retry.data
-    }
-  }
+  const { data, error } = await q
   if (error) {
+    if (isColumnNotExistError(error)) return [] // user_id/workspace_id 列尚未加（未执行迁移）
     console.warn('[fetchCategories]', error.message)
     return []
   }
@@ -1786,9 +1877,12 @@ export async function fetchCategories(workspaceId, platform) {
 
 export async function insertCategory(payload) {
   if (!supabase) throw new Error(friendlyError(null, '新增失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
 
   const insert = async (withWorkspace) => {
     const body: Record<string, unknown> = {
+      user_id: uid,
       platform: payload.platform || currentPlatform,
       name: payload.name,
       description: payload.description || null,
@@ -1811,6 +1905,8 @@ export async function insertCategory(payload) {
 
 export async function updateCategory(id, payload) {
   if (!supabase) throw new Error(friendlyError(null, '更新失败'))
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
   const update = {}
   if (payload.platform !== undefined) update.platform = payload.platform
   if (payload.name !== undefined) update.name = payload.name
@@ -1823,6 +1919,7 @@ export async function updateCategory(id, payload) {
     .from('kb_categories')
     .update(update)
     .eq('id', id)
+    .eq('user_id', uid)
     .select()
     .single()
   if (error) throw new Error(friendlyError(error, '更新分类失败'))
@@ -1831,6 +1928,8 @@ export async function updateCategory(id, payload) {
 
 export async function deleteCategory(id) {
   if (!supabase) throw new Error(friendlyError(null, '删除失败'))
-  const { error } = await supabase.from('kb_categories').delete().eq('id', id)
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
+  const { error } = await supabase.from('kb_categories').delete().eq('id', id).eq('user_id', uid)
   if (error) throw new Error(friendlyError(error, '删除分类失败'))
 }

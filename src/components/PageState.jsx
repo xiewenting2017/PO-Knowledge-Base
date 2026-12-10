@@ -16,7 +16,7 @@
  * Icon：可选，覆盖默认图标（empty 默认 Folder，error 默认 Alert）。
  */
 import LoadingDots from './LoadingDots'
-import { FolderIcon, AlertIcon } from './Icons'
+import { AlertIcon } from './Icons'
 
 export default function PageState({
   type = 'loading',
@@ -45,7 +45,7 @@ export default function PageState({
   }
 
   const isError = type === 'error'
-  const IconNode = Icon || (isError ? AlertIcon : FolderIcon)
+  const IconNode = Icon || (isError ? AlertIcon : null) // empty 态默认用统一空态插画，不再用 FolderIcon 圆标
   const defaultTitle = isError ? '加载失败' : '暂无数据'
   const titleText = title || defaultTitle
 
@@ -55,17 +55,24 @@ export default function PageState({
         compact ? 'px-4 py-6' : 'px-6 py-12'
       }`}
     >
-      {IconNode && (
-        <div
-          className={`flex items-center justify-center rounded-full ${
-            isError ? 'bg-red-50 text-red-400' : 'bg-blue-50 text-blue-400'
-          } ${compact ? 'h-10 w-10' : 'h-12 w-12'}`}
-        >
-          <IconNode className={compact ? 'h-5 w-5' : 'h-6 w-6'} />
+      {/* 错误态：保留警示圆标；空态：默认使用全系统统一空态插画（empty-state.png），用户传 icon 时覆盖 */}
+      {isError ? (
+        <div className="flex items-center justify-center rounded-full bg-red-50 text-red-400 h-12 w-12">
+          <AlertIcon className="h-6 w-6" />
         </div>
+      ) : IconNode ? (
+        <div className="flex items-center justify-center rounded-full bg-blue-50 text-blue-400 h-12 w-12">
+          <IconNode className="h-6 w-6" />
+        </div>
+      ) : (
+        <img
+          src="/assets/images/empty-state.png"
+          alt="暂无数据"
+          className={compact ? 'h-24 w-24 object-contain' : 'h-40 w-40 object-contain'}
+        />
       )}
       <div
-        className={`font-medium text-gray-500 ${compact ? 'mt-2 text-sm' : 'mt-3 text-sm'}`}
+        className={`font-medium text-gray-500 ${compact ? 'mt-2 text-sm' : 'mt-[30px] text-sm'}`}
       >
         {titleText}
       </div>

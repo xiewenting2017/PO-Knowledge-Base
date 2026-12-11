@@ -83,7 +83,6 @@ import {
   updateUserProfile,
   fetchUserPreference,
   saveActiveWorkspace,
-  abortAllRequests,
 } from './lib/supabase'
 import { PLATFORMS, PLATFORM_STATS, platformMeta } from './lib/platformData'
 import { useTreeStore } from './store/treeStore'
@@ -4899,14 +4898,16 @@ export default function App() {
     // 1) 立即恢复本地会话（刷新后不闪登录页）
     getCurrentSession().then((session) => {
       if (mounted) {
-        if (session?.user) setIsInitialLoading(true) // 会话恢复也进入加载态，避免先闪出引导页
         setUser(session?.user ?? null)
         setAuthReady(true)
       }
     })
     // 2) 监听后续状态变化（登录/登出/令牌刷新）
+    // 注意：此处不再无条件 setIsInitialLoading(true)——令牌刷新(TOKEN_REFRESHED)、
+    // 用户更新等事件都会携带 session 触发本回调，若每次置 true 又无对应复位点，
+    // 已完成的初始化会被重新拉回「加载中」，导致全屏遮罩死锁。加载态统一由
+    // startLogin / loadLoginData 置位，并由其 finally 或下方兜底定时器复位。
     const { data } = onAuthStateChange((_event, session) => {
-      if (session?.user) setIsInitialLoading(true)
       setUser(session?.user ?? null)
       setAuthReady(true)
     })
@@ -5048,29 +5049,20 @@ export default function App() {
     }
   }
 
-  // 页面可见性兜底：后台休眠可能让 Supabase 请求一直 pending，切回前台时强制复位全局 Loading，
-  // 并发起一次轻量静默刷新，避免「正在加载中」遮罩死锁只能靠 F5 恢复。
+  // === 兜底定时器：全屏遮罩绝不永久遮挡 ===
+  // 无论初始化(isInitialLoading)还是切换(switchLoading)，一旦进入加载态超 8 秒仍未复位，
+  // 强制关闭遮罩，让用户至少能看到页面。正常流程会在成功/失败后提前复位，清理该定时器。
   useEffect(() => {
-    const handleVisibility = () => {
-      // 切后台：立刻 abort 掉所有在途请求，杜绝「旧请求挂起 → 回包永不返回 → Loading 假死」
-      if (document.visibilityState === 'hidden') {
-        abortAllRequests()
-        return
-      }
-      if (document.visibilityState !== 'visible') return
-      // 切回前台：先同步强制复位全局遮罩（只改 Loading 状态，绝不让遮罩挡住屏幕），
-      // 再按需后台静默重拉一次，失败的旧请求的晚回包会被 switchLockRef 丢弃。
-      setIsInitialLoading(false)
-      setSwitchLoading(false)
-      // 尚未完成登录/会话恢复时不触发刷新，交给正常初始化流程
-      if (!user) return
-      // 轻量静默刷新：keepData 保留现有数据，silent 不弹新遮罩
-      reloadAllForPlatform(currentPlatform, { silent: true, keepData: true })
-    }
-    document.addEventListener('visibilitychange', handleVisibility)
-    return () => document.removeEventListener('visibilitychange', handleVisibility)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, currentPlatform])
+    if (!isInitialLoading) return
+    const t = setTimeout(() => setIsInitialLoading(false), 8000)
+    return () => clearTimeout(t)
+  }, [isInitialLoading])
+
+  useEffect(() => {
+    if (!switchLoading) return
+    const t = setTimeout(() => setSwitchLoading(false), 8000)
+    return () => clearTimeout(t)
+  }, [switchLoading])
 
   // 登录/注册点击「提交」时立即调用：立刻全屏遮罩 + 立刻失效在途旧请求 + 清空旧账号内存态
   const startLogin = () => {

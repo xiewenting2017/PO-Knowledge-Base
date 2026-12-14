@@ -83,6 +83,7 @@ import {
   updateUserProfile,
   fetchUserPreference,
   saveActiveWorkspace,
+  abortAllRequests,
 } from './lib/supabase'
 import { PLATFORMS, PLATFORM_STATS, platformMeta } from './lib/platformData'
 import { useTreeStore } from './store/treeStore'
@@ -367,7 +368,7 @@ function ConfirmDialog({ open, title, desc, onCancel, onConfirm }) {
 function OverviewView({ onNavigate, formCount = 0, overviewStats = null, dynamicCategories = [], notify, onWorkspaceCreated, isInitialLoading = false }) {
   const { currentPlatform, workspaces } = usePlatform()
   const [createOpen, setCreateOpen] = useState(false)
-  const [wsForm, setWsForm] = useState({ platform: '', name: '', description: '' })
+  const [wsForm, setWsForm] = useState({ platform: '', name: '', description: '', icon: '知', color: '#2563eb', isActive: true })
   const [wsSaving, setWsSaving] = useState(false)
   const meta = platformMeta(currentPlatform)
 
@@ -377,7 +378,7 @@ function OverviewView({ onNavigate, formCount = 0, overviewStats = null, dynamic
     if (!platform || !name || wsSaving) return
     setWsSaving(true)
     try {
-      await onWorkspaceCreated?.({ platform, name, description: wsForm.description.trim(), icon: '知', color: '#2563eb', sortOrder: 99 })
+      await onWorkspaceCreated?.({ platform, name, description: wsForm.description.trim(), icon: wsForm.icon || '知', color: wsForm.color || '#2563eb', sortOrder: 99, isActive: wsForm.isActive ?? true })
       notify?.('知识库已创建')
       setCreateOpen(false)
     } catch (e) {
@@ -421,31 +422,55 @@ function OverviewView({ onNavigate, formCount = 0, overviewStats = null, dynamic
   if (!workspaces || workspaces.length === 0) {
     return (
       <>
-        <section className="mt-5">
-          <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-gray-200 bg-white px-6 py-16 text-center">
-            <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-blue-50 text-blue-600">
-              <svg className="h-8 w-8" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
-                <path d="M12 3l1.8 4.2L18 9l-4.2 1.8L12 15l-1.8-4.2L6 9l4.2-1.8L12 3z" />
-                <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" />
-              </svg>
+        <section className="flex flex-1 flex-col overflow-hidden rounded-3xl border-2 border-white bg-gradient-to-b from-blue-50/70 via-white to-white shadow-[0_0_30px_rgba(59,130,246,0.10)]">
+          <div className="flex flex-1 flex-col items-center justify-center px-6 py-12 text-center">
+            {/* 顶部插画：empty-state.png + 光影扫描微动效 */}
+            <div className="relative">
+              <img
+                src="/assets/images/empty-state.png"
+                alt="空状态插画"
+                className="relative block h-auto w-[220px] object-contain will-change-transform animate-[float_3.5s_ease-in-out_infinite]"
+              />
+              <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
+                <div className="absolute inset-y-0 left-0 w-1/2 animate-[hero-shimmer_5s_ease-in-out_infinite] bg-gradient-to-r from-transparent via-white/40 to-transparent blur-[6px]" />
+              </div>
             </div>
-            <h2 className="mt-4 text-xl font-bold text-gray-900">欢迎使用产品知识库</h2>
-            <p className="mt-2 max-w-md text-sm leading-relaxed text-gray-500">
-              创建你的第一个知识库，开始沉淀产品全流程的方法、文档与配套资源。
-            </p>
+
+            {/* 英文小标签 */}
+            <div className="mt-8 text-[11px] font-semibold uppercase tracking-[0.35em] text-blue-500">
+              A Place for Your Ideas
+            </div>
+
+            {/* 主标题 */}
+            <h1 className="mt-4 text-[38px] font-extrabold leading-tight text-gray-900">
+              从这里，开始积累知识
+            </h1>
+
+            {/* 副标题（两行中灰） */}
+            <p className="mt-4 text-[15px] leading-relaxed text-gray-500">创建一个属于你的知识库，</p>
+            <p className="text-[15px] leading-relaxed text-gray-500">让方法、资料和灵感都有清晰的归处。</p>
+
+            {/* 核心操作按钮（深蓝加高圆角阴影） */}
             <button
               onClick={() => setCreateOpen(true)}
-              className="mt-6 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-blue-700"
+              className="mt-8 inline-flex h-14 items-center gap-3 rounded-2xl bg-blue-600 px-8 text-base font-semibold text-white shadow-xl shadow-blue-500/30 transition-all hover:-translate-y-0.5 hover:bg-blue-700 hover:shadow-2xl hover:shadow-blue-500/40"
             >
-              立即创建知识库
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" className="h-4 w-4">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+              开始创建空间
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
+                <path d="M5 12h14M13 6l6 6-6 6" />
+              </svg>
             </button>
+
           </div>
         </section>
 
         {createOpen && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" onClick={() => !wsSaving && setCreateOpen(false)}>
             <div className="w-[420px] rounded-xl bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
-              <h3 className="text-base font-semibold text-gray-900">创建知识库</h3>
+              <h3 className="text-base font-semibold text-gray-900">新增工作空间</h3>
               <div className="mt-4 space-y-3">
                 <div>
                   <label className="text-xs text-gray-500">平台标识（如 B端 / C端 / 小程序端）</label>
@@ -478,6 +503,33 @@ function OverviewView({ onNavigate, formCount = 0, overviewStats = null, dynamic
                     placeholder="一句话描述这个知识库"
                   />
                 </div>
+                <div className="flex gap-3">
+                  <div className="flex-1">
+                    <label className="text-xs text-gray-500">图标</label>
+                    <input
+                      value={wsForm.icon || ''}
+                      onChange={(e) => setWsForm({ ...wsForm, icon: e.target.value })}
+                      className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
+                    />
+                  </div>
+                  <div className="flex-1">
+                    <label className="text-xs text-gray-500">主题色</label>
+                    <input
+                      type="color"
+                      value={wsForm.color || '#2563eb'}
+                      onChange={(e) => setWsForm({ ...wsForm, color: e.target.value })}
+                      className="mt-1 h-[38px] w-full cursor-pointer rounded-lg border border-gray-200"
+                    />
+                  </div>
+                </div>
+                <label className="flex items-center gap-2 text-xs text-gray-500">
+                  <input
+                    type="checkbox"
+                    checked={!!wsForm.isActive}
+                    onChange={(e) => setWsForm({ ...wsForm, isActive: e.target.checked })}
+                  />
+                  启用
+                </label>
               </div>
               <div className="mt-5 flex justify-end gap-2">
                 <button
@@ -491,7 +543,7 @@ function OverviewView({ onNavigate, formCount = 0, overviewStats = null, dynamic
                   disabled={wsSaving || !wsForm.platform.trim() || !wsForm.name.trim()}
                   className="rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-50"
                 >
-                  {wsSaving ? '创建中...' : '创建'}
+                  {wsSaving ? '保存中...' : '保存'}
                 </button>
               </div>
             </div>
@@ -534,13 +586,28 @@ function OverviewView({ onNavigate, formCount = 0, overviewStats = null, dynamic
               </button>
             </div>
           </div>
-          {/* Hero 插画：3D 等距书本 + 悬浮文档（本地资源，边缘羽化与渐变卡片无缝融合） */}
-          <div className="hidden shrink-0 md:block">
-            <img
-              src="/assets/images/hero-knowledge-books.png"
-              alt="知识库插画"
-              className="h-auto w-[220px] lg:w-[260px] object-contain [mask-image:radial-gradient(ellipse_80%_80%_at_50%_52%,black_72%,transparent_100%)] [-webkit-mask-image:radial-gradient(ellipse_80%_80%_at_50%_52%,black_72%,transparent_100%)]"
-            />
+          {/* Hero 插画：3D 等距书本 + 悬浮文档（本地资源，边缘羽化与渐变卡片无缝融合，后方配轻量轨道弧线+淡蓝光斑） */}
+          <div className="relative hidden shrink-0 md:block">
+            {/* 书本后方：细线轨道弧 + 淡蓝柔光斑（还原参考图的空气感背景） */}
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 600 600"
+              className="pointer-events-none absolute left-1/2 top-1/2 h-[440px] w-[440px] -translate-x-1/2 -translate-y-1/2 select-none lg:h-[540px] lg:w-[540px]"
+            >
+              <circle cx="300" cy="70" r="140" fill="#eff6ff" opacity="0.4" />
+              <circle cx="95" cy="520" r="52" fill="#bfdbfe" opacity="0.2" />
+              <circle cx="520" cy="205" r="68" fill="#bfdbfe" opacity="0.15" />
+            </svg>
+            <div className="relative -translate-x-[100px] overflow-hidden">
+              <img
+                src="/assets/images/hero-knowledge-books.png"
+                alt="知识库插画"
+                className="relative block h-auto w-[324px] lg:w-[389px] origin-bottom-right object-contain will-change-transform animate-[float_3.5s_ease-in-out_infinite] [mask-image:radial-gradient(ellipse_80%_80%_at_50%_52%,black_72%,transparent_100%)] [-webkit-mask-image:radial-gradient(ellipse_80%_80%_at_50%_52%,black_72%,transparent_100%)]"
+              />
+              <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden [mask-image:radial-gradient(ellipse_80%_80%_at_50%_52%,black_72%,transparent_100%)] [-webkit-mask-image:radial-gradient(ellipse_80%_80%_at_50%_52%,black_72%,transparent_100%)]">
+                <div className="absolute inset-y-0 left-0 w-1/2 animate-[hero-shimmer_5s_ease-in-out_infinite] bg-gradient-to-r from-transparent via-white/35 to-transparent blur-[6px]" />
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -3570,6 +3637,37 @@ function titleFor(view) {
 }
 
 // ============ 登录页视图 ============
+const STAR_PARTICLES = [
+  { left: '12%', top: '18%', size: 5, delay: '0s', dur: '7s', color: '#60a5fa', opacity: 0.36 },
+  { left: '28%', top: '8%', size: 4, delay: '1.2s', dur: '8s', color: '#ffffff', opacity: 0.4 },
+  { left: '45%', top: '22%', size: 7, delay: '2.4s', dur: '6.5s', color: '#93c5fd', opacity: 0.32 },
+  { left: '62%', top: '12%', size: 5, delay: '0.6s', dur: '9s', color: '#ffffff', opacity: 0.38 },
+  { left: '78%', top: '20%', size: 6, delay: '3s', dur: '7.5s', color: '#60a5fa', opacity: 0.36 },
+  { left: '20%', top: '38%', size: 4, delay: '1.8s', dur: '8.5s', color: '#ffffff', opacity: 0.4 },
+  { left: '55%', top: '40%', size: 6, delay: '0.3s', dur: '7s', color: '#a5b4fc', opacity: 0.32 },
+  { left: '72%', top: '46%', size: 4, delay: '2.1s', dur: '9s', color: '#ffffff', opacity: 0.38 },
+  { left: '16%', top: '58%', size: 6, delay: '1.5s', dur: '7.8s', color: '#60a5fa', opacity: 0.34 },
+  { left: '38%', top: '66%', size: 4, delay: '0.9s', dur: '8s', color: '#ffffff', opacity: 0.4 },
+  { left: '66%', top: '72%', size: 5, delay: '2.7s', dur: '6.8s', color: '#93c5fd', opacity: 0.32 },
+  { left: '84%', top: '80%', size: 5, delay: '0.15s', dur: '8.8s', color: '#ffffff', opacity: 0.38 },
+  { left: '30%', top: '86%', size: 4, delay: '3.3s', dur: '7.2s', color: '#60a5fa', opacity: 0.36 },
+  { left: '50%', top: '90%', size: 6, delay: '1s', dur: '9s', color: '#7dd3fc', opacity: 0.32 },
+  { left: '8%', top: '32%', size: 4, delay: '0.4s', dur: '7.6s', color: '#ffffff', opacity: 0.38 },
+  { left: '35%', top: '50%', size: 6, delay: '2s', dur: '8.2s', color: '#93c5fd', opacity: 0.34 },
+  { left: '88%', top: '55%', size: 4, delay: '1.1s', dur: '7.8s', color: '#60a5fa', opacity: 0.36 },
+  { left: '10%', top: '78%', size: 5, delay: '2.6s', dur: '8.6s', color: '#ffffff', opacity: 0.4 },
+  { left: '58%', top: '85%', size: 4, delay: '3.1s', dur: '7.4s', color: '#a5b4fc', opacity: 0.34 },
+  { left: '40%', top: '6%', size: 5, delay: '1.7s', dur: '8.4s', color: '#ffffff', opacity: 0.38 },
+  { left: '18%', top: '26%', size: 5, delay: '0.2s', dur: '7.3s', color: '#93c5fd', opacity: 0.34 },
+  { left: '68%', top: '34%', size: 4, delay: '1.4s', dur: '8.1s', color: '#ffffff', opacity: 0.38 },
+  { left: '42%', top: '60%', size: 6, delay: '2.2s', dur: '7.7s', color: '#60a5fa', opacity: 0.36 },
+  { left: '26%', top: '72%', size: 4, delay: '3s', dur: '8.8s', color: '#ffffff', opacity: 0.4 },
+  { left: '76%', top: '62%', size: 5, delay: '0.8s', dur: '7.5s', color: '#a5b4fc', opacity: 0.34 },
+  { left: '6%', top: '52%', size: 4, delay: '2.4s', dur: '8.3s', color: '#60a5fa', opacity: 0.36 },
+  { left: '90%', top: '34%', size: 5, delay: '1.9s', dur: '7.9s', color: '#ffffff', opacity: 0.38 },
+  { left: '52%', top: '14%', size: 4, delay: '3.4s', dur: '8.5s', color: '#93c5fd', opacity: 0.34 },
+]
+
 function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
   const [mode, setMode] = useState('login') // login / register / forgot
   const [name, setName] = useState('')
@@ -3581,6 +3679,13 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
   const [captchaB, setCaptchaB] = useState(() => Math.floor(Math.random() * 9) + 1)
   const [captchaAnswer, setCaptchaAnswer] = useState('')
 
+  // 认证方式：邮箱 / 手机号（手机号为纯 UI 占位）
+  const [authChannel, setAuthChannel] = useState('email')
+  const [phone, setPhone] = useState('')
+  const [smsCode, setSmsCode] = useState('')
+  const [emailErr, setEmailErr] = useState('')
+  const [successMsg, setSuccessMsg] = useState('')
+
   const [submitting, setSubmitting] = useState(false)
   const [errorMsg, setErrorMsg] = useState('')
 
@@ -3588,6 +3693,17 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
     setErrorMsg(msg)
     notify?.(msg)
   }
+
+  // 表单是否填写完整（仅控制按钮 UI 态，不参与任何 Auth 验证逻辑）
+  const filled = authChannel === 'phone'
+    ? true
+    : mode === 'forgot'
+      ? !!email.trim()
+      : mode === 'register'
+        ? !!(name.trim() && email.trim() && password && confirmPwd && captchaAnswer.trim())
+        : !!(email.trim() && password)
+
+  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
   // 生成新的算术验证码（简单防刷，后续可替换为 hCaptcha）
   const genCaptcha = () => {
@@ -3599,16 +3715,25 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
   const submit = async () => {
     if (submitting) return
     setErrorMsg('')
+    setSuccessMsg('')
+    if (authChannel === 'phone') {
+      setErr('手机号注册功能正在全力开发中，请先使用邮箱体验。')
+      return
+    }
     if (mode === 'forgot') {
       if (!email) {
         setErr('请输入邮箱地址')
         return
       }
+      if (!EMAIL_RE.test(email.trim())) {
+        setEmailErr('请输入有效的邮箱地址')
+        return
+      }
+      setEmailErr('')
       setSubmitting(true)
       try {
         await resetPasswordForEmail(email.trim())
-        setErr('重置邮件已发送，请前往邮箱点击链接重置密码')
-        setMode('login')
+        setSuccessMsg('重置邮件已发送，请前往邮箱查收')
       } catch (err) {
         setErr(err.message)
       } finally {
@@ -3621,12 +3746,17 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
         setErr('请完整填写所有字段')
         return
       }
+      if (!EMAIL_RE.test(email.trim())) {
+        setEmailErr('请输入有效的邮箱地址')
+        return
+      }
+      setEmailErr('')
       if (password !== confirmPwd) {
         setErr('两次输入的密码不一致')
         return
       }
       if (password.length < 6) {
-        setErr('密码太短，至少需要 6 个字符')
+        setErr('密码至少需要 6 位')
         return
       }
       if (parseInt(captchaAnswer, 10) !== captchaA + captchaB) {
@@ -3656,6 +3786,15 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
       setErr('请填写邮箱和密码')
       return
     }
+    if (!EMAIL_RE.test(email.trim())) {
+      setEmailErr('请输入有效的邮箱地址')
+      return
+    }
+    setEmailErr('')
+    if (password.length < 6) {
+      setErr('密码至少需要 6 位')
+      return
+    }
     setSubmitting(true)
     onLoginStart?.() // 立即遮罩 + 切断旧账号在途请求（不等 Supabase 返回）
     try {
@@ -3674,6 +3813,25 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
       <div className="flex w-full max-w-[900px] overflow-hidden rounded-2xl bg-white shadow-2xl">
         {/* ===== 左栏：品牌展示 ===== */}
         <div className="relative hidden w-[45%] flex-col justify-between overflow-hidden bg-gradient-to-br from-blue-50 to-indigo-50 p-10 md:flex">
+          {/* 星光粒子漂浮背景（纯 CSS 装饰，不拦截交互） */}
+          <div className="pointer-events-none absolute inset-0">
+            {STAR_PARTICLES.map((p, i) => (
+              <span
+                key={i}
+                className="kb-star"
+                style={{
+                  left: p.left,
+                  top: p.top,
+                  width: `${p.size}px`,
+                  height: `${p.size}px`,
+                  backgroundColor: p.color,
+                  '--star-op': p.opacity,
+                  '--star-delay': p.delay,
+                  '--star-dur': p.dur,
+                }}
+              />
+            ))}
+          </div>
           {/* 顶部 Logo */}
           <div className="flex items-center gap-3">
             <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-blue-600 text-lg font-bold text-white shadow-md">
@@ -3734,6 +3892,26 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
                 : '注册后即可拥有属于自己的知识库账号。'}
           </p>
 
+          {/* 认证方式：邮箱 / 手机号 */}
+          {mode !== 'forgot' && (
+            <div className="mt-6 flex items-center gap-1 rounded-xl bg-gray-100 p-1">
+              {[
+                { key: 'email', label: '邮箱' },
+                { key: 'phone', label: '手机号' },
+              ].map((t) => (
+                <button
+                  key={t.key}
+                  onClick={() => { setErrorMsg(''); setEmailErr(''); setSuccessMsg(''); setAuthChannel(t.key) }}
+                  className={`flex-1 rounded-lg py-2 text-sm font-medium transition ${
+                    authChannel === t.key ? 'bg-white text-blue-600 shadow-sm' : 'text-gray-500 hover:text-gray-700'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          )}
+
           {/* Tab 切换 */}
           {mode !== 'forgot' && (
             <div className="mt-6 flex gap-6 border-b border-gray-100">
@@ -3757,6 +3935,39 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
 
           {/* 表单 */}
           <div className="mt-6 space-y-5">
+            {authChannel === 'phone' ? (
+              <>
+                <div>
+                  <label className="text-sm font-medium text-gray-700">手机号</label>
+                  <input
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                    placeholder="请输入手机号"
+                    className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                  />
+                </div>
+                <div>
+                  <label className="text-sm font-medium text-gray-700">验证码</label>
+                  <div className="mt-2 flex gap-2">
+                    <input
+                      value={smsCode}
+                      onChange={(e) => setSmsCode(e.target.value)}
+                      placeholder="6 位验证码"
+                      inputMode="numeric"
+                      className="min-w-0 flex-1 rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setErr('手机号注册功能正在全力开发中，请先使用邮箱体验。')}
+                      className="shrink-0 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm font-medium text-blue-600 transition hover:bg-blue-100"
+                    >
+                      获取验证码
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
             {mode === 'register' && (
               <div>
                 <label className="text-sm font-medium text-gray-700">称呼</label>
@@ -3764,7 +3975,7 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="怎么称呼你"
-                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
                 />
               </div>
             )}
@@ -3775,8 +3986,9 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="请输入邮箱地址"
-                className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                className={`mt-2 w-full rounded-xl border bg-white px-4 py-3 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 ${errorMsg || emailErr ? 'border-red-400 animate-[kb-shake_0.3s_ease-in-out]' : 'border-gray-200'}`}
               />
+              {emailErr && <p className="mt-1 text-xs text-red-500">{emailErr}</p>}
             </div>
             {mode !== 'forgot' && (
             <div>
@@ -3786,8 +3998,8 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
                   type={showPwd ? 'text' : 'password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={mode === 'login' ? '请输入密码' : '至少 8 个字符'}
-                  className="w-full rounded-xl border border-gray-200 bg-white px-4 py-3 pr-14 text-sm outline-none transition placeholder:text-gray-300 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                  placeholder={mode === 'login' ? '请输入密码' : '至少 6 个字符'}
+                  className={`w-full rounded-xl border bg-white px-4 py-3 pr-14 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 ${errorMsg ? 'border-red-400 animate-[kb-shake_0.3s_ease-in-out]' : 'border-gray-200'}`}
                 />
                 <button
                   onClick={() => setShowPwd((v) => !v)}
@@ -3799,8 +4011,8 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
               {mode === 'login' && (
                 <div className="mt-2 flex justify-end">
                   <button
-                    onClick={() => { setErrorMsg(''); setMode('forgot') }}
-                    className="text-xs text-gray-400 transition hover:text-blue-600"
+                    onClick={() => { setErrorMsg(''); setEmailErr(''); setSuccessMsg(''); setMode('forgot') }}
+                    className="text-xs text-blue-600 transition hover:text-blue-700"
                   >
                     忘记密码？
                   </button>
@@ -3816,7 +4028,7 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
                   value={confirmPwd}
                   onChange={(e) => setConfirmPwd(e.target.value)}
                   placeholder="再次输入密码"
-                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
                 />
               </div>
             )}
@@ -3829,7 +4041,7 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
                     onChange={(e) => setCaptchaAnswer(e.target.value)}
                     placeholder="计算结果"
                     inputMode="numeric"
-                    className="min-w-0 flex-1 rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                    className="min-w-0 flex-1 rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
                   />
                   <div className="flex shrink-0 items-center rounded-xl border border-gray-200 bg-gray-50 px-3 py-3 text-sm font-semibold text-gray-700">
                     {captchaA} + {captchaB} = ?
@@ -3845,18 +4057,31 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
               </div>
             )}
 
+              </>
+            )}
+
             {errorMsg && (
               <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs leading-relaxed text-red-600">
                 {errorMsg}
               </p>
             )}
 
+            {successMsg && (
+              <p className="rounded-lg border border-green-200 bg-green-50 px-3 py-2 text-xs leading-relaxed text-green-600">
+                {successMsg}
+              </p>
+            )}
+
             <button
               onClick={submit}
-              disabled={submitting}
-              className="w-full rounded-xl bg-blue-600 py-3.5 text-sm font-semibold text-white shadow-md transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+              disabled={submitting || !filled}
+              className="w-full rounded-xl bg-blue-600 py-3.5 text-sm font-semibold text-white shadow-md transition-all duration-300 hover:bg-blue-700 hover:shadow-lg hover:-translate-y-px active:translate-y-px disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-md disabled:translate-y-0 disabled:hover:translate-y-0 disabled:hover:shadow-md"
             >
-              {submitting ? '处理中…' : mode === 'forgot' ? '发送重置邮件' : mode === 'login' ? '登录知识库' : '创建账号'}
+              {submitting
+                ? '处理中…'
+                : authChannel === 'phone'
+                  ? '手机号登录 / 注册'
+                  : mode === 'forgot' ? '发送重置邮件' : mode === 'login' ? '登录知识库' : '创建账号'}
             </button>
 
             {mode === 'forgot' ? (
@@ -5064,6 +5289,33 @@ export default function App() {
     return () => clearTimeout(t)
   }, [switchLoading])
 
+  // === 切后台 / 切回：中止在途请求 + 强制复位 Loading，杜绝「后台休眠 → 请求挂起 → 加载死锁」 ===
+  // 底层 fetch 已集成 AbortController（fetchWithTimeout）并登记到 activeRequests，
+  // 但此前没有任何地方调用 abortAllRequests()，导致切走后请求被浏览器挂起/超时、回来时
+  // Loading 永不复位。这里把它和页面可见性生命周期接上：切走即中断、切回即复位并静默刷新一次。
+  useEffect(() => {
+    if (!user) return
+    const onVisibility = () => {
+      if (document.hidden) {
+        // 切走：主动中止在途 Supabase 请求，并让旧 token 失效，晚回包直接丢弃
+        abortAllRequests()
+        switchLockRef.current++
+        setSwitchLoading(false)
+        setUploadedFormsLoading(false)
+      } else {
+        // 切回：先兜底复位所有遮罩（后台期间 8s 定时器可能被浏览器节流而延迟触发），
+        // 再静默刷新当前端数据；5 分钟内有缓存时直接秒出，不发网络请求
+        setSwitchLoading(false)
+        setIsInitialLoading(false)
+        setUploadedFormsLoading(false)
+        reloadAllForPlatform(currentPlatform, { silent: true })
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentPlatform, user])
+
   // 登录/注册点击「提交」时立即调用：立刻全屏遮罩 + 立刻失效在途旧请求 + 清空旧账号内存态
   const startLogin = () => {
     setIsInitialLoading(true)
@@ -5174,6 +5426,8 @@ export default function App() {
   const handleCreateWorkspace = async (payload) => {
     const created = await insertWorkspace(payload)
     await refreshWorkspaces()
+    // 注意：不再写 has_seen_newbie_tip —— 新建工作空间下左侧本就没有知识库目录，
+    // 此时正是需要「+ 新增知识库」引导气泡的时机。
     setCurrentPlatform(created?.platform || payload.platform, created?.id)
   }
 
@@ -5494,6 +5748,7 @@ export default function App() {
             formCount={uploadedForms.length}
             overviewStats={overviewStats}
             refreshSignal={sidebarRefreshSignal}
+            switching={switchLoading}
           />
 
           {/* 右侧主区域：固定 header + 独立滚动内容 */}
@@ -5510,7 +5765,7 @@ export default function App() {
 
             {/* 内容区（独立滚动） */}
             <main ref={mainRef} className="scrollbar-thin min-w-0 flex-1 overflow-y-auto">
-              <div className="mx-auto w-full px-[30px] py-6">
+              <div className="mx-auto flex min-h-full w-full flex-col px-[30px] py-6">
                 {searching ? (
                   <SearchView keyword={search} onNavigate={navigate} extraEntries={uploadedForms} />
                 ) : (
@@ -5527,14 +5782,14 @@ export default function App() {
 
       {/* 初始化加载：全屏蓝色「加载中」遮罩（覆盖登录页与主界面；数据彻底返回前绝不渲染引导页/卡片） */}
       {isInitialLoading && (
-        <div className="fixed inset-0 z-[130] bg-white/30 backdrop-blur-md">
+        <div className="fixed inset-0 z-[9999] bg-white/30 backdrop-blur-md">
           <LoadingDots />
         </div>
       )}
 
       {/* 删除工作空间：全屏 Loading 锁（覆盖删除弹窗，阻止切换工作空间/刷新等并发操作） */}
       {deletingWorkspace && (
-        <div className="fixed inset-0 z-[140] bg-white/40 backdrop-blur-md">
+        <div className="fixed inset-0 z-[9999] bg-white/40 backdrop-blur-md">
           <LoadingDots />
         </div>
       )}

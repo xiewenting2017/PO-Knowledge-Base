@@ -483,15 +483,15 @@ export async function deleteKbEntry(id) {
 
 // ============ kb_tree_nodes（左侧知识目录树） ============
 
-/** 拉取所有未删除的树节点 */
+/** 拉取当前用户 + 当前端的目录树节点（未删除） */
 export async function fetchTreeNodes(platform = currentPlatform) {
   if (!supabase) return []
   const uid = await getCurrentUserId()
   if (!uid) return []
 
-  // 严格按 platform 过滤。禁止"0 条就降级不按 platform"——
-  // 那会把其他端（如 B端）的全套目录泄露到新端（如小程序端），破坏隔离。
-  let { data, error } = await supabase
+  // 严格三条件：user_id + platform + is_deleted=false。
+  // 无任何兜底/降级逻辑：有数据就返回，没数据就返回空数组（前端渲染空状态）。
+  const { data, error } = await supabase
     .from('kb_tree_nodes')
     .select('*')
     .eq('user_id', uid)
@@ -499,68 +499,39 @@ export async function fetchTreeNodes(platform = currentPlatform) {
     .eq('is_deleted', false)
     .order('sort_order', { ascending: true })
 
-  // platform 列不存在 → 降级不按 platform（仅在建表迁移早期用，一次性）
-  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
-    const retry = await supabase
-      .from('kb_tree_nodes')
-      .select('*')
-      .eq('user_id', uid)
-      .eq('is_deleted', false)
-      .order('sort_order', { ascending: true })
-    data = retry.data
-    error = retry.error
+  if (error) {
+    console.error('[fetchTreeNodes]', error)
+    return []
   }
-
-  if (error) return []
   return data || []
 }
 
-/** 拉取回收站中的节点 */
+/** 拉取回收站中的节点（当前用户 + 当前端，is_deleted=true） */
 export async function fetchDeletedNodes() {
   if (!supabase) return []
   const uid = await getCurrentUserId()
   if (!uid) return []
-  let { data, error } = await supabase
+  const { data, error } = await supabase
     .from('kb_tree_nodes')
     .select('*')
     .eq('user_id', uid)
     .eq('platform', currentPlatform)
     .eq('is_deleted', true)
     .order('deleted_at', { ascending: false })
-  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
-    const retry = await supabase
-      .from('kb_tree_nodes')
-      .select('*')
-      .eq('user_id', uid)
-      .eq('is_deleted', true)
-      .order('deleted_at', { ascending: false })
-    data = retry.data
-    error = retry.error
-  }
   if (error) return []
   return data || []
 }
 
-/** 新增节点 */
+/** 新增目录树节点（强制写入 user_id + platform） */
 export async function insertTreeNode(payload) {
   if (!supabase) throw new Error(friendlyError(null, '新增失败'))
   const uid = await getCurrentUserId()
   if (!uid) throw new Error('登录已过期，请重新登录')
-  let { data, error } = await supabase
+  const { data, error } = await supabase
     .from('kb_tree_nodes')
     .insert({ ...payload, platform: currentPlatform, user_id: uid })
     .select()
     .single()
-  // 容错：platform 列尚未加时降级为不带该字段
-  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
-    const retry = await supabase
-      .from('kb_tree_nodes')
-      .insert({ ...payload, user_id: uid })
-      .select()
-      .single()
-    data = retry.data
-    error = retry.error
-  }
   if (error) throw new Error(friendlyError(error, '新增节点失败'))
   return data
 }
@@ -842,12 +813,12 @@ export function estimateReadTime(wordCount) {
 /** 按节点 ID 查询配套资源列表（只取未删除的）
  * 容错：如果 is_deleted 列尚未在数据库中创建，降级为不带该条件查询
  */
+/** 查询某节点下的配套资源（严格：user_id + platform + stage_no，未删除） */
 export async function fetchStageResources(nodeId) {
   if (!supabase || !nodeId) return []
   const uid = await getCurrentUserId()
   if (!uid) return []
-  // 优先用带 is_deleted 过滤的查询
-  let { data, error } = await supabase
+  const { data, error } = await supabase
     .from('kb_stage_resources')
     .select('*')
     .eq('user_id', uid)
@@ -855,131 +826,47 @@ export async function fetchStageResources(nodeId) {
     .eq('stage_no', nodeId)
     .eq('is_deleted', false)
     .order('created_at', { ascending: false })
-  // 如果 is_deleted 列不存在（PGRST204），降级为不带该条件
-  if (error && /column .*is_deleted.* does not exist|PGRST204/i.test(error.message)) {
-    console.warn('[fetchStageResources] is_deleted 列不存在，降级查询（请运行迁移 SQL）')
-    const fallback = await supabase
-      .from('kb_stage_resources')
-      .select('*')
-      .eq('user_id', uid)
-      .eq('platform', currentPlatform)
-      .eq('stage_no', nodeId)
-      .order('created_at', { ascending: false })
-    data = fallback.data
-    error = fallback.error
-  }
-  // 如果 platform 列不存在，最终降级为不带 platform
-  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
-    const retry = await supabase
-      .from('kb_stage_resources')
-      .select('*')
-      .eq('user_id', uid)
-      .eq('stage_no', nodeId)
-      .order('created_at', { ascending: false })
-    data = retry.data
-    error = retry.error
-  }
   if (error) return []
   return data ?? []
 }
 
-/** 查询所有节点上传的配套资源（用于在手边表单页全局展示，只取未删除的）
- * 容错：如果 is_deleted 列尚未在数据库中创建，降级为不带该条件查询
- */
+/** 查询当前端所有未删除资源（手边表单页全局聚合展示） */
 export async function fetchAllStageResources() {
   if (!supabase) return []
   const uid = await getCurrentUserId()
   if (!uid) return []
-  // 优先用带 is_deleted 过滤的查询
-  let { data, error } = await supabase
+  const { data, error } = await supabase
     .from('kb_stage_resources')
     .select('*')
     .eq('user_id', uid)
     .eq('platform', currentPlatform)
     .eq('is_deleted', false)
     .order('created_at', { ascending: false })
-  // 如果 is_deleted 列不存在（PGRST204），降级为不带该条件
-  if (error && /column .*is_deleted.* does not exist|PGRST204/i.test(error.message)) {
-    console.warn('[fetchAllStageResources] is_deleted 列不存在，降级查询（请运行迁移 SQL）')
-    const fallback = await supabase
-      .from('kb_stage_resources')
-      .select('*')
-      .eq('user_id', uid)
-      .eq('platform', currentPlatform)
-      .order('created_at', { ascending: false })
-    data = fallback.data
-    error = fallback.error
-  }
-  // 如果 platform 列不存在，最终降级
-  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
-    const retry = await supabase
-      .from('kb_stage_resources')
-      .select('*')
-      .eq('user_id', uid)
-      .order('created_at', { ascending: false })
-    data = retry.data
-    error = retry.error
-  }
   if (error) return []
   return data ?? []
 }
 
-/** 查询所有已删除的配套资源（用于回收站展示）
- * 容错：如果 deleted_at 列不存在，按 created_at 排序
- */
+/** 查询已删除资源（回收站，按删除时间倒序） */
 export async function fetchDeletedStageResources() {
   if (!supabase) return []
   const uid = await getCurrentUserId()
   if (!uid) return []
-  // 优先按 deleted_at 排序
-  let { data, error } = await supabase
+  const { data, error } = await supabase
     .from('kb_stage_resources')
     .select('*')
     .eq('user_id', uid)
     .eq('platform', currentPlatform)
     .eq('is_deleted', true)
     .order('deleted_at', { ascending: false })
-  // 如果 deleted_at 列不存在，降级为按 created_at 排序
-  if (error && /column .*deleted_at.* does not exist|Could not find the 'deleted_at'/i.test(error.message)) {
-    console.warn('[fetchDeletedStageResources] deleted_at 列不存在，降级为按 created_at 排序')
-    const fallback = await supabase
-      .from('kb_stage_resources')
-      .select('*')
-      .eq('user_id', uid)
-      .eq('platform', currentPlatform)
-      .eq('is_deleted', true)
-      .order('created_at', { ascending: false })
-    data = fallback.data
-    error = fallback.error
-  }
-  // 如果 platform 列不存在，最终降级
-  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
-    const retry = await supabase
-      .from('kb_stage_resources')
-      .select('*')
-      .eq('user_id', uid)
-      .eq('is_deleted', true)
-      .order('created_at', { ascending: false })
-    data = retry.data
-    error = retry.error
-  }
-  if (error) {
-    console.warn('[fetchDeletedStageResources] 查询失败：', error.message)
-    return []
-  }
+  if (error) return []
   return data ?? []
 }
-
-/** 新增配套资源
- * 容错：如果新列（file_url / storage_path / category / is_deleted）尚未在数据库中创建，
- * 降级为只插入核心字段（stage_no / name / file_name / file_type / size），避免上传失败。
- */
+/** 新增配套资源（强制写入 user_id + platform + stage_no） */
 export async function insertStageResource(payload) {
   if (!supabase) throw new Error(friendlyError(null, '上传失败'))
   const uid = await getCurrentUserId()
   if (!uid) throw new Error('登录已过期，请重新登录')
-  // 优先完整插入
-  let { data, error } = await supabase
+  const { data, error } = await supabase
     .from('kb_stage_resources')
     .insert({
       platform: currentPlatform,
@@ -995,84 +882,20 @@ export async function insertStageResource(payload) {
     })
     .select()
     .single()
-  // 如果是因为列不存在（PGRST204），降级为只插入核心字段
-  if (error && /column .*(file_url|storage_path|category).* does not exist|PGRST204/i.test(error.message)) {
-    console.warn('[insertStageResource] 新列不存在，降级为核心字段插入（请运行迁移 SQL）')
-    const fallback = await supabase
-      .from('kb_stage_resources')
-      .insert({
-        platform: currentPlatform,
-        user_id: uid,
-        stage_no: payload.nodeId,
-        name: payload.name,
-        file_name: payload.fileName,
-        file_type: payload.fileType,
-        size: payload.size,
-      })
-      .select()
-      .single()
-    data = fallback.data
-    error = fallback.error
-  }
-  // 如果 platform 列不存在，最终降级
-  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
-    const retry = await supabase
-      .from('kb_stage_resources')
-      .insert({
-        user_id: uid,
-        stage_no: payload.nodeId,
-        name: payload.name,
-        file_name: payload.fileName,
-        file_type: payload.fileType,
-        size: payload.size,
-      })
-      .select()
-      .single()
-    data = retry.data
-    error = retry.error
-  }
   if (error) throw new Error(friendlyError(error, '上传资源失败'))
   return data
 }
 
-/** 软删除配套资源（只改 DB 标记，不删 Storage 文件）
- * 容错：如果 deleted_at 列不存在，只更新 is_deleted（不设置 deleted_at）
- */
+/** 软删除配套资源（只改 DB 标记，不删 Storage 文件） */
 export async function softDeleteStageResource(id) {
   if (!supabase || !id) return { ok: false, error: 'Supabase 未初始化' }
   const uid = await getCurrentUserId()
   if (!uid) return { ok: false, error: '登录已过期，请重新登录' }
-
-  // 优先完整软删除（is_deleted + deleted_at）
-  let { error } = await supabase
+  const { error } = await supabase
     .from('kb_stage_resources')
     .update({ is_deleted: true, deleted_at: new Date().toISOString() })
     .eq('id', id)
     .eq('user_id', uid)
-
-  // 如果 deleted_at 列不存在，降级为只更新 is_deleted
-  if (error && /column .*deleted_at.* does not exist|Could not find the 'deleted_at'/i.test(error.message)) {
-    console.warn('[softDeleteStageResource] deleted_at 列不存在，降级为只更新 is_deleted')
-    const fallback = await supabase
-      .from('kb_stage_resources')
-      .update({ is_deleted: true })
-      .eq('id', id)
-      .eq('user_id', uid)
-    if (fallback.error) {
-      console.warn('[softDeleteStageResource fallback is_deleted only]', fallback.error.message)
-      return { ok: false, error: fallback.error.message }
-    }
-    return { ok: true, mode: 'soft' }
-  }
-
-  // 如果是 is_deleted 列不存在 → 明确报错，绝不默默物理删除
-  if (error && /column .*is_deleted.* does not exist|Could not find the 'is_deleted'/i.test(error.message)) {
-    console.error('[softDeleteStageResource] is_deleted 列不存在，请先执行数据库迁移 SQL')
-    return {
-      ok: false,
-      error: '数据库缺少 is_deleted 列，无法软删除。请先在 Supabase SQL Editor 执行迁移 SQL',
-    }
-  }
 
   if (error) {
     console.warn('[kb_stage_resources softDelete]', error.message)
@@ -1081,32 +904,16 @@ export async function softDeleteStageResource(id) {
   return { ok: true, mode: 'soft' }
 }
 
-/** 恢复配套资源（从回收站恢复）
- * 容错：如果 deleted_at 列不存在，只更新 is_deleted=false
- */
+/** 恢复配套资源（从回收站恢复：is_deleted=false，清空 deleted_at） */
 export async function restoreStageResource(id) {
   if (!supabase || !id) return { ok: false, error: 'Supabase 未初始化' }
   const uid = await getCurrentUserId()
   if (!uid) return { ok: false, error: '登录已过期，请重新登录' }
-  // 优先完整恢复
-  let { error } = await supabase
+  const { error } = await supabase
     .from('kb_stage_resources')
     .update({ is_deleted: false, deleted_at: null })
     .eq('id', id)
     .eq('user_id', uid)
-  // 如果 deleted_at 列不存在，降级为只更新 is_deleted
-  if (error && /column .*deleted_at.* does not exist|Could not find the 'deleted_at'/i.test(error.message)) {
-    const fallback = await supabase
-      .from('kb_stage_resources')
-      .update({ is_deleted: false })
-      .eq('id', id)
-      .eq('user_id', uid)
-    if (fallback.error) {
-      console.warn('[restoreStageResource fallback]', fallback.error.message)
-      return { ok: false, error: fallback.error.message }
-    }
-    return { ok: true }
-  }
   if (error) {
     console.warn('[kb_stage_resources restore]', error.message)
     return { ok: false, error: error.message }
@@ -1116,7 +923,6 @@ export async function restoreStageResource(id) {
 
 /** 彻底删除配套资源（同时删 Storage 物理文件 + DB 记录）
  * 强校验：只有当 is_deleted=true 时才执行，防止误删正常文件。
- * 容错：如果 is_deleted 列不存在，降级为直接按 id 删除（不做状态校验）。
  */
 export async function purgeStageResource(id, storagePath) {
   if (!supabase || !id) return
@@ -1130,15 +936,11 @@ export async function purgeStageResource(id, storagePath) {
     .eq('user_id', uid)
     .single()
 
-  // 如果是因为 is_deleted 列不存在（PGRST204），降级为直接删除
-  let skipCheck = false
-  if (fetchErr && /column .*is_deleted.* does not exist|PGRST204/i.test(fetchErr.message)) {
-    console.warn('[purgeStageResource] is_deleted 列不存在，跳过状态校验直接删除（请运行迁移 SQL）')
-    skipCheck = true
-  } else if (fetchErr || !record) {
+  if (fetchErr || !record) {
     console.warn('[kb_stage_resources purge] 记录不存在或查询失败，已跳过：', fetchErr?.message)
     return
-  } else if (record.is_deleted !== true) {
+  }
+  if (record.is_deleted !== true) {
     console.warn('[kb_stage_resources purge] 记录未处于已删除状态（is_deleted != true），已阻止彻底删除')
     return
   }
@@ -1147,13 +949,13 @@ export async function purgeStageResource(id, storagePath) {
   if (storagePath) {
     await removeFile(storagePath)
   }
-  // 再删 DB 记录
-  let deleteQuery = supabase.from('kb_stage_resources').delete().eq('id', id).eq('user_id', uid)
-  // 只有列存在时才附加双重保险条件
-  if (!skipCheck) {
-    deleteQuery = deleteQuery.eq('is_deleted', true)
-  }
-  const { error } = await deleteQuery
+  // 再删 DB 记录（双重保险：is_deleted=true）
+  const { error } = await supabase
+    .from('kb_stage_resources')
+    .delete()
+    .eq('id', id)
+    .eq('user_id', uid)
+    .eq('is_deleted', true)
   if (error) console.warn('[kb_stage_resources purge]', error.message)
 }
 
@@ -1187,53 +989,29 @@ export async function purgeStageResource(id, storagePath) {
 // create index idx_kb_articles_topic on kb_articles(topic_id, updated_at desc);
 // ============================================================
 
-/** 根据 stageId 查询专题列表（一级页面用） */
+/** 根据节点 ID 查询专题列表（严格：user_id + platform + stage_id，未删除） */
 export async function fetchTopicsByStage(stageId) {
   if (!supabase) return []
   const uid = await getCurrentUserId()
   if (!uid) return []
-  let { data, error } = await supabase
+  const { data, error } = await supabase
     .from('kb_topics')
     .select('*')
     .eq('user_id', uid)
     .eq('platform', currentPlatform)
     .eq('stage_id', stageId)
-    // 兼容老表：如果没有 is_deleted 列就忽略；有则过滤掉已软删除
-    .or('is_deleted.is.null,is_deleted.eq.false')
+    .eq('is_deleted', false)
     .order('sort_order', { ascending: true })
-  if (error) {
-    // 降级：is_deleted 列可能还不存在，直接不带过滤再查一次
-    const retry = await supabase
-      .from('kb_topics')
-      .select('*')
-      .eq('user_id', uid)
-      .eq('platform', currentPlatform)
-      .eq('stage_id', stageId)
-      .order('sort_order', { ascending: true })
-    if (retry.error) console.warn('[kb_topics fetch]', retry.error.message)
-    data = retry.data
-    error = retry.error
-  }
-  // 如果 platform 列不存在，最终降级
-  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
-    const retry2 = await supabase
-      .from('kb_topics')
-      .select('*')
-      .eq('user_id', uid)
-      .eq('stage_id', stageId)
-      .order('sort_order', { ascending: true })
-    if (retry2.error) console.warn('[kb_topics fetch no platform]', retry2.error.message)
-    return retry2.data || []
-  }
+  if (error) return []
   return data || []
 }
 
-/** 新增专题 */
+/** 新增专题（强制写入 user_id + platform + stage_id） */
 export async function insertTopic(payload) {
   if (!supabase) throw new Error(friendlyError(null, '新增专题失败'))
   const uid = await getCurrentUserId()
   if (!uid) throw new Error('登录已过期，请重新登录')
-  let { data, error } = await supabase
+  const { data, error } = await supabase
     .from('kb_topics')
     .insert({
       platform: currentPlatform,
@@ -1247,24 +1025,6 @@ export async function insertTopic(payload) {
     })
     .select()
     .single()
-  // 容错：platform 列尚未加时降级
-  if (error && /column .*platform.* does not exist|PGRST204/i.test(error.message)) {
-    const retry = await supabase
-      .from('kb_topics')
-      .insert({
-        user_id: uid,
-        title: payload.title,
-        description: payload.description || null,
-        stage_id: payload.stageId,
-        article_count: payload.articleCount ?? 0,
-        status: payload.status || '待补充',
-        sort_order: payload.sortOrder ?? 999,
-      })
-      .select()
-      .single()
-    data = retry.data
-    error = retry.error
-  }
   if (error) throw new Error(friendlyError(error, '新增专题失败'))
   return data
 }
@@ -1775,7 +1535,16 @@ export async function deleteWorkspace(id) {
   if (!supabase) throw new Error(friendlyError(null, '删除失败'))
   const uid = await getCurrentUserId()
   if (!uid) throw new Error('登录已过期，请重新登录')
-  const { error } = await supabase.from('kb_workspaces').delete().eq('id', id).eq('user_id', uid)
+
+  // 只删除工作空间记录本身。
+  // 严禁级联物理删除 kb_tree_nodes / kb_topics / kb_articles ——
+  // 之前的级联删除曾把该 platform 下的全部目录、专题、文章一次性抹掉，
+  // 导致用户辛苦沉淀的知识库数据丢失。目录/专题/文章应由用户在各自模块里独立软删。
+  const { error } = await supabase
+    .from('kb_workspaces')
+    .delete()
+    .eq('id', id)
+    .eq('user_id', uid)
   if (error) throw new Error(friendlyError(error, '删除工作空间失败'))
 }
 

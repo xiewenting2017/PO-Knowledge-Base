@@ -32,7 +32,7 @@ export default function PageState({
     // 无论是否 mask，loading 动画都必须视觉居中
     if (mask) {
       return (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-white/70 backdrop-blur-[2px]">
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-white/70 backdrop-blur-[2px]">
           <LoadingDots compact={compact} />
         </div>
       )
@@ -52,7 +52,7 @@ export default function PageState({
   return (
     <div
       className={`flex flex-col items-center justify-center rounded-xl border border-dashed border-gray-200 bg-white text-center ${
-        compact ? 'px-4 py-6' : 'px-6 py-12'
+        compact ? 'px-4 py-6' : 'px-6 py-4'
       }`}
     >
       {/* 错误态：保留警示圆标；空态：默认使用全系统统一空态插画（empty-state.png），用户传 icon 时覆盖 */}
@@ -68,12 +68,10 @@ export default function PageState({
         <img
           src="/assets/images/empty-state.png"
           alt="暂无数据"
-          className={compact ? 'h-24 w-24 object-contain' : 'h-40 w-40 object-contain'}
+          className="mb-4 w-32 h-auto object-contain"
         />
       )}
-      <div
-        className={`font-medium text-gray-500 ${compact ? 'mt-2 text-sm' : 'mt-[30px] text-sm'}`}
-      >
+      <div className="mt-2 font-medium text-sm text-gray-500">
         {titleText}
       </div>
       {description && (

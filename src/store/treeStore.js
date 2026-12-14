@@ -42,9 +42,12 @@ export const useTreeStore = create((set, get) => ({
         if (token !== loadToken) return []
       }
 
-      // 写入缓存（空结果也缓存，避免切换时重复请求数据库）
-      treeCache.set(platform, { treeNodes: rows, badgesMap })
-      CACHE_TIMESTAMP.set(platform, Date.now())
+      // 只缓存非空结果。空结果（rows.length === 0）不写缓存，
+      // 避免「一次查空 → 缓存 5 分钟」挡住后续数据库已写入数据的正确请求。
+      if (rows.length > 0) {
+        treeCache.set(platform, { treeNodes: rows, badgesMap })
+        CACHE_TIMESTAMP.set(platform, Date.now())
+      }
 
       set({ treeNodes: rows, badgesMap, loading: false })
       return rows

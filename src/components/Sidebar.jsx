@@ -61,7 +61,7 @@ const iconMap = {
 }
 
 // ============ 输入对话框（替代不被支持的 window.prompt） ============
-function PromptDialog({ open, title, placeholder, onClose, onSubmit }) {
+function PromptDialog({ open, title, description, placeholder, maxLength, onClose, onSubmit }) {
   const [text, setText] = useState('')
   const inputRef = useRef(null)
 
@@ -82,34 +82,41 @@ function PromptDialog({ open, title, placeholder, onClose, onSubmit }) {
   }
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/30 p-4" onClick={onClose}>
+    <div className="kb-dialog-overlay fixed inset-0 z-[60] flex items-center justify-center bg-black/30 p-4" onClick={onClose}>
       <div
-        className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl"
+        className="kb-dialog-panel w-full max-w-lg rounded-2xl bg-white p-8 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <h3 className="text-sm font-semibold text-gray-900">{title}</h3>
+        <h3 className="text-xl font-bold text-gray-900">{title}</h3>
+        {description && <p className="mt-2 text-sm text-gray-500">{description}</p>}
         <input
           ref={inputRef}
           value={text}
+          maxLength={maxLength}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter') submit()
             if (e.key === 'Escape') onClose()
           }}
           placeholder={placeholder}
-          className="mt-3 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+          className="mt-6 h-12 w-full rounded-xl border border-gray-300 px-4 text-sm text-gray-900 outline-none transition-all placeholder:text-gray-400 focus:border-blue-500 focus:ring-4 focus:ring-blue-500/20"
         />
-        <div className="mt-4 flex justify-end gap-2">
+        {maxLength ? (
+          <div className="mt-1.5 text-right text-xs text-gray-400">
+            {text.length}/{maxLength}
+          </div>
+        ) : null}
+        <div className="mt-6 flex justify-end gap-3">
           <button
             onClick={onClose}
-            className="rounded-lg border border-gray-200 px-3 py-1.5 text-xs text-gray-600 transition hover:bg-gray-50"
+            className="rounded-lg border border-gray-300 bg-white px-5 py-2.5 text-sm font-medium text-gray-700 transition-all hover:bg-gray-50 hover:text-gray-900"
           >
             取消
           </button>
           <button
             onClick={submit}
             disabled={!text.trim()}
-            className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+            className="rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition-all enabled:hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300 disabled:text-gray-500"
           >
             确定
           </button>
@@ -326,6 +333,8 @@ function TreeNodeRow({
   return (
     <li ref={setNodeRef} style={dndStyle}>
       <div
+        {...(sortable ? attributes : {})}
+        {...(sortable ? listeners : {})}
         onDragOver={onDragOver}
         onDragLeave={onDragLeave}
         onDrop={onDrop}
@@ -340,8 +349,6 @@ function TreeNodeRow({
         {/* 拖拽手柄（仅顶层节点）— 始终占位，hover 仅改透明度，避免宽度抖动 */}
         {sortable ? (
           <span
-            {...attributes}
-            {...listeners}
             className="flex h-4 w-3 shrink-0 cursor-grab items-center justify-center text-gray-300 opacity-0 transition-opacity group-hover:opacity-100 active:cursor-grabbing"
             title="拖动排序"
           >
@@ -424,6 +431,7 @@ function TreeNodeRow({
         <div className="relative shrink-0 opacity-0 transition-opacity group-hover:opacity-100 pointer-events-none group-hover:pointer-events-auto">
           <button
             ref={menuBtnRef}
+            onPointerDown={(e) => e.stopPropagation()}
             onClick={() => {
               if (!menuOpen) {
                 const rect = menuBtnRef.current?.getBoundingClientRect()
@@ -865,18 +873,23 @@ export function PlatformSwitcher({ onHome }) {
 }
 
 // ============ Sidebar 主组件 ============
-export default function Sidebar({ activeView, onNavigate, search, onSearch, notify, formCount, overviewStats, refreshSignal }) {
-  const { currentPlatform } = usePlatform()
+export default function Sidebar({ activeView, onNavigate, search, onSearch, notify, formCount, overviewStats, refreshSignal, switching = false }) {
+  const { currentPlatform, currentWorkspace, workspaces } = usePlatform()
   const [collapsed, setCollapsed] = useState(() => new Set())
   const [expandedStages, setExpandedStages] = useState(() => new Set())
   const [expandedTree, setExpandedTree] = useState(() => new Set())
   const treeNodes = useTreeStore((s) => s.treeNodes)
+  const treeLoading = useTreeStore((s) => s.loading)
   const badgesMap = useTreeStore((s) => s.badgesMap)
   const loadTree = useTreeStore((s) => s.loadTree)
   const invalidateTreeCache = useTreeStore((s) => s.invalidateTreeCache)
   const optimisticAppendNode = useTreeStore((s) => s.optimisticAppendNode)
   const [showRecycle, setShowRecycle] = useState(false)
   const [showNewRoot, setShowNewRoot] = useState(false)
+  // 新手引导气泡：有工作空间但还没有任何知识库目录时提示点击「新增知识库」
+  const [showNewbieTip, setShowNewbieTip] = useState(false)
+  const newbieTipRef = useRef(null)
+  const newRootBtnRef = useRef(null)
   const kw = search.trim().toLowerCase()
 
   // dnd-kit 传感器：PointerSensor 加 5px 延迟，避免和点击展开冲突
@@ -948,7 +961,60 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
     })
   }
 
+  // 目录树直接用 store 的 treeNodes 渲染：fetchTreeNodes 内部已按 user_id + platform + is_deleted=false 过滤，
+  // 前端不再二次过滤，避免「currentWorkspace 短暂为 null 时把已有目录误判为空」。
   const treeRoots = buildTree(treeNodes)
+
+  // ============ 新手引导气泡（左侧确实无目录且数据已加载完毕时提示） ============
+  // 关键：只要当前平台下 treeNodes 为空、且不在加载中、且不在切换 Loading 中，就显示；
+  // 不与 currentWorkspace / workspaces 强绑定，不依赖 localStorage 拦截。
+  useEffect(() => {
+    if (treeLoading || switching || treeNodes.length > 0) {
+      setShowNewbieTip(false)
+      return
+    }
+    // 数据加载完毕且确认为空：延迟 500ms 平滑淡入
+    const t = setTimeout(() => setShowNewbieTip(true), 500)
+    return () => clearTimeout(t)
+  }, [treeLoading, switching, treeNodes.length])
+
+  // Click Outside 关闭气泡（仅本次关闭，不写 localStorage）
+  useEffect(() => {
+    if (!showNewbieTip) return
+    const onDown = (e) => {
+      if (newbieTipRef.current?.contains(e.target)) return
+      if (newRootBtnRef.current?.contains(e.target)) return
+      setShowNewbieTip(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    return () => document.removeEventListener('mousedown', onDown)
+  }, [showNewbieTip])
+
+  // 10 秒后自动柔和淡出
+  useEffect(() => {
+    if (!showNewbieTip) return
+    const t = setTimeout(() => setShowNewbieTip(false), 10000)
+    return () => clearTimeout(t)
+  }, [showNewbieTip])
+
+  // 鼠标悬浮在「新增知识库」按钮上 2 秒后自动消失
+  useEffect(() => {
+    if (!showNewbieTip) return
+    const btn = newRootBtnRef.current
+    if (!btn) return
+    let hoverTimer
+    const onEnter = () => {
+      hoverTimer = setTimeout(() => setShowNewbieTip(false), 2000)
+    }
+    const onLeave = () => clearTimeout(hoverTimer)
+    btn.addEventListener('mouseenter', onEnter)
+    btn.addEventListener('mouseleave', onLeave)
+    return () => {
+      clearTimeout(hoverTimer)
+      btn.removeEventListener('mouseenter', onEnter)
+      btn.removeEventListener('mouseleave', onLeave)
+    }
+  }, [showNewbieTip])
 
   // ============ dnd-kit 顶层节点拖拽排序 ============
   const handleDragEnd = async (event) => {
@@ -961,10 +1027,10 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
     if (activeIdx < 0 || overIdx < 0) return
 
     const reordered = arrayMove(treeRoots, activeIdx, overIdx)
-    // 用新顺序给每个顶层节点重排 sort_order = idx * 10
+    // 用新顺序给每个顶层节点重排 sort_order = 新数组下标（0, 1, 2...）
     const updates = reordered.map((node, idx) => ({
       id: node.id,
-      sort_order: idx * 10,
+      sort_order: idx,
     }))
 
     // 持久化到 Supabase
@@ -1172,15 +1238,17 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
                             }`}
                           />
                           <span className="flex-1 truncate text-left">{item.label}</span>
-                          <span
-                            className={`shrink-0 rounded-md px-1.5 py-0.5 text-[11px] tabular-nums ${
-                              active
-                                ? 'bg-blue-100 text-blue-600'
-                                : 'bg-gray-100 text-gray-400 group-hover:bg-gray-200 group-hover:text-gray-500'
-                            }`}
-                          >
-                            {item.count}
-                          </span>
+                          {item.view !== 'overview' && (
+                            <span
+                              className={`shrink-0 rounded-md px-1.5 py-0.5 text-[11px] tabular-nums ${
+                                active
+                                  ? 'bg-blue-100 text-blue-600'
+                                  : 'bg-gray-100 text-gray-400 group-hover:bg-gray-200 group-hover:text-gray-500'
+                              }`}
+                            >
+                              {item.count}
+                            </span>
+                          )}
                         </button>
                       </li>
                     )
@@ -1209,11 +1277,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
             </button>
             {!collapsed.has('我的知识库') && (
               <div>
-                {treeRoots.length === 0 ? (
-                  <div className="px-3 py-4 text-center text-xs text-gray-400">
-                    还没有自定义目录，点击底部「+ 新增知识库」
-                  </div>
-                ) : (
+                {treeRoots.length === 0 ? null : (
                   <DndContext
                     sensors={sensors}
                     collisionDetection={closestCenter}
@@ -1252,15 +1316,47 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
 
       {/* 底部固定：新增知识库 + 回收站 */}
       <div className="border-t border-gray-200 px-4 pb-4 pt-4">
-        <button
-          onClick={() => setShowNewRoot(true)}
-          className="flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 py-2 text-sm font-medium text-white transition hover:bg-blue-700"
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4">
-            <path d="M12 5v14M5 12h14" strokeLinecap="round" />
-          </svg>
-          新增知识库
-        </button>
+        <div className="relative">
+          <button
+            ref={newRootBtnRef}
+            onClick={() => {
+              setShowNewRoot(true)
+              setShowNewbieTip(false)
+            }}
+            className="flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 py-2 text-sm font-medium text-white transition hover:bg-blue-700"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4">
+              <path d="M12 5v14M5 12h14" strokeLinecap="round" />
+            </svg>
+            新增知识库
+          </button>
+
+          {/* 新手引导气泡：外层定位垂直居中，内层做淡入+上浮+缩放动画 */}
+          <div
+            ref={newbieTipRef}
+            className="absolute left-full top-1/2 z-50 ml-3 -translate-y-1/2"
+          >
+            <div
+              className={`transition-all ease-out ${
+                showNewbieTip
+                  ? 'duration-[400ms] translate-y-0 scale-100 opacity-100'
+                  : 'pointer-events-none duration-[300ms] translate-y-2 scale-95 opacity-0'
+              }`}
+            >
+              <div className="relative flex w-[300px] items-center gap-4 rounded-xl border border-blue-100/50 bg-gradient-to-br from-blue-50/90 to-indigo-50/90 px-5 py-4 shadow-xl shadow-blue-500/10 backdrop-blur-md">
+                {/* 指向按钮的三角形尖角 */}
+                <span className="absolute -left-1.5 top-1/2 h-3 w-3 -translate-y-1/2 rotate-45 border-b border-l border-blue-100/50 bg-gradient-to-br from-blue-50/90 to-indigo-50/90" />
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-blue-100 text-blue-600 shadow-[0_0_14px_rgba(59,130,246,0.35)]">
+                  <FolderIcon className="h-6 w-6" />
+                </div>
+                <div className="leading-tight">
+                  <p className="text-[15px] font-bold text-gray-900">还没有知识库</p>
+                  <p className="mt-1 text-[13px] text-gray-500">点击按钮，创建你的第1个知识库。</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
         <button
           onClick={() => setShowRecycle(true)}
           className="mt-2 flex w-full items-center justify-center gap-2 rounded-lg border border-gray-200 bg-white py-1.5 text-xs text-gray-500 transition hover:bg-gray-50 hover:text-gray-700"
@@ -1282,7 +1378,9 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
       <PromptDialog
         open={showNewRoot}
         title="新增知识库"
-        placeholder="请输入顶级目录名称"
+        description="创建一个新的知识空间，开始沉淀你的业务资产。"
+        placeholder="请输入知识库名称（例如：B端产品知识库）"
+        maxLength={20}
         onClose={() => setShowNewRoot(false)}
         onSubmit={async (name) => {
           try {

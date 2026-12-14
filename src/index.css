@@ -44,3 +44,67 @@ body {
   0%, 100% { opacity: 1; transform: scale(1); }
   50%      { opacity: 0.45; transform: scale(0.82); }
 }
+
+/* ============ Hero 插画动效：光影扫描 + 微风翻页 ============ */
+@keyframes hero-shimmer {
+  0%   { transform: translateX(-120%) rotate(22deg); opacity: 0; }
+  4%   { opacity: 0.55; }
+  60%  { transform: translateX(320%) rotate(22deg); opacity: 0.55; }
+  64%  { opacity: 0; }
+  100% { transform: translateX(320%) rotate(22deg); opacity: 0; }
+}
+@keyframes hero-sway {
+  0%, 100% { transform: rotate(-2deg); }
+  50%      { transform: rotate(2deg); }
+}
+@keyframes float {
+  0%, 100% { transform: translateY(0); }
+  50%      { transform: translateY(-8px); }
+}
+
+/* ============ 登录页星光粒子漂浮 ============ */
+.kb-star {
+  position: absolute;
+  border-radius: 9999px;
+  /* 初始即低透明度，避免页面加载瞬间以默认 opacity:1 高亮闪烁 */
+  opacity: var(--star-op, 0.2);
+  will-change: transform, opacity;
+  box-shadow: 0 0 5px 1px rgba(96, 165, 250, 0.3);
+  animation: kb-float-star var(--star-dur, 7s) ease-in-out infinite;
+  animation-delay: var(--star-delay, 0s);
+  /* fill-mode: both —— 元素刚解析时立即应用动画第一帧状态，彻底杜绝 100% 亮度闪一下 */
+  animation-fill-mode: both;
+}
+@keyframes kb-float-star {
+  /* 0% 从基础透明度起步，绝不出现 opacity:1 */
+  0%   { transform: translate(0, 0) scale(1); opacity: var(--star-op, 0.2); }
+  25%  { transform: translate(5px, -12px) scale(1.12); }
+  50%  { transform: translate(-6px, -22px) scale(0.85); opacity: calc(var(--star-op, 0.2) * 0.55); }
+  75%  { transform: translate(-4px, -8px) scale(1.08); }
+  100% { transform: translate(0, 0) scale(1); opacity: var(--star-op, 0.2); }
+}
+
+/* ============ 登录表单错误抖动 ============ */
+@keyframes kb-shake {
+  0%, 100% { transform: translateX(0); }
+  20%      { transform: translateX(-2px); }
+  40%      { transform: translateX(2px); }
+  60%      { transform: translateX(-1px); }
+  80%      { transform: translateX(1px); }
+}
+
+/* ============ 弹窗缩放淡入动画 ============ */
+@keyframes kb-dialog-fade {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+@keyframes kb-dialog-pop {
+  from { opacity: 0; transform: scale(0.95) translateY(8px); }
+  to   { opacity: 1; transform: scale(1) translateY(0); }
+}
+.kb-dialog-overlay {
+  animation: kb-dialog-fade 0.16s ease-out;
+}
+.kb-dialog-panel {
+  animation: kb-dialog-pop 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}

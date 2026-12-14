@@ -61,6 +61,11 @@ body {
   0%, 100% { transform: translateY(0); }
   50%      { transform: translateY(-8px); }
 }
+@keyframes kb-tip-nudge {
+  /* 引导气泡整体向左（+ 新增知识库按钮）方向往复平移，配合轻微缩放，模拟手指反复点击 */
+  0%, 100% { transform: translateX(0) scale(1); }
+  50%      { transform: translateX(-8px) scale(1.02); }
+}
 
 /* ============ 登录页星光粒子漂浮 ============ */
 .kb-star {

@@ -6,6 +6,7 @@ import { stageNoOfView, topicKeyOfView } from '../lib/viewUtils'
 import { platformMeta } from '../lib/platformData'
 import { usePlatform } from '../App'
 import { useTreeStore } from '../store/treeStore'
+import { useConfirm } from '../store/confirmStore'
 import PageState from './PageState'
 import {
   DndContext,
@@ -143,35 +144,6 @@ function buildTree(nodes) {
   return roots.sort((a, b) => a.sort_order - b.sort_order)
 }
 
-// ============ 通用确认对话框（替代不被支持的 window.confirm） ============
-function ConfirmDialog({ open, tip, onClose, onConfirm }) {
-  if (!open) return null
-  return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/30 p-4" onClick={onClose}>
-      <div
-        className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <p className="text-sm leading-relaxed text-gray-700">{tip}</p>
-        <div className="mt-4 flex justify-end gap-2">
-          <button
-            onClick={onClose}
-            className="rounded-lg border border-gray-200 px-3 py-1.5 text-xs text-gray-600 transition hover:bg-gray-50"
-          >
-            取消
-          </button>
-          <button
-            onClick={() => { onConfirm?.(); onClose() }}
-            className="rounded-lg bg-red-500 px-3 py-1.5 text-xs text-white transition hover:bg-red-600"
-          >
-            确认
-          </button>
-        </div>
-      </div>
-    </div>
-  )
-}
-
 // ============ 单个树节点行（含 hover 菜单 / 内联编辑 / 拖拽） ============
 function TreeNodeRow({
   node,
@@ -190,7 +162,7 @@ function TreeNodeRow({
   const [editing, setEditing] = useState(null) // null | 'rename' | 'new-child' | 'new-sibling'
   const [editText, setEditText] = useState(node.name)
   const [dragOver, setDragOver] = useState(false)
-  const [confirmDeleteTip, setConfirmDeleteTip] = useState(null)
+  const confirm = useConfirm()
   const inputRef = useRef(null)
   const menuBtnRef = useRef(null)
   const [menuPos, setMenuPos] = useState(null) // 「⋯」下拉菜单的 fixed 坐标（Portal 到 body）
@@ -274,14 +246,15 @@ function TreeNodeRow({
   const handleDelete = async () => {
     setMenuOpen(false)
     const childCount = node.children?.length || 0
-    const tip = childCount > 0
-      ? `确认删除「${node.name}」及其 ${childCount} 个子目录？删除后可在回收站恢复。`
-      : `确认删除「${node.name}」？删除后可在回收站恢复。`
-    setConfirmDeleteTip(tip)
-  }
-
-  // 真正执行软删除（由确认对话框触发）
-  const doSoftDelete = async () => {
+    const ok = await confirm({
+      title: `确定删除目录「${node.name}」？`,
+      desc: childCount > 0
+        ? `该目录下还有 ${childCount} 个子目录，删除后将一并移入回收站，可随时恢复。`
+        : '删除后将移入回收站，可随时恢复。',
+      confirmText: '删除',
+      variant: 'danger',
+    })
+    if (!ok) return
     try {
       await softDeleteTreeNode(node.id)
       notify?.(`已删除「${node.name}」（已移入回收站）`)
@@ -362,17 +335,21 @@ function TreeNodeRow({
           <span className="h-4 w-3 shrink-0" aria-hidden="true" />
         )}
 
-        {/* 展开箭头 */}
-        <button
-          onClick={() => toggleExpand(node.id)}
-          className="flex h-4 w-4 shrink-0 items-center justify-center"
-        >
-          <ChevronDownIcon
-            className={`h-3.5 w-3.5 text-gray-400 transition-transform ${
-              isExpanded ? '' : '-rotate-90'
-            }`}
-          />
-        </button>
+        {/* 展开箭头：仅当有子节点时渲染；叶子节点用等宽透明占位，保证文字对齐 */}
+        {hasChildren ? (
+          <button
+            onClick={() => toggleExpand(node.id)}
+            className="flex h-4 w-4 shrink-0 items-center justify-center"
+          >
+            <ChevronDownIcon
+              className={`h-3.5 w-3.5 text-gray-400 transition-transform ${
+                isExpanded ? '' : '-rotate-90'
+              }`}
+            />
+          </button>
+        ) : (
+          <span className="h-4 w-4 shrink-0" aria-hidden="true" />
+        )}
 
         <FolderIcon className={`h-4 w-4 shrink-0 ${isActive ? 'text-blue-600' : 'text-gray-400'}`} />
 
@@ -496,7 +473,10 @@ function TreeNodeRow({
               )}
               {!locked && (
                 <button
-                  onClick={handleDelete}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    handleDelete()
+                  }}
                   className="block w-full px-3 py-1.5 text-left text-xs text-red-600 hover:bg-red-50"
                 >
                   删除
@@ -534,15 +514,29 @@ function TreeNodeRow({
         </ul>
       )}
 
-      {/* 删除确认对话框 */}
-      <ConfirmDialog
-        open={!!confirmDeleteTip}
-        tip={confirmDeleteTip || ''}
-        onClose={() => setConfirmDeleteTip(null)}
-        onConfirm={doSoftDelete}
-      />
-    </li>
+      </li>
   )
+}
+
+// ============ 回收站「7 天自动彻底删除」倒计时 ============
+const AUTO_PURGE_DAYS = 7
+const DAY_MS = 24 * 60 * 60 * 1000
+
+// 根据 deleted_at 计算自动彻底删除的剩余天数；超过 7 天则进入「即将彻底删除」兜底态
+function PurgeCountdown({ deletedAt }) {
+  if (!deletedAt) return null
+  const deleted = new Date(deletedAt).getTime()
+  if (Number.isNaN(deleted)) return null
+  const remaining = AUTO_PURGE_DAYS * DAY_MS - (Date.now() - deleted)
+  if (remaining <= 0) {
+    return (
+      <span className="shrink-0 rounded-full bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-500">
+        即将彻底删除
+      </span>
+    )
+  }
+  const days = Math.ceil(remaining / DAY_MS)
+  return <span className="shrink-0 text-xs text-gray-400">还剩 {days} 天自动彻底删除</span>
 }
 
 // ============ 回收站抽屉 ============
@@ -552,7 +546,7 @@ function RecycleBin({ onClose, notify, reloadTree }) {
   const [docs, setDocs] = useState([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
-  const [purgeTarget, setPurgeTarget] = useState(null)
+  const confirm = useConfirm()
 
   const load = async () => {
     setLoading(true)
@@ -592,6 +586,29 @@ function RecycleBin({ onClose, notify, reloadTree }) {
     } catch (err) {
       notify?.(`彻底删除失败：${err.message}`)
     }
+  }
+
+  // 彻底删除（二次确认后执行）
+  const confirmPurgeNode = async (n) => {
+    const ok = await confirm({
+      title: `彻底删除「${n.name}」？`,
+      desc: '将同时删除云端文件，不可恢复。',
+      confirmText: '彻底删除',
+      variant: 'danger',
+    })
+    if (!ok) return
+    await handlePurgeNode(n)
+  }
+
+  const confirmPurgeDoc = async (d) => {
+    const ok = await confirm({
+      title: `彻底删除「${d.name || d.file_name}」？`,
+      desc: '将同时删除云端文件，不可恢复。',
+      confirmText: '彻底删除',
+      variant: 'danger',
+    })
+    if (!ok) return
+    await handlePurgeDoc(d)
   }
 
   return (
@@ -679,6 +696,7 @@ function RecycleBin({ onClose, notify, reloadTree }) {
                         <p className="truncate text-sm font-semibold text-gray-800">{n.name}</p>
                         <p className="mt-0.5 text-xs text-gray-400">目录 · 示例内容</p>
                       </div>
+                      <PurgeCountdown deletedAt={n.deleted_at} />
                       <button
                         onClick={async () => {
                           try {
@@ -695,7 +713,7 @@ function RecycleBin({ onClose, notify, reloadTree }) {
                         恢复
                       </button>
                       <button
-                        onClick={() => setPurgeTarget({ type: 'node', data: n })}
+                        onClick={() => confirmPurgeNode(n)}
                         className="rounded-lg border border-red-100 bg-red-50/50 px-4 py-1.5 text-sm font-medium text-red-500 transition hover:bg-red-50"
                       >
                         彻底删除
@@ -719,6 +737,7 @@ function RecycleBin({ onClose, notify, reloadTree }) {
                       <p className="truncate text-sm font-semibold text-gray-800">{d.name || d.file_name}</p>
                       <p className="mt-0.5 text-xs text-gray-400">文档 · 示例内容</p>
                     </div>
+                    <PurgeCountdown deletedAt={d.deleted_at} />
                     <button
                       onClick={async () => {
                         try {
@@ -734,7 +753,7 @@ function RecycleBin({ onClose, notify, reloadTree }) {
                       恢复
                     </button>
                     <button
-                      onClick={() => setPurgeTarget({ type: 'doc', data: d })}
+                      onClick={() => confirmPurgeDoc(d)}
                       className="rounded-lg border border-red-100 bg-red-50/50 px-4 py-1.5 text-sm font-medium text-red-500 transition hover:bg-red-50"
                     >
                       彻底删除
@@ -756,24 +775,6 @@ function RecycleBin({ onClose, notify, reloadTree }) {
           </button>
         </div>
       </div>
-
-      {/* 彻底删除确认对话框 */}
-      <ConfirmDialog
-        open={!!purgeTarget}
-        tip={purgeTarget
-          ? `彻底删除「${purgeTarget.data.name || purgeTarget.data.file_name || purgeTarget.data.name}」？将同时删除云端文件，不可恢复。`
-          : ''}
-        onClose={() => setPurgeTarget(null)}
-        onConfirm={async () => {
-          if (!purgeTarget) return
-          if (purgeTarget.type === 'node') {
-            await handlePurgeNode(purgeTarget.data)
-          } else {
-            await handlePurgeDoc(purgeTarget.data)
-          }
-          setPurgeTarget(null)
-        }}
-      />
     </div>
   )
 }
@@ -884,12 +885,11 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
   const loadTree = useTreeStore((s) => s.loadTree)
   const invalidateTreeCache = useTreeStore((s) => s.invalidateTreeCache)
   const optimisticAppendNode = useTreeStore((s) => s.optimisticAppendNode)
+  const applyRootSortOrder = useTreeStore((s) => s.applyRootSortOrder)
   const [showRecycle, setShowRecycle] = useState(false)
   const [showNewRoot, setShowNewRoot] = useState(false)
   // 新手引导气泡：有工作空间但还没有任何知识库目录时提示点击「新增知识库」
   const [showNewbieTip, setShowNewbieTip] = useState(false)
-  const newbieTipRef = useRef(null)
-  const newRootBtnRef = useRef(null)
   const kw = search.trim().toLowerCase()
 
   // dnd-kit 传感器：PointerSensor 加 5px 延迟，避免和点击展开冲突
@@ -961,60 +961,37 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
     })
   }
 
-  // 目录树直接用 store 的 treeNodes 渲染：fetchTreeNodes 内部已按 user_id + platform + is_deleted=false 过滤，
-  // 前端不再二次过滤，避免「currentWorkspace 短暂为 null 时把已有目录误判为空」。
-  const treeRoots = buildTree(treeNodes)
+  // 渲染强拦截：currentWorkspace 为空（工作空间已被删除或尚未创建）时，目录树无条件清空，
+  // 绝不允许渲染任何残留的幽灵节点。有工作空间时才用 store 的 treeNodes 正常建树。
+  const treeRoots = currentWorkspace ? buildTree(treeNodes) : []
 
   // ============ 新手引导气泡（左侧确实无目录且数据已加载完毕时提示） ============
-  // 关键：只要当前平台下 treeNodes 为空、且不在加载中、且不在切换 Loading 中，就显示；
-  // 不与 currentWorkspace / workspaces 强绑定，不依赖 localStorage 拦截。
+  // 第一步：新用户登录、还没有任何工作空间（workspaces.length === 0，左上角「暂无工作空间」）时，
+  //         不显示气泡，把注意力留给右侧主视觉的大按钮「开始创建空间」。
+  // 第二步：创建了第一个工作空间（workspaces.length > 0）但左侧目录依然为空（treeNodes 为空）、
+  //         且不在加载中 / 切换 Loading 中时，才显示「还没有知识库」气泡。
+  // 删除守卫：删除当前工作空间会瞬间把 currentWorkspace 置空并清空目录树，必须连同
+  //         currentWorkspace 不存在一起拦截，避免把「删除残影」误判成新手引导气泡。
+  // 数据守卫：若左侧目录为空但「手边表单」仍有文件（formCount > 0），说明工作空间并非
+  //         「一丁点数据都没有」，此时显示「还没有知识库」会很违和，必须拦截。
   useEffect(() => {
-    if (treeLoading || switching || treeNodes.length > 0) {
+    if (treeLoading || switching || !currentWorkspace || treeNodes.length > 0 || workspaces.length === 0) {
+      setShowNewbieTip(false)
+      return
+    }
+    if (formCount && formCount > 0) {
       setShowNewbieTip(false)
       return
     }
     // 数据加载完毕且确认为空：延迟 500ms 平滑淡入
     const t = setTimeout(() => setShowNewbieTip(true), 500)
     return () => clearTimeout(t)
-  }, [treeLoading, switching, treeNodes.length])
+  }, [treeLoading, switching, currentWorkspace, treeNodes.length, workspaces.length, formCount])
 
-  // Click Outside 关闭气泡（仅本次关闭，不写 localStorage）
-  useEffect(() => {
-    if (!showNewbieTip) return
-    const onDown = (e) => {
-      if (newbieTipRef.current?.contains(e.target)) return
-      if (newRootBtnRef.current?.contains(e.target)) return
-      setShowNewbieTip(false)
-    }
-    document.addEventListener('mousedown', onDown)
-    return () => document.removeEventListener('mousedown', onDown)
-  }, [showNewbieTip])
-
-  // 10 秒后自动柔和淡出
-  useEffect(() => {
-    if (!showNewbieTip) return
-    const t = setTimeout(() => setShowNewbieTip(false), 10000)
-    return () => clearTimeout(t)
-  }, [showNewbieTip])
-
-  // 鼠标悬浮在「新增知识库」按钮上 2 秒后自动消失
-  useEffect(() => {
-    if (!showNewbieTip) return
-    const btn = newRootBtnRef.current
-    if (!btn) return
-    let hoverTimer
-    const onEnter = () => {
-      hoverTimer = setTimeout(() => setShowNewbieTip(false), 2000)
-    }
-    const onLeave = () => clearTimeout(hoverTimer)
-    btn.addEventListener('mouseenter', onEnter)
-    btn.addEventListener('mouseleave', onLeave)
-    return () => {
-      clearTimeout(hoverTimer)
-      btn.removeEventListener('mouseenter', onEnter)
-      btn.removeEventListener('mouseleave', onLeave)
-    }
-  }, [showNewbieTip])
+  // 气泡的消失只由两个交互触发，全部内联在「+ 新增知识库」按钮上：
+  //   1) onMouseEnter —— 鼠标真实悬停到按钮边缘即平滑淡出（opacity:0 + pointer-events:none）
+  //   2) onClick —— 点击按钮即关闭（并打开新增弹窗）
+  // 不再有任何 setTimeout 自动隐藏、也不再响应 Click Outside。
 
   // ============ dnd-kit 顶层节点拖拽排序 ============
   const handleDragEnd = async (event) => {
@@ -1032,6 +1009,10 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
       id: node.id,
       sort_order: idx,
     }))
+
+    // 乐观更新：松手瞬间先本地重写 store 里的 sort_order，
+    // 左侧目录与右侧「知识阶段」卡片同步秒变，再落库 + 后台回源校准。
+    applyRootSortOrder(reordered.map((n) => n.id))
 
     // 持久化到 Supabase
     try {
@@ -1318,7 +1299,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
       <div className="border-t border-gray-200 px-4 pb-4 pt-4">
         <div className="relative">
           <button
-            ref={newRootBtnRef}
+            onMouseEnter={() => setShowNewbieTip(false)}
             onClick={() => {
               setShowNewRoot(true)
               setShowNewbieTip(false)
@@ -1333,7 +1314,6 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
 
           {/* 新手引导气泡：外层定位垂直居中，内层做淡入+上浮+缩放动画 */}
           <div
-            ref={newbieTipRef}
             className="absolute left-full top-1/2 z-50 ml-3 -translate-y-1/2"
           >
             <div
@@ -1343,10 +1323,8 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
                   : 'pointer-events-none duration-[300ms] translate-y-2 scale-95 opacity-0'
               }`}
             >
-              <div className="relative flex w-[300px] items-center gap-4 rounded-xl border border-blue-100/50 bg-gradient-to-br from-blue-50/90 to-indigo-50/90 px-5 py-4 shadow-xl shadow-blue-500/10 backdrop-blur-md">
-                {/* 指向按钮的三角形尖角 */}
-                <span className="absolute -left-1.5 top-1/2 h-3 w-3 -translate-y-1/2 rotate-45 border-b border-l border-blue-100/50 bg-gradient-to-br from-blue-50/90 to-indigo-50/90" />
-                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-blue-100 text-blue-600 shadow-[0_0_14px_rgba(59,130,246,0.35)]">
+              <div className="relative flex w-[300px] animate-[kb-tip-nudge_2.5s_ease-in-out_infinite] items-center gap-4 rounded-xl bg-white px-5 py-4 shadow-[0_0_24px_rgba(37,99,235,0.15)] before:absolute before:top-1/2 before:-left-[6px] before:z-10 before:h-3 before:w-3 before:-translate-y-1/2 before:rotate-45 before:bg-white before:content-['']">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-blue-600">
                   <FolderIcon className="h-6 w-6" />
                 </div>
                 <div className="leading-tight">

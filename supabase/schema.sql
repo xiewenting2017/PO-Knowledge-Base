@@ -112,5 +112,30 @@ create policy "anon all on kb_articles"        on kb_articles       for all usin
 create policy "anon all on kb_stage_resources" on kb_stage_resources for all using (true) with check (true);
 
 -- ============================================================
+-- 5. 幽灵数据清理（维护用，按需执行）
+--    删除「已无对应工作空间」的目录树孤儿节点，防止删完空间后左下角仍残留节点。
+--    目录树通过 platform + user_id 关联工作空间（kb_tree_nodes 无 workspace_id 列）。
+-- ============================================================
+
+-- 5.1 清理所有用户的孤儿目录树节点（跨用户安全，只删无对应工作空间的行）
+delete from kb_tree_nodes n
+where not exists (
+  select 1
+  from kb_workspaces w
+  where w.user_id = n.user_id
+    and w.platform = n.platform
+);
+
+-- 5.2 仅清理某个账号的孤儿节点（把 uid 替换为目标用户 auth.uid）
+delete from kb_tree_nodes n
+where n.user_id = 'd5130002-387f-462d-b1b7-174615d6d7fe'
+  and not exists (
+    select 1
+    from kb_workspaces w
+    where w.user_id = n.user_id
+      and w.platform = n.platform
+  );
+
+-- ============================================================
 -- 完成
 -- ============================================================

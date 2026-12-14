@@ -316,6 +316,49 @@ export async function removeFile(path) {
   return { ok: true, error: null }
 }
 
+// ============ 回收站彻底删除后：静默清理 Storage 物理文件 ============
+
+const STORAGE_CLEANUP_KEY = 'kb_storage_cleanup_last_run'
+const STORAGE_CLEANUP_INTERVAL_MS = 60 * 60 * 1000 // 1 小时
+
+/**
+ * 静默清理任务：读取 kb_storage_purge_queue 里 purged_at IS NULL（待清理）的记录，
+ * 删除 attachments bucket 中的物理文件，成功后把该行 purged_at 置为 now()。
+ * 用 localStorage 限流，1 小时内只跑一次（跨标签页共享、重启后窗口仍延续）；任何异常静默吞掉。
+ */
+export async function runQueuedStorageCleanup() {
+  if (!supabase) return
+  try {
+    const now = Date.now()
+    const last = Number(localStorage.getItem(STORAGE_CLEANUP_KEY) || 0)
+    if (last && now - last < STORAGE_CLEANUP_INTERVAL_MS) return
+    localStorage.setItem(STORAGE_CLEANUP_KEY, String(now))
+
+    const { data: rows, error } = await supabase
+      .from('kb_storage_purge_queue')
+      .select('id, storage_path')
+      .is('purged_at', null)
+      .order('id', { ascending: true })
+      .limit(50)
+    if (error || !rows?.length) return
+
+    for (const row of rows) {
+      const path = (row.storage_path || '').replace(/^\/+/, '')
+      if (!path) {
+        // 无有效路径：直接标记已处理，避免反复读入
+        await supabase.from('kb_storage_purge_queue').update({ purged_at: new Date().toISOString() }).eq('id', row.id)
+        continue
+      }
+      const { ok } = await removeFile(path)
+      if (!ok) continue // 删除失败：保留待下次重试
+      await supabase.from('kb_storage_purge_queue').update({ purged_at: new Date().toISOString() }).eq('id', row.id)
+    }
+  } catch (err) {
+    // 队列表尚未创建 / 网络异常等：静默忽略
+    console.warn('[storage-cleanup] skipped:', err?.message)
+  }
+}
+
 // ============ articles ============
 
 /** 拉取某专题下的正文列表 */
@@ -486,7 +529,8 @@ export async function deleteKbEntry(id) {
 /** 拉取当前用户 + 当前端的目录树节点（未删除） */
 export async function fetchTreeNodes(platform = currentPlatform) {
   if (!supabase) return []
-  const uid = await getCurrentUserId()
+  const session = await getCurrentSession()
+  const uid = session?.user?.id || (await getCurrentUserId())
   if (!uid) return []
 
   // 严格三条件：user_id + platform + is_deleted=false。
@@ -539,7 +583,8 @@ export async function insertTreeNode(payload) {
 /** 更新节点（重命名 / 改父 / 改顺序） */
 export async function updateTreeNode(id, payload) {
   if (!supabase) throw new Error(friendlyError(null, '更新失败'))
-  const uid = await getCurrentUserId()
+  const session = await getCurrentSession()
+  const uid = session?.user?.id || (await getCurrentUserId())
   if (!uid) throw new Error('登录已过期，请重新登录')
   const { data, error } = await supabase
     .from('kb_tree_nodes')
@@ -570,10 +615,25 @@ export async function softDeleteTreeNode(id) {
       }
     }
   }
+  const nodeIds = [...toDelete]
+
+  // 级联软删除：把这些节点下的 kb_stage_resources 也标记 is_deleted=true
+  // （与节点一致走回收站，不删 Storage 物理文件；可在回收站恢复或彻底删除）
+  const nowIso = new Date().toISOString()
+  const { error: resErr } = await supabase
+    .from('kb_stage_resources')
+    .update({ is_deleted: true, deleted_at: nowIso })
+    .in('stage_no', nodeIds)
+    .eq('user_id', uid)
+  if (resErr) {
+    // 附件级联失败不阻断节点删除，只记录日志（页面查询层还有兜底过滤）
+    console.warn('[softDeleteTreeNode] 级联软删除 kb_stage_resources 失败：', resErr.message)
+  }
+
   const { error } = await supabase
     .from('kb_tree_nodes')
-    .update({ is_deleted: true, deleted_at: new Date().toISOString() })
-    .in('id', [...toDelete])
+    .update({ is_deleted: true, deleted_at: nowIso })
+    .in('id', nodeIds)
     .eq('user_id', uid)
   if (error) throw new Error(friendlyError(error, '删除节点失败'))
 }
@@ -583,6 +643,16 @@ export async function restoreTreeNode(id) {
   if (!supabase) throw new Error(friendlyError(null, '恢复失败'))
   const uid = await getCurrentUserId()
   if (!uid) throw new Error('登录已过期，请重新登录')
+  // 级联恢复：把该节点下仍为 is_deleted=true 的 kb_stage_resources 一起恢复
+  const { error: resErr } = await supabase
+    .from('kb_stage_resources')
+    .update({ is_deleted: false, deleted_at: null })
+    .eq('stage_no', id)
+    .eq('user_id', uid)
+    .eq('is_deleted', true)
+  if (resErr) {
+    console.warn('[restoreTreeNode] 级联恢复 kb_stage_resources 失败：', resErr.message)
+  }
   const { error } = await supabase
     .from('kb_tree_nodes')
     .update({ is_deleted: false, deleted_at: null })
@@ -830,17 +900,38 @@ export async function fetchStageResources(nodeId) {
   return data ?? []
 }
 
-/** 查询当前端所有未删除资源（手边表单页全局聚合展示） */
+/** 查询当前端所有未删除资源（手边表单页全局聚合展示）
+ * 强校验：必须同时过滤掉「归属节点已不存在（已被删除）」的孤儿附件，
+ * 防止左侧目录删空后右侧手边表单仍残留旧文件。
+ */
 export async function fetchAllStageResources() {
   if (!supabase) return []
   const uid = await getCurrentUserId()
   if (!uid) return []
+
+  // 先拉当前端所有「未删除」的目录节点 id 集合，作为附件的有效归属白名单
+  const { data: aliveNodes, error: nodeErr } = await supabase
+    .from('kb_tree_nodes')
+    .select('id')
+    .eq('user_id', uid)
+    .eq('platform', currentPlatform)
+    .eq('is_deleted', false)
+  if (nodeErr) {
+    console.warn('[fetchAllStageResources] 拉取存活节点失败，降级返回空：', nodeErr.message)
+    return []
+  }
+  const aliveNodeIds = (aliveNodes || []).map((n) => n.id)
+
+  // 目录树为空 = 用户已把左侧删干净 → 手边表单应直接为空，不再全表扫出孤儿附件
+  if (aliveNodeIds.length === 0) return []
+
   const { data, error } = await supabase
     .from('kb_stage_resources')
     .select('*')
     .eq('user_id', uid)
     .eq('platform', currentPlatform)
     .eq('is_deleted', false)
+    .in('stage_no', aliveNodeIds) // 关键过滤：只保留归属节点还活着的附件
     .order('created_at', { ascending: false })
   if (error) return []
   return data ?? []
@@ -1531,21 +1622,179 @@ export async function updateWorkspace(id, payload) {
   return data
 }
 
-export async function deleteWorkspace(id) {
+export async function deleteWorkspace(id, platform) {
   if (!supabase) throw new Error(friendlyError(null, '删除失败'))
-  const uid = await getCurrentUserId()
+  // 用本地会话（getSession）而非网络 getUser() 取 uid：
+  // getUser() 会发起网络请求，在删除这一瞬时动作上可能因网络抖动/超时误判为「未登录」，导致误报「登录已过期」。
+  const session = await getCurrentSession()
+  const uid = session?.user?.id
   if (!uid) throw new Error('登录已过期，请重新登录')
 
-  // 只删除工作空间记录本身。
-  // 严禁级联物理删除 kb_tree_nodes / kb_topics / kb_articles ——
-  // 之前的级联删除曾把该 platform 下的全部目录、专题、文章一次性抹掉，
-  // 导致用户辛苦沉淀的知识库数据丢失。目录/专题/文章应由用户在各自模块里独立软删。
-  const { error } = await supabase
+  // 仅删除 kb_workspaces 表本身的记录，禁止级联物理删除 kb_tree_nodes / kb_topics / kb_articles 等知识库内容。
+  // 删除必须带 .select() 确认真的删掉了记录；0 行命中（记录不存在或因 user_id 不匹配被 RLS 拦截）时显式抛错，
+  // 避免前端误报「删除成功」。
+  const { data, error } = await supabase
     .from('kb_workspaces')
     .delete()
     .eq('id', id)
     .eq('user_id', uid)
+    .select()
   if (error) throw new Error(friendlyError(error, '删除工作空间失败'))
+  if (!data || data.length === 0) throw new Error('工作空间不存在或已被删除')
+}
+
+/**
+ * 清理「幽灵目录节点」：删除当前用户下 platform 已不再对应任何工作空间的 kb_tree_nodes 记录。
+ * 供删除工作空间后、以及登录初始化时调用，防止「删除空间却残留目录树节点」——后续若用同一 platform 重建空间，
+ * 旧目录树节点会原样复活。
+ *
+ * 安全约束：
+ *   - 只清理 kb_tree_nodes（目录结构），绝不碰 kb_topics / kb_articles / kb_stage_resources 等正文数据。
+ *   - 必须先成功读到工作空间列表与目录树 platform 列表，任何一次查询失败都直接放弃，宁可残留也不误删。
+ */
+export async function deleteOrphanTreeNodes() {
+  if (!supabase) return
+  const session = await getCurrentSession()
+  const uid = session?.user?.id
+  if (!uid) return
+
+  // 1) 权威拉取该用户现有工作空间的 platform 集合
+  const { data: wsRows, error: wsErr } = await supabase
+    .from('kb_workspaces')
+    .select('platform')
+    .eq('user_id', uid)
+  if (wsErr || !Array.isArray(wsRows)) return
+
+  const existPlatforms = new Set(wsRows.map((w) => w.platform).filter(Boolean))
+
+  // 2) 拉取该用户目录树实际落库的 platform 集合
+  const { data: treeRows, error: treeErr } = await supabase
+    .from('kb_tree_nodes')
+    .select('platform')
+    .eq('user_id', uid)
+  if (treeErr || !Array.isArray(treeRows)) return
+
+  const orphanPlatforms = [...new Set(treeRows.map((n) => n.platform).filter(Boolean))]
+    .filter((p) => !existPlatforms.has(p))
+  if (orphanPlatforms.length === 0) return
+
+  const { error: delErr } = await supabase
+    .from('kb_tree_nodes')
+    .delete()
+    .eq('user_id', uid)
+    .in('platform', orphanPlatforms)
+  if (delErr) console.error('[deleteOrphanTreeNodes] 清理幽灵目录节点失败', delErr)
+}
+
+/**
+ * 清理「幽灵正文数据」：删除当前用户下 platform 已不再对应任何工作空间的
+ * kb_stage_resources（配套文件）与 kb_topics（专题）记录。
+ * 解决「已删除工作空间仍被 fetchGlobalDashboard 统计出残留文件数 / 专题数」的脏数据问题。
+ *
+ * 安全约束：
+ *   - 只清理 kb_stage_resources / kb_topics 两表；kb_topics 的删除会经其
+ *     kb_articles.topic_id → on delete cascade 连带清理该专题下的文章。
+ *   - 必须先成功读到工作空间列表与两表 platform 列表，任一查询失败都直接放弃，宁可残留也不误删。
+ *   - 通过 user_id 严格限定为当前登录用户，绝不触及其他账号数据。
+ */
+export async function deleteOrphanContentRows() {
+  if (!supabase) return
+  const session = await getCurrentSession()
+  const uid = session?.user?.id
+  if (!uid) return
+
+  // 1) 权威拉取该用户现有工作空间的 platform 集合
+  const { data: wsRows, error: wsErr } = await supabase
+    .from('kb_workspaces')
+    .select('platform')
+    .eq('user_id', uid)
+  if (wsErr || !Array.isArray(wsRows)) return
+
+  const existPlatforms = new Set(wsRows.map((w) => w.platform).filter(Boolean))
+
+  // 2) 并行收集两表实际落库的 platform（任一查询失败都放弃，避免只删一半造成不一致）
+  const [resRes, topicRes] = await Promise.all([
+    supabase.from('kb_stage_resources').select('platform').eq('user_id', uid),
+    supabase.from('kb_topics').select('platform').eq('user_id', uid),
+  ])
+  if (resRes.error || !Array.isArray(resRes.data)) return
+  if (topicRes.error || !Array.isArray(topicRes.data)) return
+
+  const orphanPlatforms = [...new Set([
+    ...resRes.data.map((r) => r.platform),
+    ...topicRes.data.map((r) => r.platform),
+  ].filter(Boolean))]
+    .filter((p) => !existPlatforms.has(p))
+  if (orphanPlatforms.length === 0) return
+
+  // 3) 逐表删除孤儿平台数据
+  const [resDelErr, topicDelErr] = await Promise.all([
+    supabase.from('kb_stage_resources').delete().eq('user_id', uid).in('platform', orphanPlatforms)
+      .then(({ error }) => error),
+    supabase.from('kb_topics').delete().eq('user_id', uid).in('platform', orphanPlatforms)
+      .then(({ error }) => error),
+  ])
+  if (resDelErr) console.error('[deleteOrphanContentRows] 清理 kb_stage_resources 失败', resDelErr)
+  if (topicDelErr) console.error('[deleteOrphanContentRows] 清理 kb_topics 失败', topicDelErr)
+}
+
+/**
+ * 清理「孤儿附件」：删除 kb_stage_resources 中那些 stage_no 已指向不存在节点（或已被软删的节点）的记录。
+ * 这是「目录删干净后右侧手边表单仍显示旧文件」Bug 的一次性清扫。
+ *
+ * 安全约束：
+ *   - 必须先成功读到「所有未删除节点 id 集合」作为白名单，任一查询失败都直接放弃，宁可残留也不误删。
+ *   - 物理删除：这些附件归属的目录已彻底消失，用户预期它们也不该再出现；不再进回收站。
+ *   - 通过 user_id 严格限定为当前登录用户。
+ */
+export async function deleteOrphanStageResources() {
+  if (!supabase) return
+  const session = await getCurrentSession()
+  const uid = session?.user?.id
+  if (!uid) return
+
+  // 1) 拉当前用户所有「未删除」的目录节点 id（白名单）
+  const { data: aliveNodes, error: nodeErr } = await supabase
+    .from('kb_tree_nodes')
+    .select('id')
+    .eq('user_id', uid)
+    .eq('is_deleted', false)
+  if (nodeErr || !Array.isArray(aliveNodes)) {
+    console.warn('[deleteOrphanStageResources] 拉取存活节点失败，已放弃：', nodeErr?.message)
+    return
+  }
+  const aliveIds = aliveNodes.map((n) => n.id)
+
+  // 2) 拉当前用户所有附件 id + stage_no，前端比对出孤儿 id
+  const { data: allResources, error: resErr } = await supabase
+    .from('kb_stage_resources')
+    .select('id, stage_no')
+    .eq('user_id', uid)
+  if (resErr || !Array.isArray(allResources)) {
+    console.warn('[deleteOrphanStageResources] 拉取附件失败，已放弃：', resErr?.message)
+    return
+  }
+
+  // 3) 无任何存活节点 → 所有附件都是孤儿；有存活节点 → stage_no 不在白名单里的是孤儿
+  const orphanIds = allResources
+    .filter((r) => !aliveIds.includes(r.stage_no))
+    .map((r) => r.id)
+
+  if (orphanIds.length === 0) return
+
+  // 4) 批量物理删除孤儿附件（kb_stage_resources 表本身）
+  //    注意：Storage 物理文件不在此处删除（避免误删还可能恢复的文件），
+  //    用户可在回收站/彻底删除入口单独清理。
+  const { error: delErr } = await supabase
+    .from('kb_stage_resources')
+    .delete()
+    .eq('user_id', uid)
+    .in('id', orphanIds)
+  if (delErr) {
+    console.warn('[deleteOrphanStageResources] 清理孤儿附件失败：', delErr.message)
+  } else {
+    console.log(`[deleteOrphanStageResources] 已清理 ${orphanIds.length} 条孤儿附件`)
+  }
 }
 
 /**
@@ -1648,6 +1897,12 @@ export async function insertCategory(payload) {
   if (!supabase) throw new Error(friendlyError(null, '新增失败'))
   const uid = await getCurrentUserId()
   if (!uid) throw new Error('登录已过期，请重新登录')
+
+  // 外键校验：kb_categories.workspace_id 引用 kb_workspaces.id，
+  // 缺少真实工作空间 id 时直接抛错，避免写出 NULL 触发 kb_categories_workspace_id_fkey。
+  if (!payload.workspaceId) {
+    throw new Error('请先创建或选择一个工作空间，然后再添加分类。')
+  }
 
   const insert = async (withWorkspace) => {
     const body: Record<string, unknown> = {

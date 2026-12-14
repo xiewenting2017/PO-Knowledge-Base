@@ -6,6 +6,7 @@ import Link from '@tiptap/extension-link'
 import Image from '@tiptap/extension-image'
 import { TextStyle, FontSize } from '@tiptap/extension-text-style'
 import { uploadFile } from '../lib/supabase'
+import { usePrompt } from '../store/confirmStore'
 
 // 字号选项（px）
 const FONT_SIZES = [12, 13, 14, 16, 18, 20, 24, 28, 32, 36, 48]
@@ -19,7 +20,8 @@ const btnClass = (active) =>
   }`
 
 // 富文本编辑器（TipTap 封装）
-export default function RichTextEditor({ content, onChange, placeholder = '开始写作…' }) {
+export default function RichTextEditor({ content, onChange, placeholder = '开始写作…', notify }) {
+  const prompt = usePrompt()
   // 字号下拉当前显示值
   const [currentSize, setCurrentSize] = useState('')
   // 图片上传 loading 状态
@@ -76,8 +78,14 @@ export default function RichTextEditor({ content, onChange, placeholder = '开�
   if (!editor) return null
 
   // 插入链接
-  const handleLink = () => {
-    const url = window.prompt('输入链接地址：', 'https://')
+  const handleLink = async () => {
+    const url = await prompt({
+      title: '插入链接',
+      desc: '输入链接地址（https://…）',
+      placeholder: 'https://example.com',
+      initialValue: 'https://',
+      confirmText: '插入',
+    })
     if (url) {
       editor.chain().focus().setLink({ href: url }).run()
     }
@@ -119,7 +127,7 @@ export default function RichTextEditor({ content, onChange, placeholder = '开�
       chain.run()
     } catch (err) {
       console.error('[图片上传失败]', err)
-      window.alert(`图片上传失败：${err?.message || err}`)
+      notify?.(`图片上传失败：${err?.message || err}`)
     } finally {
       setUploading(false)
     }

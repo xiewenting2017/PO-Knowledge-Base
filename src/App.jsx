@@ -1,6 +1,8 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import Sidebar, { PlatformSwitcher } from './components/Sidebar'
+import GlobalConfirmDialog from './components/GlobalConfirmDialog'
+import GlobalPromptDialog from './components/GlobalPromptDialog'
 import RichTextEditor from './components/RichTextEditor'
 import PageState from './components/PageState'
 import LoadingDots from './components/LoadingDots'
@@ -67,6 +69,9 @@ import {
   insertWorkspace,
   updateWorkspace,
   deleteWorkspace,
+  deleteOrphanTreeNodes,
+  deleteOrphanContentRows,
+  deleteOrphanStageResources,
   countWorkspaceAssets,
   fetchCategories,
   insertCategory,
@@ -84,9 +89,11 @@ import {
   fetchUserPreference,
   saveActiveWorkspace,
   abortAllRequests,
+  runQueuedStorageCleanup,
 } from './lib/supabase'
 import { PLATFORMS, PLATFORM_STATS, platformMeta } from './lib/platformData'
 import { useTreeStore } from './store/treeStore'
+import { useConfirm } from './store/confirmStore'
 
 // ============ 多端知识库平台全局状态（B端 / C端 / 小程序端） ============
 const PlatformContext = createContext({
@@ -331,36 +338,6 @@ function EntryList({ entries, onNavigate, onDelete, emptyText = '暂无内容' }
         <EntryRow key={e.id} entry={e} onNavigate={onNavigate} onDelete={onDelete} />
       ))}
     </ul>
-  )
-}
-
-// 二次确认弹框
-function ConfirmDialog({ open, title, desc, onCancel, onConfirm }) {
-  if (!open) return null
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onCancel}>
-      <div
-        className="w-full max-w-sm rounded-xl bg-white p-5 shadow-xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <h3 className="text-base font-semibold text-gray-900">{title}</h3>
-        <p className="mt-2 text-sm leading-relaxed text-gray-500">{desc}</p>
-        <div className="mt-5 flex justify-end gap-2">
-          <button
-            onClick={onCancel}
-            className="rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
-          >
-            取消
-          </button>
-          <button
-            onClick={onConfirm}
-            className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-red-700"
-          >
-            确认删除
-          </button>
-        </div>
-      </div>
-    </div>
   )
 }
 
@@ -1822,6 +1799,7 @@ const MOCK_ARTICLE = {
 }
 
 function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNavigate, notify }) {
+  const confirm = useConfirm()
   // 优先使用 Mock 数据（按需求要求先写死还原截图）
   const detail = getArticleDetail(stageNo, topicNo, articleIdx)
   const fallbackArticle = MOCK_ARTICLE
@@ -2041,7 +2019,12 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
       onBack()
       return
     }
-    const confirmed = window.confirm('确定要删除这篇文章吗？此操作不可恢复。')
+    const confirmed = await confirm({
+      title: '确定要删除这篇文章吗？',
+      desc: '此操作不可恢复。',
+      confirmText: '删除',
+      variant: 'danger',
+    })
     if (!confirmed) return
     try {
       await deleteKbArticle(dbArticleId)
@@ -2193,6 +2176,7 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
               content={contentDraft}
               onChange={(html) => setContentDraft(html)}
               placeholder="在这里开始写作：支持标题、加粗、引用块、列表、代码块等格式…"
+              notify={notify}
             />
           ) : dbArticleContent ? (
             /* 从 kb_articles 加载的真实文章，用 prose 渲染 HTML */
@@ -2309,21 +2293,14 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
 }
 
 function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm, initialCategory = null, dynamicCats = [] }) {
-  const [pendingDelete, setPendingDelete] = useState(null)
+  const confirm = useConfirm()
   // 数据唯一来源：kb_stage_resources（左侧目录节点上传的资源）
   const forms = extraForms
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState(() => new Set())
-  const [toast, setToast] = useState('')
   // 从首页分类卡片带参跳转时，预选的分类（null = 展示全部）
   const [activeCategory, setActiveCategory] = useState(initialCategory)
   const kw = query.trim().toLowerCase()
-
-  useEffect(() => {
-    if (!toast) return
-    const t = setTimeout(() => setToast(''), 2600)
-    return () => clearTimeout(t)
-  }, [toast])
 
   // 分类分组：仅按当前端动态分类分组，空则不回退到写死分类
   const catSource = dynamicCats.length > 0 ? dynamicCats.map((c) => ({ label: c.name, desc: c.description })) : []
@@ -2365,31 +2342,21 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm, init
     })
   }
 
-  const confirmDelete = () => {
-    if (!pendingDelete) return
-    onDeleteForm(pendingDelete.id)
-    setPendingDelete(null)
-    setToast('已删除该表单')
+  const handleDeleteForm = async (entry) => {
+    const ok = await confirm({
+      title: '确认删除该表单？',
+      desc: `「${entry.title}」将被移入回收站（云端文件 + 数据库记录），可在回收站恢复。`,
+      confirmText: '删除',
+      variant: 'danger',
+    })
+    if (!ok) return
+    await onDeleteForm(entry.id)
   }
 
   return (
     <div className="mt-2 pb-4">
       <BackLink onClick={onOverview} />
       <p className="mt-3 text-sm text-gray-500">从左侧「我的知识库」各节点上传的配套资源会统一展示在这里，按业务场景分组。点击「下载」获取文件，点击「删除」彻底清理（云端文件 + 数据库记录）。</p>
-
-      {toast && (
-        <div className="pointer-events-none fixed right-6 top-6 z-50 rounded-lg bg-gray-900 px-4 py-2.5 text-sm font-medium text-white shadow-lg">
-          {toast}
-        </div>
-      )}
-
-      <ConfirmDialog
-        open={!!pendingDelete}
-        title="确认删除该表单？"
-        desc={pendingDelete ? `「${pendingDelete.title}」将被彻底删除（云端文件 + 数据库记录），不可恢复。` : ''}
-        onCancel={() => setPendingDelete(null)}
-        onConfirm={confirmDelete}
-      />
 
       {/* 搜索框 */}
       <div className="relative mt-5">
@@ -2479,7 +2446,7 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm, init
                 </button>
                 {!isCollapsed && (
                   <div className="mt-2">
-                    <EntryList entries={g.items} onNavigate={onNavigate} onDelete={setPendingDelete} />
+                    <EntryList entries={g.items} onNavigate={onNavigate} onDelete={handleDeleteForm} />
                   </div>
                 )}
               </div>
@@ -2502,6 +2469,7 @@ const NODE_TOPICS_MOCK = [
 
 function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUploaded, onResourceDeleted, onNodeMetaLoaded }) {
   const { currentPlatform, currentWorkspace } = usePlatform()
+  const confirm = useConfirm()
   // 从 fetchTreeNodes 中找到当前节点，提取 title / no / desc
   const [node, setNode] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -2509,6 +2477,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
   const [nodeReloadNonce, setNodeReloadNonce] = useState(0)
   const [uploadModalOpen, setUploadModalOpen] = useState(false)
   const [uploadResourceName, setUploadResourceName] = useState('')
+  const [resourceNameError, setResourceNameError] = useState(false)
   const [selectedFile, setSelectedFile] = useState(null)
   const fileRef = useRef(null)
   const [uploadedResources, setUploadedResources] = useState([])
@@ -2518,6 +2487,14 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
   // 业务场景分类：完全动态从 kb_categories 拉取，不写死、不回退到别的端
   const [resourceCategory, setResourceCategory] = useState('')
   const [dynamicCategories, setDynamicCategories] = useState([])
+  // 场景一：无分类时「就地创建分类」轻量弹窗
+  const [quickCategoryModalOpen, setQuickCategoryModalOpen] = useState(false)
+  const [quickCategoryName, setQuickCategoryName] = useState('')
+  const [quickCategorySaving, setQuickCategorySaving] = useState(false)
+  // 场景二：上传弹窗内联「+ 新建」分类
+  const [showInlineCategoryInput, setShowInlineCategoryInput] = useState(false)
+  const [inlineCategoryName, setInlineCategoryName] = useState('')
+  const [inlineCategorySaving, setInlineCategorySaving] = useState(false)
 
   // 拉取当前工作空间下的分类（.eq('workspace_id', currentWorkspace.id)，空则返回空数组）
   const loadResourceCategories = async () => {
@@ -2533,6 +2510,60 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
     } catch (e) {
       console.warn('[NodeDetailView loadResourceCategories]', e?.message)
       setDynamicCategories([])
+    }
+  }
+
+  // 新建一个分类并刷新列表，返回分类名（供「就地创建」与「内联新建」复用）
+  const createCategoryByName = async (name) => {
+    const trimmed = (name || '').trim()
+    if (!trimmed) throw new Error('请输入分类名称')
+    if (!currentWorkspace?.id) throw new Error('请先创建或选择一个工作空间，然后再添加分类。')
+    await insertCategory({ name: trimmed, platform: currentPlatform, workspaceId: currentWorkspace.id })
+    await loadResourceCategories()
+    return trimmed
+  }
+
+  // 点击「+ 上传到本阶段」的入口：无分类走「就地创建」，有分类直接打开上传弹窗
+  const handleOpenUpload = () => {
+    if (dynamicCategories.length === 0) {
+      setQuickCategoryName('')
+      setQuickCategoryModalOpen(true)
+    } else {
+      setUploadModalOpen(true)
+    }
+  }
+
+  // 场景一：就地创建分类成功后，无缝衔接打开上传弹窗
+  const handleQuickCategorySave = async () => {
+    if (quickCategorySaving) return
+    setQuickCategorySaving(true)
+    try {
+      const name = await createCategoryByName(quickCategoryName)
+      setQuickCategoryModalOpen(false)
+      setQuickCategoryName('')
+      setResourceCategory(name)
+      setUploadModalOpen(true)
+    } catch (e) {
+      notify?.(e.message || '分类创建失败')
+    } finally {
+      setQuickCategorySaving(false)
+    }
+  }
+
+  // 场景二：上传弹窗内联新建分类
+  const handleInlineCategorySave = async () => {
+    if (inlineCategorySaving) return
+    setInlineCategorySaving(true)
+    try {
+      const name = await createCategoryByName(inlineCategoryName)
+      setInlineCategoryName('')
+      setShowInlineCategoryInput(false)
+      setResourceCategory(name)
+      notify?.('分类已新建')
+    } catch (e) {
+      notify?.(e.message || '分类创建失败')
+    } finally {
+      setInlineCategorySaving(false)
     }
   }
 
@@ -2787,7 +2818,12 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
   const handleUploadSubmit = async () => {
     // 防重复提交：如果已经在上传中，直接返回
     if (uploadingRef.current) return
-    if (!selectedFile || !uploadResourceName.trim()) return
+    if (!uploadResourceName.trim()) {
+      setResourceNameError(true)
+      notify?.('请输入资源名称')
+      return
+    }
+    if (!selectedFile) return
     uploadingRef.current = true
     setUploading(true)
     let savedPath = null
@@ -2853,6 +2889,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
       setUploadModalOpen(false)
       setUploadResourceName('')
       setSelectedFile(null)
+      setResourceNameError(false)
     } catch (err) {
       console.error('[upload resource]', err)
       notify?.(`上传失败：${err.message || '请稍后重试'}`)
@@ -2874,7 +2911,13 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
   // 删除资源：软删除（只改 DB 标记，不删 Storage 文件，可在回收站恢复）
   const handleResourceDelete = async (e, r) => {
     e.stopPropagation()
-    if (!window.confirm(`确定删除资源「${r.name}」吗？文件将移入回收站，可随时恢复。`)) return
+    const resourceOk = await confirm({
+      title: `确定删除资源「${r.name}」吗？`,
+      desc: '文件将移入回收站，可随时恢复。',
+      confirmText: '删除',
+      variant: 'danger',
+    })
+    if (!resourceOk) return
 
     try {
       const result = await softDeleteStageResource(r.id)
@@ -3078,7 +3121,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
             </div>
           </div>
           <button
-            onClick={() => setUploadModalOpen(true)}
+            onClick={handleOpenUpload}
             className="shrink-0 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white shadow-sm transition hover:bg-blue-700"
           >
             + 上传到本阶段
@@ -3125,11 +3168,62 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
         </div>
       </section>
 
+      {/* 就地创建分类 Modal（场景一：无分类时先轻量建分类，再无缝继续上传） */}
+      {quickCategoryModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          onClick={() => setQuickCategoryModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl bg-white p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-semibold text-gray-900">请先为当前端配置一个业务分类</h3>
+            <p className="mt-1 text-xs text-gray-400">传文件前先归档到一个业务场景，创建后即可继续上传。</p>
+
+            <div className="mt-4">
+              <label className="text-xs font-medium text-gray-600">分类名称</label>
+              <input
+                type="text"
+                autoFocus
+                value={quickCategoryName}
+                onChange={(e) => setQuickCategoryName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleQuickCategorySave()
+                  if (e.key === 'Escape') setQuickCategoryModalOpen(false)
+                }}
+                placeholder="输入分类名称（例如：市场与战略类）"
+                className="mt-1.5 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+              />
+            </div>
+
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                onClick={() => setQuickCategoryModalOpen(false)}
+                className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
+              >
+                取消
+              </button>
+              <button
+                onClick={handleQuickCategorySave}
+                disabled={!quickCategoryName.trim() || quickCategorySaving}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {quickCategorySaving ? '保存中…' : '保存分类并继续上传'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 上传 Modal */}
       {uploadModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-          onClick={() => setUploadModalOpen(false)}
+          onClick={() => {
+            setUploadModalOpen(false)
+            setResourceNameError(false)
+          }}
         >
           <div
             className="w-full max-w-md rounded-xl bg-white p-5 shadow-xl"
@@ -3139,32 +3233,80 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
 
             {/* 资源名称输入 */}
             <div className="mt-4">
-              <label className="text-xs font-medium text-gray-600">资源名称</label>
+              <label className="text-xs font-medium text-gray-600">
+                资源名称 <span className="text-red-500">*</span>
+              </label>
               <input
                 type="text"
                 value={uploadResourceName}
-                onChange={(e) => setUploadResourceName(e.target.value)}
+                onChange={(e) => {
+                  setUploadResourceName(e.target.value)
+                  if (resourceNameError) setResourceNameError(false)
+                }}
                 placeholder="请输入资源名称"
-                className="mt-1.5 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                className={`mt-1.5 w-full rounded-lg border px-3 py-2 text-sm outline-none focus:ring-2 ${
+                  resourceNameError
+                    ? 'border-red-500 focus:border-red-500 focus:ring-red-100'
+                    : 'border-gray-300 focus:border-blue-500 focus:ring-blue-100'
+                }`}
               />
+              {resourceNameError && (
+                <p className="mt-1.5 text-xs text-red-500">请输入资源名称</p>
+              )}
             </div>
 
             {/* 业务场景分类（必选，便于在手边表单页统一归类） */}
             <div className="mt-4">
               <label className="text-xs font-medium text-gray-600">所属业务场景</label>
-              <select
-                value={resourceCategory}
-                onChange={(e) => setResourceCategory(e.target.value)}
-                className="mt-1.5 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
-              >
-                {categoryOptions.length === 0 && (
-                  <option value="" disabled>暂无分类，请去管理中心添加</option>
-                )}
-                {categoryOptions.map((c) => (
-                  <option key={c.label} value={c.label}>{c.label}</option>
-                ))}
-                <option value="其他分类">其他分类</option>
-              </select>
+              <div className="mt-1.5 flex items-center gap-2">
+                <select
+                  value={resourceCategory}
+                  onChange={(e) => setResourceCategory(e.target.value)}
+                  className="min-w-0 flex-1 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                >
+                  {categoryOptions.length === 0 && (
+                    <option value="" disabled>暂无分类</option>
+                  )}
+                  {categoryOptions.map((c) => (
+                    <option key={c.label} value={c.label}>{c.label}</option>
+                  ))}
+                  <option value="其他分类">其他分类</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInlineCategoryName('')
+                    setShowInlineCategoryInput((v) => !v)
+                  }}
+                  className="flex shrink-0 items-center gap-1 rounded-lg border border-blue-200 px-2.5 py-2 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
+                >
+                  <span className="leading-none">+</span> 新建
+                </button>
+              </div>
+              {showInlineCategoryInput && (
+                <div className="mt-2 flex items-center gap-2">
+                  <input
+                    type="text"
+                    autoFocus
+                    value={inlineCategoryName}
+                    onChange={(e) => setInlineCategoryName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleInlineCategorySave()
+                      if (e.key === 'Escape') setShowInlineCategoryInput(false)
+                    }}
+                    placeholder="输入新分类名称"
+                    className="min-w-0 flex-1 rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleInlineCategorySave}
+                    disabled={!inlineCategoryName.trim() || inlineCategorySaving}
+                    className="shrink-0 rounded-lg bg-blue-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {inlineCategorySaving ? '…' : '保存'}
+                  </button>
+                </div>
+              )}
               <p className="mt-1 text-[11px] text-gray-400">选择分类后，该文件会出现在「手边表单」对应分组中</p>
             </div>
 
@@ -3207,6 +3349,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
                   setUploadModalOpen(false)
                   setUploadResourceName('')
                   setSelectedFile(null)
+                  setResourceNameError(false)
                 }}
                 className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
               >
@@ -3214,7 +3357,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
               </button>
               <button
                 onClick={handleUploadSubmit}
-                disabled={!selectedFile || !uploadResourceName.trim() || uploading}
+                disabled={!selectedFile || uploading}
                 className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {uploading ? '上传中…' : '确认上传'}
@@ -4198,6 +4341,7 @@ function ProfileView({ user, notify, onBack, onUserUpdated }) {
 // ============ 管理中心视图 ============
 function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategoriesChanged, onWorkspaceDeleted }) {
   const { currentPlatform, currentWorkspace, setCurrentPlatform } = usePlatform()
+  const confirm = useConfirm()
   const [tab, setTab] = useState('workspace') // workspace / category
 
   // ---- 工作空间数据 ----
@@ -4214,6 +4358,12 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
   const [dashPlatform, setDashPlatform] = useState(currentPlatform)
 
   const loadDashboard = async () => {
+    // 防御：当前没有激活工作空间时，不再发起任何 kb_stage_resources / kb_topics / kb_articles 统计请求，
+    // 直接把「工作空间概况」归零，杜绝删除空间后残留的幽灵统计。
+    if (!currentWorkspace) {
+      setDashboard({ workspaceCount: 0, categoryCount: 0, resourceCount: 0, articleCount: 0, topicCount: 0 })
+      return
+    }
     try {
       // 传入 dashPlatform：resource/article/topic 三项按所选端过滤；
       // workspace/category 保持账号级（跨端总数），由「账号概况」区块展示
@@ -4253,6 +4403,15 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
     loadDashboard()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // 强制清空：激活工作空间消失时，立即把「工作空间概况」归零。
+  // 动态删除最后一个空间后，闭包内可能仍持旧的 currentWorkspace，这里兜底对齐为 0。
+  useEffect(() => {
+    if (!currentWorkspace) {
+      setDashboard({ workspaceCount: 0, categoryCount: 0, resourceCount: 0, articleCount: 0, topicCount: 0 })
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentWorkspace])
 
   // 「工作空间概况」查看端切换 / 全局激活端变化时同步重拉大盘
   useEffect(() => {
@@ -4333,20 +4492,19 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
     if (!deleteTarget || deleteDeleting) return
     setDeleteDeleting(true)
     try {
-      await deleteWorkspace(deleteTarget.id)
+      await deleteWorkspace(deleteTarget.id, deleteTarget.platform)
       notify?.('工作空间已删除')
       const deletedPlatform = deleteTarget.platform
-      const wasCurrent = deletedPlatform === currentPlatform
       setDeleteTarget(null)
       // 删除成功后：强制清空全局状态 + 切断子路由 + 全屏锁（内部已刷新全局工作空间列表）
       await onWorkspaceDeleted?.(deletedPlatform)
-      // 删除的是非激活端：当前页（管理中心）仍停留，需刷新本页工作空间列表与大盘
-      if (!wasCurrent) {
-        loadDashboard()
-        loadWorkspaces()
-      }
+      // 无论删除的是否为当前激活端，都刷新管理中心的工作空间列表与大盘，
+      // 确保列表立即移除已删除的空间，不再出现「提示成功但列表里仍存在」的陈旧状态。
+      loadDashboard()
+      loadWorkspaces()
     } catch (e) {
       notify?.(`删除失败：${e.message}`)
+    } finally {
       setDeleteDeleting(false)
     }
   }
@@ -4360,13 +4518,20 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
       notify?.('请填写分类名')
       return
     }
+    // 新增分类时必须有真实工作空间：workspace_id 是 kb_categories 的外键，
+    // 为 null/undefined 会触发 kb_categories_workspace_id_fkey 报错，先拦截并提示。
+    if (!catEdit.id && !currentWorkspace?.id) {
+      notify?.('请先创建或选择一个工作空间，然后再添加分类。')
+      return
+    }
     setCatSaving(true)
     try {
       if (catEdit.id) {
         await updateCategory(catEdit.id, catEdit)
         notify?.('分类已更新')
       } else {
-        await insertCategory({ ...catEdit, platform: currentPlatform, workspaceId: currentWorkspace?.id })
+        // 强制用当前真实工作空间 id，杜绝 null/undefined 进库
+        await insertCategory({ ...catEdit, platform: currentPlatform, workspaceId: currentWorkspace.id })
         notify?.('分类已新增')
       }
       setCatEdit(null)
@@ -4380,7 +4545,13 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
   }
 
   const removeCategory = async (row) => {
-    if (!window.confirm(`确定删除分类「${row.name}」？已上传的文件不会自动删除。`)) return
+    const catOk = await confirm({
+      title: `确定删除分类「${row.name}」？`,
+      desc: '已上传的文件不会自动删除。',
+      confirmText: '删除',
+      variant: 'danger',
+    })
+    if (!catOk) return
     try {
       await deleteCategory(row.id)
       notify?.('分类已删除')
@@ -4442,15 +4613,20 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
             <div className="flex items-center gap-2">
               <span className="text-xs text-gray-400">查看空间</span>
               <select
-                value={dashPlatform}
+                value={workspaces.length ? dashPlatform : ''}
                 onChange={(e) => setDashPlatform(e.target.value)}
-                className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 outline-none transition hover:border-gray-300 focus:border-blue-400"
+                disabled={workspaces.length === 0}
+                className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 outline-none transition hover:border-gray-300 focus:border-blue-400 disabled:cursor-not-allowed disabled:bg-gray-50 disabled:text-gray-400"
               >
-                {(workspaces.length ? workspaces : [{ platform: currentPlatform, name: `${currentPlatform}知识库` }]).map((ws) => (
-                  <option key={ws.platform} value={ws.platform}>
-                    {ws.name || `${ws.platform}知识库`}
-                  </option>
-                ))}
+                {workspaces.length === 0 ? (
+                  <option value="">暂无</option>
+                ) : (
+                  workspaces.map((ws) => (
+                    <option key={ws.platform} value={ws.platform}>
+                      {ws.name || `${ws.platform}知识库`}
+                    </option>
+                  ))
+                )}
               </select>
             </div>
           </div>
@@ -4600,8 +4776,14 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
               <p className="mt-1 text-xs text-gray-400">当前端：{currentPlatform} · 共 {categories.length} 个分类</p>
             </div>
             <button
+              disabled={!currentWorkspace?.id}
+              title={currentWorkspace?.id ? '' : '请先创建或选择一个工作空间'}
               onClick={() => setCatEdit({ name: '', description: '', icon: '📁', color: '#eff6ff', sortOrder: 99, isActive: true })}
-              className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700"
+              className={
+                currentWorkspace?.id
+                  ? 'rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700'
+                  : 'cursor-not-allowed rounded-lg bg-gray-200 px-4 py-2 text-sm font-medium text-gray-400'
+              }
             >
               + 新增分类
             </button>
@@ -5142,6 +5324,12 @@ export default function App() {
     }
   }, [])
 
+  // 静默清理 Storage：登录/会话恢复后，后台尝试清一次回收站彻底删除产生的物理文件（限流 1 小时）
+  useEffect(() => {
+    if (!user) return
+    runQueuedStorageCleanup()
+  }, [user])
+
   // 路由守卫：未登录 → /login；已登录访问 /login → /
   useEffect(() => {
     if (!isSupabaseConfigured || !authReady) return
@@ -5207,6 +5395,18 @@ export default function App() {
         setWorkspaces(wsRows) // null=请求失败，保留旧值不覆盖；[]=真删空，同步清空
       } else {
         wsRowsCache = workspaces // 失败时用当前 state 兜底写缓存
+      }
+
+      // 工作空间列表确认已空（非请求失败）：清空本端内容并跳过资源/统计/分类/目录树查询，
+      // 不再发起 kb_stage_resources / kb_topics / kb_articles 等请求，避免读到已删除空间的孤儿数据。
+      if (wsRows && wsRows.length === 0) {
+        setUploadedForms([])
+        setOverviewStats(null)
+        setDynamicCategories([])
+        useTreeStore.getState().resetAll()
+        platformCacheRef.current.delete(platform)
+        platformCacheTSRef.current.delete(platform)
+        return
       }
 
       // 并行发起（互不依赖）：资源 / 统计 / 分类 / 目录树，一次性拿全
@@ -5345,15 +5545,29 @@ export default function App() {
     // 0) 先读用户偏好：确定本次要恢复的工作空间（拿到偏好前不渲染目录/总览，避免先闪默认端再跳回）
     let platform = currentPlatform
     try {
-      const [pref, wsList] = await withTimeout(
+      const [pref, wsResult] = await withTimeout(
         Promise.all([
           fetchUserPreference().catch(() => null),
-          fetchWorkspaces().catch(() => []),
+          fetchWorkspaces().then((rows) => ({ rows })).catch(() => ({ error: true })),
         ]),
         8000,
         '用户偏好加载',
       )
-      if (wsList.length) setWorkspaces(wsList)
+      const wsList = Array.isArray(wsResult?.rows) ? wsResult.rows : []
+      const wsLoadFailed = !!wsResult?.error
+      if (wsList.length) {
+        setWorkspaces(wsList)
+      } else if (!wsLoadFailed) {
+        // 确认账号下已无工作空间（而非网络失败）：强制清空残留本地缓存，
+        // 杜绝「上次激活端」与持久快照里已删除工作空间的幽灵状态在下次加载时复活。
+        setWorkspaces([])
+        try { localStorage.removeItem(PLATFORM_STORAGE_KEY) } catch {}
+        try {
+          Object.keys(localStorage)
+            .filter((k) => k.startsWith(`${SNAPSHOT_PREFIX}${userId}`))
+            .forEach((k) => localStorage.removeItem(k))
+        } catch {}
+      }
       let target = null
       if (pref?.active_workspace_id && wsList.some((w) => w.id === pref.active_workspace_id)) {
         target = wsList.find((w) => w.id === pref.active_workspace_id)?.platform
@@ -5379,6 +5593,10 @@ export default function App() {
     } finally {
       setIsInitialLoading(false)
     }
+    // 3) 异步清理历史遗留的「幽灵目录节点 / 幽灵正文数据 / 孤儿附件」（不影响遮罩关闭与首屏渲染；内部查询失败时自动放弃）
+    deleteOrphanTreeNodes()
+    deleteOrphanContentRows()
+    deleteOrphanStageResources()
   }
 
   // 从 Supabase 拉取所有配套资源（唯一数据源：kb_stage_resources）
@@ -5548,6 +5766,10 @@ export default function App() {
         setOverviewStats(null)
         setDynamicCategories([])
         setCurrentNodeMeta(null)
+      } else {
+        // 1b) 删除的是「非当前激活端」：只失效该端的目录树缓存，
+        //     防止 5 分钟缓存 TTL 内切回该端时从缓存读到已被物理删除的幽灵节点。
+        useTreeStore.getState().invalidateTreeCache(deletedPlatform)
       }
       // 2) 刷新工作空间列表（currentWorkspace 立即重算；侧边栏下拉同步更新）
       const rows = (await fetchWorkspaces()) || []
@@ -5559,6 +5781,10 @@ export default function App() {
       }
       // 4) 删除的是当前激活端：切回总览，切断停留在被删空间下文章/目录等子路由
       if (isCurrentDeleted) navigate('overview')
+      // 5) 清理已删除平台遗留的「幽灵目录节点」与「幽灵正文数据」
+      //    （kb_tree_nodes + kb_stage_resources / kb_topics，不碰其它正文表）
+      await deleteOrphanTreeNodes()
+      await deleteOrphanContentRows()
     } finally {
       setDeletingWorkspace(false)
     }
@@ -5793,6 +6019,12 @@ export default function App() {
           <LoadingDots />
         </div>
       )}
+
+      {/* 全局二次确认弹窗（useConfirm() 唤起，替代 window.confirm/alert） */}
+      <GlobalConfirmDialog />
+
+      {/* 全局输入弹窗（usePrompt() 唤起，替代 window.prompt） */}
+      <GlobalPromptDialog />
 
       {/* 全局 Toast（登录/注册/退出错误也走这里） */}
       {appToast && (

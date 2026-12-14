@@ -81,6 +81,17 @@ export const useTreeStore = create((set, get) => ({
     set((state) => ({ treeNodes: [...state.treeNodes, node] }))
   },
 
+  // 拖拽排序的乐观更新：顶层节点松手瞬间，本地立即按新顺序重写 sort_order，
+  // 让左侧目录与右侧「知识阶段」卡片同步秒变，无需等待网络回包。
+  applyRootSortOrder: (orderedIds) => {
+    const rankMap = new Map((orderedIds || []).map((id, i) => [id, i]))
+    set((state) => ({
+      treeNodes: state.treeNodes.map((n) =>
+        rankMap.has(n.id) ? { ...n, sort_order: rankMap.get(n.id) } : n
+      ),
+    }))
+  },
+
   // 退出登录时调用：清空所有缓存 + 重置内存状态，防止下一个登录账号看到上一个账号的残留数据
   resetAll: () => {
     loadToken++ // 使任何在途/挂起的请求 token 失效，回包直接丢弃

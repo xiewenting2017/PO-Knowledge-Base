@@ -703,7 +703,7 @@ function OverviewView({ onNavigate, formCount = 0, overviewStats = null, dynamic
   )
 }
 
-function StageView({ no, onOverview, onNavigate, extraForms = [], notify }) {
+function StageView({ no, onOverview, onNavigate, extraForms = [], notify, onTopicsChanged }) {
   const stage = stages.find((s) => s.no === no) || stages[0]
   // 从 kb_topics / kb_articles / kb_stage_resources 动态加载专题列表 & 统计数字
   const [dbTopics, setDbTopics] = useState(null) // null = 未加载，[] = 空
@@ -807,6 +807,8 @@ function StageView({ no, onOverview, onNavigate, extraForms = [], notify }) {
       setTopicModalOpen(false)
       setEditingTopicId(null)
       reloadTopics() // 操作成功后立刻刷新列表
+      reloadStats() // 专题数变化后刷新阶段统计卡
+      onTopicsChanged?.() // 刷新首页总览统计
     } catch (err) {
       notify?.(`保存失败：${err.message}`)
     } finally {
@@ -821,6 +823,8 @@ function StageView({ no, onOverview, onNavigate, extraForms = [], notify }) {
       await softDeleteTopic(topicToDelete.id)
       notify?.(`已删除「${topicToDelete.title}」`)
       reloadTopics() // 立刻刷新列表
+      reloadStats() // 专题数变化后刷新阶段统计卡
+      onTopicsChanged?.() // 刷新首页总览统计
     } catch (err) {
       notify?.(`删除失败：${err.message}`)
     } finally {
@@ -2350,7 +2354,7 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm, init
       variant: 'danger',
     })
     if (!ok) return
-    await onDeleteForm(entry.id)
+    await onDeleteForm(entry)
   }
 
   return (
@@ -2467,7 +2471,7 @@ const NODE_TOPICS_MOCK = [
   { id: 't4', title: '北极星指标体系', count: 2, status: '待补充' },
 ]
 
-function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUploaded, onResourceDeleted, onNodeMetaLoaded }) {
+function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUploaded, onResourceDeleted, onResourceCategoriesChanged, onTopicsChanged, onNodeMetaLoaded }) {
   const { currentPlatform, currentWorkspace } = usePlatform()
   const confirm = useConfirm()
   // 从 fetchTreeNodes 中找到当前节点，提取 title / no / desc
@@ -2520,6 +2524,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
     if (!currentWorkspace?.id) throw new Error('请先创建或选择一个工作空间，然后再添加分类。')
     await insertCategory({ name: trimmed, platform: currentPlatform, workspaceId: currentWorkspace.id })
     await loadResourceCategories()
+    onResourceCategoriesChanged?.()
     return trimmed
   }
 
@@ -2691,6 +2696,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
       }
       setTopicModalOpen(false)
       setEditingTopicId(null)
+      onTopicsChanged?.() // 刷新首页总览统计
     } catch (err) {
       notify?.(`保存失败：${err.message}`)
     } finally {
@@ -2704,6 +2710,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
     try {
       const result = await softDeleteTopic(topicToDelete.id)
       setTopics((prev) => prev.filter((x) => x.id !== topicToDelete.id))
+      onTopicsChanged?.() // 刷新首页总览统计
       notify?.(
         result.softDeleted
           ? `已删除「${topicToDelete.title}」（已软删除）`
@@ -2873,6 +2880,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
       // 同步通知 App：把这条记录也合并进"手边表单"的 uploadedForms
       onResourceUploaded?.({
         id: saved.id,
+        nodeId,
         title: saved.name || (saved.file_name || '').replace(/\.[^.]+$/, ''),
         category: saved.category || '其他分类',
         updated: formatDate(saved.created_at),
@@ -2924,7 +2932,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
       if (result.ok) {
         // 只有数据库操作成功，才从本地列表移除
         setUploadedResources((prev) => prev.filter((x) => x.id !== r.id))
-        onResourceDeleted?.(r.id)
+        onResourceDeleted?.({ id: r.id, nodeId })
         notify?.(`已删除：${r.name}（已移入回收站）`)
       } else {
         // 删除失败：不修改本地列表，让用户看到错误提示
@@ -3843,7 +3851,9 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
     : mode === 'forgot'
       ? !!email.trim()
       : mode === 'register'
-        ? !!(name.trim() && email.trim() && password && confirmPwd && captchaAnswer.trim())
+        ? !!(name.trim() && email.trim() && password && confirmPwd && captchaAnswer.trim()) &&
+          password === confirmPwd &&
+          parseInt(captchaAnswer, 10) === captchaA + captchaB
         : !!(email.trim() && password)
 
   const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -3909,15 +3919,15 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
       }
       setSubmitting(true)
       try {
-        const { session } = await signUpUser(email.trim(), password, name.trim())
-        if (!session) {
-          // 开启邮箱验证时，signUp 不会立即返回 session
-          setErr('验证邮件已发送，请前往邮箱点击链接激活账号')
-          setMode('login')
-          return
-        }
-        // 有 session：onAuthStateChange 会自动把 user 置为已登录并跳转
-        notify?.('验证邮件已发送，请前往邮箱点击链接激活账号')
+        await signUpUser(email.trim(), password, name.trim(), { autoLogin: false })
+        notify?.('注册成功，请登录')
+        setSuccessMsg('注册成功，请登录')
+        setName('')
+        setEmail('')
+        setPassword('')
+        setConfirmPwd('')
+        genCaptcha()
+        setMode('login')
       } catch (err) {
         setErr(err.message)
       } finally {
@@ -3953,9 +3963,9 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
 
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/40 p-6 backdrop-blur-sm">
-      <div className="flex w-full max-w-[900px] overflow-hidden rounded-2xl bg-white shadow-2xl">
-        {/* ===== 左栏：品牌展示 ===== */}
-        <div className="relative hidden w-[45%] flex-col justify-between overflow-hidden bg-gradient-to-br from-blue-50 to-indigo-50 p-10 md:flex">
+      <div className="relative flex w-full max-w-[900px]">
+        {/* ===== 左栏：品牌展示（完全不动） ===== */}
+        <div className="relative hidden w-[45%] flex-col justify-between overflow-hidden rounded-l-2xl bg-gradient-to-br from-blue-50 to-indigo-50 p-10 shadow-2xl md:flex">
           {/* 星光粒子漂浮背景（纯 CSS 装饰，不拦截交互） */}
           <div className="pointer-events-none absolute inset-0">
             {STAR_PARTICLES.map((p, i) => (
@@ -4007,8 +4017,31 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
           <div className="pointer-events-none absolute -bottom-24 -left-16 h-64 w-64 rounded-full border-[30px] border-white/50" />
         </div>
 
-        {/* ===== 右栏：表单 ===== */}
-        <div className="relative w-full p-10 md:w-[55%]">
+        {/* ===== 右栏：三层结构（渐变底 → 机器人 → 白色卡片） ===== */}
+        <div
+          className="relative w-full md:w-[55%] rounded-tr-2xl"
+          style={{ background: 'linear-gradient(to top right, #eef4ff, #ffffff)' }}
+        >
+          {/* 第二层：IP 机器人（放大 + 往左倾斜，露出挥手左手） */}
+          <div
+            className="pointer-events-none absolute -top-[140px] right-2 z-20"
+            style={{ width: '300px', transform: 'rotate(-10deg)', transformOrigin: 'right bottom' }}
+            aria-hidden="true"
+          >
+            <video
+              src="/assets/images/login-ip.webm"
+              autoPlay
+              loop
+              muted
+              playsInline
+              aria-hidden="true"
+              className="pointer-events-none h-auto object-contain"
+              style={{ width: '300px', filter: 'drop-shadow(0 8px 16px rgba(37, 99, 235, 0.1))' }}
+            />
+          </div>
+
+          {/* 第三层：白色表单卡片（顶部往下留空间给机器人探头，文字上移压缩高度） */}
+          <div className="relative z-30 mt-10 rounded-tr-2xl bg-white p-10 pt-4">
           {/* 关闭按钮（作为页面时无 onClose，即不显示） */}
           {onClose && (
             <button
@@ -4021,23 +4054,23 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
             </button>
           )}
 
-          <div className="text-xs font-semibold tracking-widest text-blue-600">
-            {mode === 'login' ? 'WELCOME BACK' : 'GET STARTED'}
+          {/* 顶部标题文字：独立 absolute 悬浮层，z-50 飘在最上层 */}
+          <div className="absolute left-12 top-6 z-50">
+            <h2 className="text-3xl font-bold text-gray-900">
+              {mode === 'forgot' ? '重置密码' : mode === 'login' ? '欢迎回来' : '创建你的账号'}
+            </h2>
+            <p className="mt-1 text-sm text-gray-400">
+              {mode === 'forgot'
+                ? '输入注册邮箱，我们会发送重置链接。'
+                : mode === 'login'
+                  ? '登录后继续使用你的产品知识空间。'
+                  : '注册后即可拥有属于自己的知识库账号。'}
+            </p>
           </div>
-          <h2 className="mt-3 text-3xl font-bold text-gray-900">
-            {mode === 'forgot' ? '重置密码' : mode === 'login' ? '欢迎回来' : '创建你的账号'}
-          </h2>
-          <p className="mt-2 text-sm text-gray-400">
-            {mode === 'forgot'
-              ? '输入注册邮箱，我们会发送重置链接。'
-              : mode === 'login'
-                ? '登录后继续使用你的产品知识空间。'
-                : '注册后即可拥有属于自己的知识库账号。'}
-          </p>
 
-          {/* 认证方式：邮箱 / 手机号 */}
+          {/* 认证方式：邮箱 / 手机号（文字抽离后下移保证不重叠） */}
           {mode !== 'forgot' && (
-            <div className="mt-6 flex items-center gap-1 rounded-xl bg-gray-100 p-1">
+            <div className="mt-[115px] flex items-center gap-1 rounded-xl bg-gray-100 p-1">
               {[
                 { key: 'email', label: '邮箱' },
                 { key: 'phone', label: '手机号' },
@@ -4077,7 +4110,7 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
           )}
 
           {/* 表单 */}
-          <div className="mt-6 space-y-5">
+          <div className={`mt-6 ${mode === 'register' ? 'space-y-4' : 'space-y-5'}`}>
             {authChannel === 'phone' ? (
               <>
                 <div>
@@ -4171,8 +4204,11 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
                   value={confirmPwd}
                   onChange={(e) => setConfirmPwd(e.target.value)}
                   placeholder="再次输入密码"
-                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                  className={`mt-2 w-full rounded-xl border bg-white px-4 py-3 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 ${password && confirmPwd && password !== confirmPwd ? 'border-red-400' : 'border-gray-200'}`}
                 />
+                {password && confirmPwd && password !== confirmPwd && (
+                  <p className="mt-1 text-xs text-red-500">两次输入的密码不一致</p>
+                )}
               </div>
             )}
             {mode === 'register' && (
@@ -4184,9 +4220,9 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
                     onChange={(e) => setCaptchaAnswer(e.target.value)}
                     placeholder="计算结果"
                     inputMode="numeric"
-                    className="min-w-0 flex-1 rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                    className={`min-w-0 flex-1 rounded-xl border bg-white px-4 py-3 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 ${captchaAnswer.trim() && parseInt(captchaAnswer, 10) !== captchaA + captchaB ? 'border-red-400' : 'border-gray-200'}`}
                   />
-                  <div className="flex shrink-0 items-center rounded-xl border border-gray-200 bg-gray-50 px-3 py-3 text-sm font-semibold text-gray-700">
+                  <div className="flex h-11 shrink-0 items-center rounded-xl border border-gray-100 bg-gray-50 px-3 text-sm font-semibold text-gray-700">
                     {captchaA} + {captchaB} = ?
                   </div>
                   <button
@@ -4197,6 +4233,9 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
                     换一题
                   </button>
                 </div>
+                {captchaAnswer.trim() && parseInt(captchaAnswer, 10) !== captchaA + captchaB && (
+                  <p className="mt-1 text-xs text-red-500">验证码错误，请重新计算</p>
+                )}
               </div>
             )}
 
@@ -4247,6 +4286,7 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
                 </button>
               </p>
             )}
+          </div>
           </div>
         </div>
       </div>
@@ -5427,6 +5467,7 @@ export default function App() {
         .filter((r) => r.name || r.file_name)
         .map((r) => ({
           id: r.id,
+          nodeId: r.stage_no,
           title: r.name || (r.file_name || '').replace(/\.[^.]+$/, ''),
           category: r.category || '其他分类',
           updated: formatDate(r.created_at),
@@ -5609,6 +5650,7 @@ export default function App() {
         .filter((r) => r.name || r.file_name)
         .map((r) => ({
           id: r.id,
+          nodeId: r.stage_no,
           title: r.name || (r.file_name || '').replace(/\.[^.]+$/, ''),
           category: r.category || '其他分类',
           updated: formatDate(r.created_at),
@@ -5856,8 +5898,22 @@ export default function App() {
           onOverview={goOverview}
           onNavigate={navigate}
           notify={setAppToast}
-          onResourceUploaded={(entry) => setUploadedForms((prev) => [entry, ...prev])}
-          onResourceDeleted={(id) => setUploadedForms((prev) => prev.filter((f) => f.id !== id))}
+          onResourceUploaded={(entry) => {
+            setUploadedForms((prev) => [entry, ...prev])
+            if (entry.nodeId) {
+              useTreeStore.getState().updateNodeBadge(entry.nodeId, { resourceCount: 1 })
+              useTreeStore.getState().invalidateTreeCache(currentPlatform)
+            }
+          }}
+          onResourceDeleted={({ id, nodeId }) => {
+            setUploadedForms((prev) => prev.filter((f) => f.id !== id))
+            if (nodeId) {
+              useTreeStore.getState().updateNodeBadge(nodeId, { resourceCount: -1 })
+              useTreeStore.getState().invalidateTreeCache(currentPlatform)
+            }
+          }}
+          onResourceCategoriesChanged={refreshOverviewStatsSilent}
+          onTopicsChanged={refreshOverviewStatsSilent}
           onNodeMetaLoaded={setCurrentNodeMeta}
         />
       )
@@ -5870,13 +5926,17 @@ export default function App() {
           extraForms={uploadedForms}
           initialCategory={formsCategory}
           dynamicCats={dynamicCategories}
-          onDeleteForm={async (id) => {
+          onDeleteForm={async (entry) => {
             try {
               // 软删除：只改 DB 标记，不删 Storage 文件，文件可在回收站恢复
-              const result = await softDeleteStageResource(id)
+              const result = await softDeleteStageResource(entry.id)
               if (result.ok) {
                 // 只有数据库操作成功，才从本地列表移除
-                setUploadedForms((prev) => prev.filter((f) => f.id !== id))
+                setUploadedForms((prev) => prev.filter((f) => f.id !== entry.id))
+                if (entry.nodeId) {
+                  useTreeStore.getState().updateNodeBadge(entry.nodeId, { resourceCount: -1 })
+                  useTreeStore.getState().invalidateTreeCache(currentPlatform)
+                }
                 setAppToast('已移入回收站（可在回收站恢复）')
               } else {
                 // 删除失败：不修改本地列表，让用户看到错误提示
@@ -5917,6 +5977,7 @@ export default function App() {
           onNavigate={navigate}
           extraForms={uploadedForms}
           notify={setAppToast}
+          onTopicsChanged={refreshOverviewStatsSilent}
         />
       )
     if (view.startsWith('topic:')) {

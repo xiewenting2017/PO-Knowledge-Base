@@ -92,6 +92,24 @@ export const useTreeStore = create((set, get) => ({
     }))
   },
 
+  // 乐观更新单个节点的角标计数（上传/删除配套资源后立即调用，避免等到切换端或 F5 才刷新）。
+  // delta 形如 { resourceCount: 1 } 或 { resourceCount: -1 }，内部夹取为非负。
+  updateNodeBadge: (nodeId, delta = {}) => {
+    if (!nodeId) return
+    set((state) => {
+      const cur = state.badgesMap[nodeId] || { articleCount: 0, resourceCount: 0 }
+      return {
+        badgesMap: {
+          ...state.badgesMap,
+          [nodeId]: {
+            articleCount: Math.max(0, (cur.articleCount || 0) + (delta.articleCount || 0)),
+            resourceCount: Math.max(0, (cur.resourceCount || 0) + (delta.resourceCount || 0)),
+          },
+        },
+      }
+    })
+  },
+
   // 退出登录时调用：清空所有缓存 + 重置内存状态，防止下一个登录账号看到上一个账号的残留数据
   resetAll: () => {
     loadToken++ // 使任何在途/挂起的请求 token 失效，回包直接丢弃

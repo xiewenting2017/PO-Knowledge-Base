@@ -45,3 +45,20 @@ coverage/
 .screenshots/
 *.zip
 update-auth.js
+
+# Local SQLite database (never commit)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data/
+database/
+
+# Local uploads / file storage (never commit)
+local-uploads/
+uploads/
+public/assets/storage/
+
+# Source video assets (only the compiled .webm is committed)
+public/assets/images/*.mov

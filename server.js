@@ -3,6 +3,22 @@ import multer from 'multer'
 import path from 'path'
 import fs from 'fs'
 import { fileURLToPath } from 'url'
+import {
+  dbSelect,
+  dbInsert,
+  dbUpdate,
+  dbDelete,
+  dbUpsert,
+  authSignUp,
+  authSignIn,
+  authSignOut,
+  authGetUser,
+  authUpdateUser,
+  authResetPassword,
+  storageSave,
+  storageRemove,
+  BUCKET_DIR,
+} from './server/local-db.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -95,15 +111,162 @@ function writeMeta(meta) {
 // 允许前端跨域（Vite dev server 跑在 5173）
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*')
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
   if (req.method === 'OPTIONS') return res.sendStatus(204)
   next()
 })
 
-app.use(express.json())
+app.use(express.json({ limit: '20mb' }))
 app.use('/assets/templates', express.static(TEMPLATES_DIR))
 app.use('/assets/images', express.static(IMAGES_DIR))
+// 本地存储（替代 Supabase Storage）：/storage/attachments/<objectPath>
+app.use('/storage/attachments', express.static(BUCKET_DIR))
+
+// ============================================================
+// 本地 SQLite 数据 API（替代 Supabase PostgREST）
+// ============================================================
+
+// 通用查询：POST /api/db/:table/query
+app.post('/api/db/:table/query', (req, res) => {
+  try {
+    const result = dbSelect(req.params.table, req.body || {})
+    res.json(result)
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// 插入：POST /api/db/:table/insert  body: { rows: {...} | [...] }
+app.post('/api/db/:table/insert', (req, res) => {
+  try {
+    const rows = dbInsert(req.params.table, req.body?.rows ?? req.body)
+    res.json({ rows })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// 更新：POST /api/db/:table/update  body: { values, filters, or }
+app.post('/api/db/:table/update', (req, res) => {
+  try {
+    const rows = dbUpdate(req.params.table, req.body?.values || {}, req.body?.filters || [], req.body?.or || null)
+    res.json({ rows })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// 删除：POST /api/db/:table/delete  body: { filters, or }
+app.post('/api/db/:table/delete', (req, res) => {
+  try {
+    const rows = dbDelete(req.params.table, req.body?.filters || [], req.body?.or || null)
+    res.json({ rows })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// upsert：POST /api/db/:table/upsert  body: { rows, onConflict }
+app.post('/api/db/:table/upsert', (req, res) => {
+  try {
+    const rows = dbUpsert(req.params.table, req.body?.rows ?? req.body, req.body?.onConflict || 'id')
+    res.json({ rows })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// ============================================================
+// 本地认证 API（替代 Supabase Auth）
+// ============================================================
+
+function bearerToken(req) {
+  const h = req.headers.authorization || ''
+  return h.startsWith('Bearer ') ? h.slice(7).trim() : ''
+}
+
+app.post('/api/auth/signup', (req, res) => {
+  try {
+    const { email, password, name } = req.body || {}
+    res.json(authSignUp(email, password, name))
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+app.post('/api/auth/signin', (req, res) => {
+  try {
+    const { email, password } = req.body || {}
+    res.json(authSignIn(email, password))
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+app.post('/api/auth/signout', (req, res) => {
+  try {
+    res.json(authSignOut(bearerToken(req)))
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+app.get('/api/auth/user', (req, res) => {
+  try {
+    res.json({ user: authGetUser(bearerToken(req)) })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+app.post('/api/auth/update', (req, res) => {
+  try {
+    res.json({ user: authUpdateUser(bearerToken(req), req.body || {}) })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+app.post('/api/auth/reset-password', (req, res) => {
+  try {
+    res.json(authResetPassword(req.body?.email))
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// ============================================================
+// 本地文件存储 API（替代 Supabase Storage）
+// ============================================================
+
+const storageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024 }, // 50MB
+})
+
+// 上传：POST /api/storage/upload  multipart: file + objectPath
+app.post('/api/storage/upload', storageUpload.single('file'), (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: '未收到文件' })
+    const objectPath = req.body?.objectPath || req.file.originalname
+    const saved = storageSave(objectPath, req.file.buffer)
+    res.json(saved)
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// 删除：POST /api/storage/remove  body: { paths: [...] }
+app.post('/api/storage/remove', (req, res) => {
+  try {
+    const paths = Array.isArray(req.body?.paths) ? req.body.paths : [req.body?.path].filter(Boolean)
+    const results = paths.map((p) => ({ path: p, ...storageRemove(p) }))
+    res.json({ ok: results.every((r) => r.ok), results })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
 
 // 列出已有模板文件（含每个文件的所属分类元信息）
 app.get('/api/templates', (req, res) => {

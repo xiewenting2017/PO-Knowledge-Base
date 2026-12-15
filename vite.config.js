@@ -7,6 +7,7 @@ export default defineConfig({
     proxy: {
       '/api': 'http://localhost:8787',
       '/assets/templates': 'http://localhost:8787',
+      '/storage': 'http://localhost:8787',
     },
   },
 })

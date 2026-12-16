@@ -101,6 +101,7 @@ const PlatformContext = createContext({
   setCurrentPlatform: () => {},
   workspaces: [], // kb_workspaces 表的工作空间列表（动态）
   currentWorkspace: null, // 当前激活的工作空间对象（workspaces 中匹配 currentPlatform 的那条）
+  createWorkspace: async () => null, // 新建工作空间（无空间时侧边栏「新增知识库」会引导到此）
 })
 export const usePlatform = () => useContext(PlatformContext)
 
@@ -150,20 +151,27 @@ function writeSnapshot(userId, platform, data) {
 }
 
 // 把数据库统计出的 categoryCounts 转成「手边表单」分类卡片数组
-// 仅按 kb_categories 动态分类列表生成；无分类时留空，
-// 不再回退到 B端写死默认分类（避免尚无任何目录/资源时凭空出现默认表单类型）
+// 以「实际有资源的分类」为准生成卡片：有资源但尚未配置到 kb_categories 时，
+// 用其分类名（含 category 为空时归入的「其他分类」）兜底展示，避免附件被右侧面板丢弃；
+// 同时保留动态分类配置（含 0 计数的空分类）作为入口。
 function buildCategoryCards(categoryCounts, dynamicCats) {
   const cc = categoryCounts || {}
-  const cats = (dynamicCats && dynamicCats.length > 0)
-    ? dynamicCats.map((c) => ({ label: c.name, desc: c.description, color: c.color }))
-    : []
-  const cards = cats.map((c, i) => ({
-    label: c.label || c.name,
-    count: cc[c.label || c.name] || 0,
-    desc: CATEGORY_DESC[c.label || c.name] || c.desc || '上传的配套资源',
-    accent: CATEGORY_ACCENT[c.label || c.name] || CATEGORY_PALETTE[i % CATEGORY_PALETTE.length],
-  }))
-  return cards
+  const catMeta = {}
+  ;(dynamicCats || []).forEach((c) => { if (c?.name) catMeta[c.name] = c })
+
+  const orderedKeys = []
+  Object.keys(cc).forEach((key) => { if (key && (cc[key] || 0) > 0 && !orderedKeys.includes(key)) orderedKeys.push(key) })
+  ;(dynamicCats || []).forEach((c) => { if (c?.name && !orderedKeys.includes(c.name)) orderedKeys.push(c.name) })
+
+  return orderedKeys.map((key, i) => {
+    const meta = catMeta[key]
+    return {
+      label: key,
+      count: cc[key] || 0,
+      desc: CATEGORY_DESC[key] || meta?.description || '上传的配套资源',
+      accent: CATEGORY_ACCENT[key] || CATEGORY_PALETTE[i % CATEGORY_PALETTE.length],
+    }
+  })
 }
 
 // 根据文件名推导 fileType（支持 docx/xlsx/md，其余返回 null）
@@ -3840,9 +3848,52 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
   const [submitting, setSubmitting] = useState(false)
   const [errorMsg, setErrorMsg] = useState('')
 
+  // 打字机效果（仅登录态标题触发一次；从注册切回登录时重放）
+  const LOGIN_TITLE_FULL = '嗨！我是小知，欢迎回来'
+  const LOGIN_SUB_FULL = '登录后继续使用你的产品知识空间！'
+  const [typedTitle, setTypedTitle] = useState('')
+  const [typedSub, setTypedSub] = useState('')
+  const [cursorOn, setCursorOn] = useState(false)
+  const [bubbleOp, setBubbleOp] = useState(0) // 0 隐藏 / 1 显示，配合 opacity 过渡淡入淡出
+
   const setErr = (msg) => {
     setErrorMsg(msg)
     notify?.(msg)
+  }
+
+  // 打字机动效：仅在登录态触发一次（首次加载 + 从注册刷回登录）
+  useEffect(() => {
+    if (mode !== 'login') return
+
+    setTypedTitle('')
+    setTypedSub('')
+    setCursorOn(true)
+    setBubbleOp(1)
+
+    const timers = []
+    const titleEnd = LOGIN_TITLE_FULL.length * 100
+    const subStart = titleEnd + 400
+    const subEnd = subStart + LOGIN_SUB_FULL.length * 100
+
+    for (let i = 0; i < LOGIN_TITLE_FULL.length; i++) {
+      timers.push(setTimeout(() => setTypedTitle(LOGIN_TITLE_FULL.slice(0, i + 1)), i * 100))
+    }
+    for (let i = 0; i < LOGIN_SUB_FULL.length; i++) {
+      timers.push(setTimeout(() => setTypedSub(LOGIN_SUB_FULL.slice(0, i + 1)), subStart + i * 100))
+    }
+    // 打完：光标渐隐；气泡再迟 2s 淡出
+    timers.push(setTimeout(() => setCursorOn(false), subEnd + 600))
+    timers.push(setTimeout(() => setBubbleOp(0), subEnd + 2000))
+
+    return () => timers.forEach((t) => clearTimeout(t))
+  }, [mode])
+
+  // 用户开始聚焦任意输入框：立即展示全部文字并停止动画
+  const skipTyping = () => {
+    setTypedTitle(LOGIN_TITLE_FULL)
+    setTypedSub(LOGIN_SUB_FULL)
+    setCursorOn(false)
+    setBubbleOp(0)
   }
 
   // 表单是否填写完整（仅控制按钮 UI 态，不参与任何 Auth 验证逻辑）
@@ -4034,10 +4085,20 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
               loop
               muted
               playsInline
+              disablePictureInPicture
               aria-hidden="true"
               className="pointer-events-none h-auto object-contain"
               style={{ width: '300px', filter: 'drop-shadow(0 8px 16px rgba(37, 99, 235, 0.1))' }}
             />
+            {/* 打字机对话气泡：机器人"说话"声波，打完后 2s 淡出 */}
+            <div
+              className="absolute -left-3 top-5 flex items-center gap-1.5 rounded-2xl rounded-bl-sm bg-white/95 px-3 py-2 shadow-md ring-1 ring-blue-100"
+              style={{ opacity: bubbleOp, transition: 'opacity 700ms ease' }}
+            >
+              <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-blue-500" />
+              <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-blue-500" style={{ animationDelay: '0.15s' }} />
+              <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-blue-500" style={{ animationDelay: '0.3s' }} />
+            </div>
           </div>
 
           {/* 第三层：白色表单卡片（顶部往下留空间给机器人探头，文字上移压缩高度） */}
@@ -4056,14 +4117,24 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
 
           {/* 顶部标题文字：独立 absolute 悬浮层，z-50 飘在最上层 */}
           <div className="absolute left-12 top-6 z-50">
-            <h2 className="text-3xl font-bold text-gray-900">
-              {mode === 'forgot' ? '重置密码' : mode === 'login' ? '欢迎回来' : '创建你的账号'}
+            <h2 className="whitespace-nowrap text-3xl font-bold text-gray-900">
+              {mode === 'forgot' ? '重置密码' : mode === 'login' ? (
+                <>
+                  {typedTitle}
+                  {cursorOn && !typedSub && <span className="kb-typing-cursor ml-0.5 font-normal text-blue-500">|</span>}
+                </>
+              ) : '创建你的账号'}
             </h2>
-            <p className="mt-1 text-sm text-gray-400">
+            <p className="mt-3 text-sm leading-relaxed text-gray-400">
               {mode === 'forgot'
                 ? '输入注册邮箱，我们会发送重置链接。'
                 : mode === 'login'
-                  ? '登录后继续使用你的产品知识空间。'
+                  ? (
+                    <>
+                      {typedSub}
+                      {cursorOn && typedSub && <span className="kb-typing-cursor font-normal text-blue-400">|</span>}
+                    </>
+                  )
                   : '注册后即可拥有属于自己的知识库账号。'}
             </p>
           </div>
@@ -4161,6 +4232,7 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
+                onFocus={skipTyping}
                 placeholder="请输入邮箱地址"
                 className={`mt-2 w-full rounded-xl border bg-white px-4 py-3 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 ${errorMsg || emailErr ? 'border-red-400 animate-[kb-shake_0.3s_ease-in-out]' : 'border-gray-200'}`}
               />
@@ -4174,6 +4246,7 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
                   type={showPwd ? 'text' : 'password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
+                  onFocus={skipTyping}
                   placeholder={mode === 'login' ? '请输入密码' : '至少 6 个字符'}
                   className={`w-full rounded-xl border bg-white px-4 py-3 pr-14 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 ${errorMsg ? 'border-red-400 animate-[kb-shake_0.3s_ease-in-out]' : 'border-gray-200'}`}
                 />
@@ -5204,6 +5277,621 @@ function TopbarActions({ onNavigate, user }) {
   )
 }
 
+// ============ 右下角 AI 助手对话面板（纯 UI 交互 + 状态切换，暂不接真实 AI） ============
+// 对话面板左上角的小头像：使用静态头部特写 PNG（透明底），避免小尺寸下视频边缘发虚/卡顿
+function AIRobotAvatar({ size = 'md' }) {
+  return (
+    <div className={`relative shrink-0 overflow-hidden rounded-full bg-blue-50 ${
+      size === 'sm' ? 'h-9 w-9' : 'h-11 w-11'
+    }`}>
+      <img
+        src="/assets/images/ai-avatar-head.png"
+        alt="小知"
+        className="h-full w-full object-cover"
+        style={{ transform: 'scale(1.2)', transformOrigin: '50% 42%' }}
+      />
+    </div>
+  )
+}
+
+function AIChatWidget({ forms = [] }) {
+  const { currentPlatform, currentWorkspace, workspaces } = usePlatform()
+  const treeNodes = useTreeStore((s) => s.treeNodes)
+  const [open, setOpen] = useState(false)
+  const [messages, setMessages] = useState([])
+  const [input, setInput] = useState('')
+  const [robotState, setRobotState] = useState('idle') // 'idle' 待机 / 'thinking' 思考 / 'answered' 回复完成
+  // 趴框视频：按 robotState 切换动画；thinking/answered 素材若尚未加载成功，自动回退，避免机器人消失或黑屏
+  const PERCH_VIDEO = {
+    idle: '/assets/images/ai-perch.webm',
+    thinking: '/assets/images/ai-thinking.webm',
+    answered: '/assets/images/ai-answered.webm', // 预留路径：补上文件后无需改逻辑即可生效
+  }
+  const perchVideoRef = useRef(null)
+  const [perchFailed, setPerchFailed] = useState(false) // 连待机视频都加载失败时，退回静态图
+  const [brokenSources, setBrokenSources] = useState([]) // 已确认加载失败、需要跳过的视频源
+  const idleOnceRef = useRef(false) // 待机动画 hover 一次后「单次完整播放」进行中标记
+  const desiredSrc = PERCH_VIDEO[robotState] || PERCH_VIDEO.idle
+  // answered 素材缺失：检索完成后不再停留在「检索动画」的冻结帧，而是回到待机姿态静止不动；
+  // thinking 状态始终渲染 thinking 动画，不会被 brokenSources 里的陈旧标记误降级成待机。
+  const answeredFallback = desiredSrc === PERCH_VIDEO.answered && brokenSources.includes(PERCH_VIDEO.answered)
+  let fallbackSrc = desiredSrc
+  if (answeredFallback) fallbackSrc = PERCH_VIDEO.idle
+  const perchSrc = fallbackSrc
+  const shouldFreeze = answeredFallback
+  // 检索中（thinking / answered 有素材时）循环播放；待机默认停在首帧，hover 一次触发单次播放
+  const perchShouldPlay = robotState === 'thinking' || (robotState === 'answered' && !answeredFallback)
+
+  useEffect(() => {
+    const v = perchVideoRef.current
+    if (!v) return
+
+    if (shouldFreeze) {
+      // answered 素材缺失：直接回到待机姿态（ai-perch）并静止停在尾帧，
+      // 不停留在检索动画的中间帧，也不回首帧。等元数据就绪后一次性落帧。
+      idleOnceRef.current = false
+      v.loop = false
+      v.pause()
+      const seekToTail = () => {
+        try {
+          const d = v.duration
+          if (d && Number.isFinite(d)) v.currentTime = Math.max(0, d - 0.04)
+        } catch {}
+      }
+      if (v.readyState >= 1) seekToTail()
+      else v.addEventListener('loadedmetadata', seekToTail, { once: true })
+      return
+    }
+
+    if (perchShouldPlay) {
+      // thinking / answered：循环播放
+      idleOnceRef.current = false
+      v.loop = true
+      v.play().catch(() => {})
+    } else {
+      // 待机：默认停在趴框首帧；若正在「单次待机播放」则不打断，让其自然播完回到趴框
+      v.loop = false
+      if (!idleOnceRef.current) {
+        v.pause()
+        try { if (v.currentTime > 0) v.currentTime = 0 } catch {}
+      }
+    }
+  }, [perchShouldPlay, perchSrc, shouldFreeze, open])
+
+  // 前置探测 answered 素材是否就绪：idle 阶段即确认并预标记「缺失」，
+  // 避免「thinking → answered」切换瞬间才 404 再回退，引发视频重建/闪烁卡顿。
+  useEffect(() => {
+    let cancelled = false
+    const markAnsweredBroken = () => {
+      setBrokenSources((prev) => (prev.includes(PERCH_VIDEO.answered) ? prev : [...prev, PERCH_VIDEO.answered]))
+    }
+    fetch(PERCH_VIDEO.answered, { method: 'HEAD' })
+      .then((r) => { if (!cancelled && !r.ok) markAnsweredBroken() })
+      .catch(() => { if (!cancelled) markAnsweredBroken() })
+    return () => { cancelled = true }
+  }, [])
+
+  // hover 一次：触发待机动画完整播放一遍（不循环），播完经 onEnded 自然回到趴框首帧
+  const handlePerchEnter = () => {
+    if (robotState === 'idle' && perchSrc === PERCH_VIDEO.idle && !perchFailed) {
+      idleOnceRef.current = true
+      const v = perchVideoRef.current
+      if (v) {
+        v.loop = false
+        try { v.currentTime = 0 } catch {}
+        v.play().catch(() => {})
+      }
+    }
+  }
+  const listRef = useRef(null)
+  // 右下角机器人：可拖拽悬浮定位
+  const robotRef = useRef(null)
+  const dragRef = useRef({ active: false, startX: 0, startY: 0, startLeft: 0, startTop: 0, moved: false })
+  const [robotPos, setRobotPos] = useState(null) // null = 默认右下角；刷新后始终归位，不读上次拖动位置
+  const [dragging, setDragging] = useState(false)
+  const [robotHovered, setRobotHovered] = useState(false)
+
+  // 限制机器人不能拖出可视区域
+  const clampRobotPos = (left, top) => {
+    const el = robotRef.current
+    const w = el ? el.offsetWidth : 160
+    const h = el ? el.offsetHeight : 160
+    const maxLeft = Math.max(0, window.innerWidth - w)
+    const maxTop = Math.max(0, window.innerHeight - h)
+    return { left: Math.min(Math.max(0, left), maxLeft), top: Math.min(Math.max(0, top), maxTop) }
+  }
+
+  const handleDragStart = (e) => {
+    const el = robotRef.current
+    const rect = el ? el.getBoundingClientRect() : null
+    dragRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      startLeft: rect ? rect.left : (robotPos?.x ?? window.innerWidth - 184),
+      startTop: rect ? rect.top : (robotPos?.y ?? window.innerHeight - 184),
+      moved: false,
+    }
+    setDragging(true)
+    e.preventDefault()
+  }
+
+  const handleDragMove = (e) => {
+    const d = dragRef.current
+    if (!d.active) return
+    const dx = e.clientX - d.startX
+    const dy = e.clientY - d.startY
+    if (Math.abs(dx) + Math.abs(dy) > 5) d.moved = true
+    const { left, top } = clampRobotPos(d.startLeft + dx, d.startTop + dy)
+    setRobotPos({ x: left, y: top })
+  }
+
+  const handleDragEnd = () => {
+    const d = dragRef.current
+    if (!d.active) return
+    d.active = false
+    setDragging(false)
+
+    if (!d.moved) {
+      // 移动距离 < 5px，判定为点击 → 打开对话面板
+      setOpen(true)
+      setRobotState('idle')
+      return
+    }
+    const el = robotRef.current
+    const rect = el ? el.getBoundingClientRect() : null
+    const { left, top } = clampRobotPos(rect ? rect.left : d.startLeft, rect ? rect.top : d.startTop)
+    setRobotPos({ x: left, y: top })
+    // 不再写 localStorage：刷新后自动归位右下角
+  }
+
+  useEffect(() => {
+    const onMove = (e) => handleDragMove(e)
+    const onUp = () => handleDragEnd()
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    return () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // 新消息或打开面板时，滚动到底部
+  useEffect(() => {
+    if (open && listRef.current) {
+      listRef.current.scrollTop = listRef.current.scrollHeight
+    }
+  }, [messages, open])
+
+  // 依据扁平 treeNodes 构建目录层级（与左侧侧边栏一致：parent_id 挂载 + sort_order 升序）
+  const buildTreeForChat = (nodes) => {
+    const map = new Map()
+    nodes.forEach((n) => map.set(n.id, { ...n, children: [] }))
+    const roots = []
+    map.forEach((node) => {
+      if (node.parent_id && map.has(node.parent_id)) {
+        map.get(node.parent_id).children.push(node)
+      } else {
+        roots.push(node)
+      }
+    })
+    return roots.sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
+  }
+
+  // 基于当前工作空间真实数据生成快捷问题回复
+  const buildQuickAnswer = (key) => {
+    const wsName = currentWorkspace?.name || currentPlatform
+    if (key === 'next') {
+      if (workspaces.length === 0) {
+        return '你还没有创建工作空间。建议先到首页点击「开始创建空间」，创建后再来建立知识库目录。'
+      }
+      const dirs = buildTreeForChat(treeNodes)
+      if (dirs.length === 0) {
+        return `你已经创建了工作空间「${wsName}」，但还没有知识库目录。建议去左侧「新增知识库」建立第一层目录。`
+      }
+      return `工作空间「${wsName}」已有 ${dirs.length} 个一级目录。接下来可以：\n1. 点「查看知识库目录」浏览现有目录；\n2. 在左侧「新增知识库」继续完善结构；\n3. 上传手边表单到对应目录。`
+    }
+    if (key === 'tree') {
+      const dirs = buildTreeForChat(treeNodes)
+      if (dirs.length === 0) {
+        return '当前工作空间还没有知识库目录，先去左侧「新增知识库」创建吧。'
+      }
+      const lines = []
+      const walk = (nodes, depth) => {
+        nodes.forEach((n) => {
+          lines.push('  '.repeat(depth) + '· ' + (n.name || '未命名'))
+          walk(n.children || [], depth + 1)
+        })
+      }
+      walk(dirs, 0)
+      return `当前工作空间「${wsName}」的知识库目录如下：\n${lines.join('\n')}`
+    }
+    if (key === 'forms') {
+      if (!forms || forms.length === 0) {
+        return '当前工作空间还没有上传手边表单。可以选一个目录，把常用表单文件上传进来。'
+      }
+      const byCat = {}
+      forms.forEach((f) => {
+        const c = f.category || '其他分类'
+        byCat[c] = (byCat[c] || 0) + 1
+      })
+      const lines = Object.keys(byCat).map((c) => `${c}：${byCat[c]} 个`)
+      return `当前工作空间共有 ${forms.length} 个手边表单：\n${lines.join('\n')}`
+    }
+    return ''
+  }
+
+  // 新建对话：清空聊天记录，回到欢迎卡片 / 快捷问题状态
+  const clearChat = () => {
+    setMessages([])
+    setInput('')
+    setRobotState('idle')
+  }
+
+  // 思考态由「实际请求 + 最低展示时长」共同决定：thinking 视频是循环素材，不写死素材时长
+  // 本地查询通常瞬间返回（实测 ~75ms），若最低展示太短，思考动画一闪而过、肉眼无法分辨「检索中」，
+  // 因此这里给到一个明显可感知的窗口（约 3.5s，覆盖思考动画约 1 个完整循环）。
+  const MIN_THINKING_MS = 3500
+  const AI_REQUEST_TIMEOUT_MS = 15000
+
+  // 「思考 → 回答」状态机：
+  // 1) 先进入 thinking 并渲染加载占位；2) 并行等待「查询结果（带 15s 超时）+ 最短展示时长」；
+  // 3) 只有两者都完成后才切 answered；4) 约 2.5s 后回 idle；超时/异常则给出兜底并恢复输入。
+  const runThinkingFlow = (buildAnswer) => {
+    setRobotState('thinking')
+    const queryPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('AI 检索超时')), AI_REQUEST_TIMEOUT_MS)
+      Promise.resolve()
+        .then(() => buildAnswer())
+        .then((answer) => { clearTimeout(timer); resolve(answer) })
+        .catch((err) => { clearTimeout(timer); reject(err) })
+    })
+    const minDelay = new Promise((resolve) => setTimeout(resolve, MIN_THINKING_MS))
+    Promise.all([queryPromise, minDelay])
+      .then(([answer]) => {
+        setMessages((prev) => [...prev, { role: 'ai', content: answer }])
+        setRobotState('answered')
+        setTimeout(() => setRobotState((prev) => (prev === 'answered' ? 'idle' : prev)), 2500)
+      })
+      .catch(() => {
+        // 查询异常或超时：给出兜底提示并恢复输入（回 idle，解除输入框/快捷按钮禁用）
+        setMessages((prev) => [...prev, { role: 'ai', content: '抱歉，检索暂时不可用或超时，请稍后再试。' }])
+        setRobotState('idle')
+      })
+  }
+
+  const handleQuickQuestion = (key, text) => {
+    if (robotState === 'thinking') return
+    setMessages((prev) => [...prev, { role: 'user', content: text }])
+    runThinkingFlow(() => buildQuickAnswer(key))
+  }
+
+  const sendMessage = () => {
+    const text = input.trim()
+    if (!text || robotState === 'thinking') return
+    setMessages((prev) => [...prev, { role: 'user', content: text }])
+    setInput('')
+    // 自由输入暂用模拟回复占位（后续再接真实 RAG）
+    runThinkingFlow(() => '（小知思考中）这是模拟回复，后续将接入知识库检索能力。你可以先点上方快捷问题，我会基于当前工作空间真实数据回答。')
+  }
+
+  const handleKeyDown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      sendMessage()
+    }
+  }
+
+  // ===== 临时测试模式（仅用于诊断思考动画，不影响正式逻辑）=====
+  // 控制台调用：window.__testRobotState('thinking')
+  useEffect(() => {
+    const testRobotState = (state) => {
+      if (state !== 'thinking') {
+        console.warn('[AI测试] __testRobotState 目前仅支持 "thinking"，收到：', state)
+        return
+      }
+      const log = (tag) => {
+        const v = perchVideoRef.current
+        console.log('[AI测试]', tag, {
+          src: v?.src || '',
+          paused: v?.paused,
+          currentTime: v?.currentTime != null ? Number(v.currentTime).toFixed(2) : null,
+          duration: v?.duration != null ? Number(v.duration).toFixed(2) : null,
+          readyState: v?.readyState,
+          networkState: v?.networkState,
+          error: v?.error ? { code: v.error.code, message: v.error.message } : null,
+        })
+      }
+
+      console.log('[AI测试] 先探测 ai-thinking.webm 是否存在')
+      fetch('/assets/images/ai-thinking.webm', { method: 'HEAD' })
+        .then((r) => console.log('[AI测试] ai-thinking.webm →', r.status, r.ok ? '存在(OK)' : '不存在(NOT FOUND)'))
+        .catch((e) => console.error('[AI测试] ai-thinking.webm 探测失败：', e))
+
+      console.log('[AI测试] 强制进入 thinking，持续 3s（随后 answered 2s，再回 idle）')
+      setRobotState('thinking')
+
+      setTimeout(() => {
+        const v = perchVideoRef.current
+        log('thinking 初始检查（期望 src=/assets/images/ai-thinking.webm）')
+        if (v?.error) {
+          console.error('[AI测试] ai-thinking.webm 加载失败，当前 src =', v?.src || '(空)')
+        } else {
+          console.log('[AI测试] ai-thinking.webm 加载正常')
+        }
+      }, 800)
+
+      setTimeout(() => log('thinking 中期检查（约6s：一个完整循环后仍应循环播放）'), 6000)
+
+      setTimeout(() => {
+        console.log('[AI测试] 6.5s 到，切到 answered')
+        setRobotState('answered')
+        setTimeout(() => {
+          console.log('[AI测试] answered 2s 到，切回 idle/perch')
+          setRobotState('idle')
+          setTimeout(() => log('恢复 idle 后检查（期望切回 ai-perch.webm）'), 300)
+        }, 2000)
+      }, 6500)
+    }
+
+    window.__testRobotState = testRobotState
+    return () => {
+      if (window.__testRobotState === testRobotState) delete window.__testRobotState
+    }
+  }, [setRobotState])
+
+  const quickQuestions = [
+    {
+      key: 'next',
+      text: '下一步怎么做？',
+      icon: (
+        <svg className="h-[18px] w-[18px] shrink-0 text-blue-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+          <circle cx="12" cy="12" r="10" />
+          <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" />
+        </svg>
+      ),
+    },
+    {
+      key: 'tree',
+      text: '查看知识库目录',
+      icon: (
+        <svg className="h-[18px] w-[18px] shrink-0 text-blue-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+        </svg>
+      ),
+    },
+    {
+      key: 'forms',
+      text: '手边表单有哪些？',
+      icon: (
+        <svg className="h-[18px] w-[18px] shrink-0 text-blue-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+          <polyline points="14 2 14 8 20 8" />
+          <line x1="16" y1="13" x2="8" y2="13" />
+          <line x1="16" y1="17" x2="8" y2="17" />
+        </svg>
+      ),
+    },
+  ]
+
+  return (
+    <>
+      {/* 触发按钮：右下角悬浮机器人（可拖拽，待机透明视频，短距离点击展开面板） */}
+      {!open && (
+        <button
+          ref={robotRef}
+          onPointerDown={handleDragStart}
+          onMouseEnter={() => setRobotHovered(true)}
+          onMouseLeave={() => setRobotHovered(false)}
+          style={{
+            background: 'transparent',
+            ...(robotPos
+              ? { left: robotPos.x, top: robotPos.y, right: 'auto', bottom: 'auto' }
+              : { right: '24px', bottom: '24px' }),
+          }}
+          className={`pointer-events-auto fixed z-[100] border-0 bg-transparent p-0 shadow-none ${
+            dragging ? 'cursor-grabbing' : 'cursor-grab'
+          }`}
+        >
+          {/* 悬停提示气泡（默认隐藏，悬停淡入，点击/拖拽/移出时消失） */}
+          <div
+            className={`pointer-events-none absolute bottom-full right-0 mb-3 transition-all duration-200 ${
+              robotHovered && !dragging ? 'opacity-100 translate-y-0' : 'opacity-0 -translate-y-1'
+            }`}
+          >
+            <div className="kb-tooltip-float relative" style={{ filter: 'drop-shadow(0 8px 16px rgba(17, 24, 39, 0.12))' }}>
+              <div className="whitespace-nowrap rounded-xl bg-white px-3.5 py-2 text-sm font-medium text-[#333333]">
+                随时可以问我知识库的问题
+              </div>
+              <span className="absolute -bottom-[5px] right-7 h-3 w-3 rotate-45 bg-white" />
+            </div>
+          </div>
+
+          <div className="kb-ai-float">
+            <video
+              src="/assets/images/ai-idle.webm"
+              autoPlay
+              loop
+              muted
+              playsInline
+              disablePictureInPicture
+              className="h-auto w-[117px] max-sm:w-[94px] object-contain"
+              style={{ background: 'transparent', filter: 'drop-shadow(0 6px 16px rgba(37, 99, 235, 0.18))' }}
+            />
+          </div>
+        </button>
+      )}
+
+      {/* 对话面板 */}
+      {open && (
+        <div className="kb-ai-panel-in fixed bottom-6 right-6 z-[110] flex h-[500px] w-[380px] flex-col overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-2xl">
+          {/* 头部：机器人小头像 + 标题 + 状态 + 新建/关闭 */}
+          <div className="flex items-center gap-3 border-b border-gray-100 bg-white px-4 py-3">
+            <AIRobotAvatar size="sm" />
+            <div className="min-w-0 flex-1">
+              <h3 className="truncate text-sm font-semibold text-gray-900">AI 知识助手</h3>
+              <p className="truncate text-xs text-gray-400">
+                {workspaces.length === 0 ? '未创建工作空间' : currentWorkspace?.name || currentPlatform}
+              </p>
+            </div>
+            <button
+              onClick={clearChat}
+              title="新建对话 / 清空聊天记录"
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 transition hover:bg-gray-100 hover:text-gray-600"
+            >
+              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+            </button>
+            <button
+              onClick={() => setOpen(false)}
+              title="关闭"
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 transition hover:bg-gray-100 hover:text-gray-600"
+            >
+              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M6 6l12 12M18 6L6 18" />
+              </svg>
+            </button>
+          </div>
+
+          {/* 内容区：欢迎卡片 + 快捷问题（未对话） 或 消息列表（已对话） */}
+          <div ref={listRef} className="flex-1 overflow-y-auto bg-[#f7f8fa] px-4 py-4">
+            {messages.length === 0 ? (
+              <div className="flex flex-col gap-4">
+                {/* 欢迎卡片 */}
+                <div className="rounded-2xl border border-blue-100 bg-gradient-to-br from-blue-50 to-sky-100 p-4 shadow-sm">
+                  <div className="flex items-center gap-1.5">
+                    <svg className="h-4 w-4 text-blue-500" viewBox="0 0 24 24" fill="currentColor">
+                      <path d="M12 2l1.9 5.3L19.5 9l-5.6 4.3L15.7 19 12 15.5 8.3 19l1.8-5.7L4.5 9l5.6-1.7L12 2z" />
+                    </svg>
+                    <span className="text-xs font-medium text-blue-600">知识库向导</span>
+                  </div>
+                  <h2 className="mt-3 text-xl font-bold text-gray-900">你好，我是小知</h2>
+                  <p className="mt-1.5 text-sm leading-relaxed text-gray-500">
+                    不知道从哪开始？我可以帮你查看知识库目录，或找到下一步操作。
+                  </p>
+                </div>
+
+                {/* 快捷问题列表 */}
+                {quickQuestions.map((q) => (
+                  <button
+                    key={q.key}
+                    onClick={() => handleQuickQuestion(q.key, q.text)}
+                    disabled={robotState === 'thinking'}
+                    className="group flex w-full items-center gap-3 rounded-xl border border-gray-100 bg-white px-3.5 py-3 text-left shadow-sm transition hover:border-blue-200 hover:shadow disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {q.icon}
+                    <span className="min-w-0 flex-1 truncate text-sm font-medium text-gray-700">{q.text}</span>
+                    <svg className="h-4 w-4 shrink-0 text-gray-300 transition group-hover:text-blue-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M9 18l6-6-6-6" />
+                    </svg>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {messages.map((m, i) =>
+                  m.role === 'user' ? (
+                    <div key={i} className="flex justify-end">
+                      <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-blue-600 px-3.5 py-2.5 text-sm text-white">
+                        {m.content}
+                      </div>
+                    </div>
+                  ) : (
+                    <div key={i} className="flex justify-start">
+                      <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-bl-sm border border-gray-100 bg-white px-3.5 py-2.5 text-sm text-gray-700 shadow-sm">
+                        {m.content}
+                      </div>
+                    </div>
+                  )
+                )}
+                {robotState === 'thinking' && (
+                  <div className="flex justify-start">
+                    <div className="flex items-center gap-2 rounded-2xl rounded-bl-sm border border-gray-100 bg-white px-3.5 py-3 text-sm text-gray-500 shadow-sm">
+                      <span className="flex items-center gap-1">
+                        <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-gray-400" />
+                        <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-gray-400" style={{ animationDelay: '0.15s' }} />
+                        <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-gray-400" style={{ animationDelay: '0.3s' }} />
+                      </span>
+                      小知正在检索知识库…
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 底部输入区 */}
+          <div className="flex items-center gap-2 border-t border-gray-100 bg-white px-3 py-3">
+            <input
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={handleKeyDown}
+              disabled={robotState === 'thinking'}
+              placeholder={robotState === 'thinking' ? '小知正在检索...' : '问问小知...'}
+              className="min-w-0 flex-1 rounded-full border border-gray-200 bg-white px-4 py-2.5 text-sm outline-none transition placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 disabled:cursor-not-allowed disabled:bg-gray-50"
+            />
+            <button
+              onClick={sendMessage}
+              disabled={!input.trim() || robotState === 'thinking'}
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-blue-600 text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-200 disabled:text-gray-400"
+              title="发送"
+            >
+              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 19V5M5 12l7-7 7 7" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 趴框机器人：面板展开时趴在顶部边缘，悬停播放，空闲停在首帧（置于面板之后，由面板白色顶栏自然遮挡其下半身） */}
+      {open && (
+        <div
+          className="pointer-events-auto fixed z-[105]"
+          style={{ right: '159px', bottom: '516px', width: '110px' }}
+          onMouseEnter={handlePerchEnter}
+        >
+          {perchFailed ? (
+            <img
+              src="/assets/images/ai-perch.png"
+              alt="小知"
+              className="h-auto w-full object-contain"
+              style={{ background: 'transparent' }}
+            />
+          ) : (
+            <video
+              key={perchSrc}
+              ref={perchVideoRef}
+              src={perchSrc}
+              preload="auto"
+              muted
+              playsInline
+              disablePictureInPicture
+              onError={() => {
+                if (perchSrc === PERCH_VIDEO.idle) setPerchFailed(true)
+                else setBrokenSources((prev) => (prev.includes(perchSrc) ? prev : [...prev, perchSrc]))
+              }}
+              onCanPlay={() => {
+                // 源真正加载成功后，清除针对该源的历史「失败」标记，让误判自愈
+                setBrokenSources((prev) => (prev.includes(perchSrc) ? prev.filter((s) => s !== perchSrc) : prev))
+              }}
+              onEnded={() => {
+                // 播放到结尾后自然停在尾帧（即趴框姿态），不再 seek 回首帧，
+                // 避免透明 webm 重解码导致的停顿/闪烁感。
+                idleOnceRef.current = false
+              }}
+              className="h-auto w-full object-contain"
+              style={{ background: 'transparent' }}
+            />
+          )}
+        </div>
+      )}
+    </>
+  )
+}
+
 export default function App() {
   const routerNavigate = useNavigate()
   const location = useLocation()
@@ -5449,12 +6137,16 @@ export default function App() {
         return
       }
 
+      // 当前端实际工作空间 id：从最新 wsRowsCache 按 platform 精确匹配。
+      // 不能直接用闭包里的 currentWorkspace——异步切端时它仍是旧端对象，会导致取回旧端分类。
+      const wsId = (wsRowsCache || []).find((w) => w.platform === platform)?.id
+
       // 并行发起（互不依赖）：资源 / 统计 / 分类 / 目录树，一次性拿全
       const [stageResourceRows, stats, catRows] = await withTimeout(
         Promise.all([
           fetchAllStageResources(),
           fetchOverviewStats(),
-          fetchCategories(currentWorkspace?.id, platform),
+          fetchCategories(wsId, platform),
           useTreeStore.getState().loadTree(platform).catch(() => []),
         ]),
         8000,
@@ -5904,6 +6596,7 @@ export default function App() {
               useTreeStore.getState().updateNodeBadge(entry.nodeId, { resourceCount: 1 })
               useTreeStore.getState().invalidateTreeCache(currentPlatform)
             }
+            refreshOverviewStatsSilent()
           }}
           onResourceDeleted={({ id, nodeId }) => {
             setUploadedForms((prev) => prev.filter((f) => f.id !== id))
@@ -5911,6 +6604,7 @@ export default function App() {
               useTreeStore.getState().updateNodeBadge(nodeId, { resourceCount: -1 })
               useTreeStore.getState().invalidateTreeCache(currentPlatform)
             }
+            refreshOverviewStatsSilent()
           }}
           onResourceCategoriesChanged={refreshOverviewStatsSilent}
           onTopicsChanged={refreshOverviewStatsSilent}
@@ -5937,6 +6631,7 @@ export default function App() {
                   useTreeStore.getState().updateNodeBadge(entry.nodeId, { resourceCount: -1 })
                   useTreeStore.getState().invalidateTreeCache(currentPlatform)
                 }
+                refreshOverviewStatsSilent()
                 setAppToast('已移入回收站（可在回收站恢复）')
               } else {
                 // 删除失败：不修改本地列表，让用户看到错误提示
@@ -6015,7 +6710,7 @@ export default function App() {
   }
 
   return (
-    <PlatformContext.Provider value={{ currentPlatform, setCurrentPlatform, workspaces, currentWorkspace }}>
+    <PlatformContext.Provider value={{ currentPlatform, setCurrentPlatform, workspaces, currentWorkspace, createWorkspace: handleCreateWorkspace }}>
       {!authReady ? (
         // 会话恢复中：极简 loading，避免闪登录页/闪主界面
         <div className="flex h-screen items-center justify-center bg-[#f5f6f8]">
@@ -6080,6 +6775,11 @@ export default function App() {
           <LoadingDots />
         </div>
       )}
+
+      {/* AI 助手悬浮面板：仅已登录会话（user 存在）且非登录页时渲染。
+          退出登录 / 切换账号时 user 变为 null，条件失效 → 组件立即卸载，
+          内部 open / messages / robotState 状态随之销毁并清空。 */}
+      {user && !isLoginPath && <AIChatWidget forms={uploadedForms} />}
 
       {/* 全局二次确认弹窗（useConfirm() 唤起，替代 window.confirm/alert） */}
       <GlobalConfirmDialog />

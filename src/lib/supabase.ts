@@ -956,13 +956,15 @@ export async function fetchOverviewStats() {
   if (!uid) return fallback
   const monthAgo = Date.now() - 30 * 24 * 60 * 60 * 1000
 
+  // 注意：local.from(...) 返回的是 thenable（LocalQuery），不是真正的 Promise，
+  // 没有 .catch 方法。这里用 Promise.resolve(...) 包一层，转成真 Promise 再 .catch。
   const [articlesResult, topicsResult, resourcesResult] = await Promise.all([
-    local.from('kb_articles').select('topic_id, updated_at').eq('user_id', uid).eq('platform', currentPlatform)
+    Promise.resolve(local.from('kb_articles').select('topic_id, updated_at').eq('user_id', uid).eq('platform', currentPlatform))
       .catch((e) => { console.warn('[fetchOverviewStats articles]', e?.message); return { data: null } }),
-    local.from('kb_topics').select('id, stage_id, updated_at').eq('user_id', uid).eq('platform', currentPlatform)
-      .or('is_deleted.is.null,is_deleted.eq.false')
+    Promise.resolve(local.from('kb_topics').select('id, stage_id, updated_at').eq('user_id', uid).eq('platform', currentPlatform)
+      .or('is_deleted.is.null,is_deleted.eq.false'))
       .catch((e) => { console.warn('[fetchOverviewStats topics]', e?.message); return { data: null } }),
-    local.from('kb_stage_resources').select('category, stage_no, created_at, is_deleted').eq('user_id', uid).eq('platform', currentPlatform)
+    Promise.resolve(local.from('kb_stage_resources').select('category, stage_no, created_at, is_deleted').eq('user_id', uid).eq('platform', currentPlatform))
       .catch((e) => { console.warn('[fetchOverviewStats resources]', e?.message); return { data: null } }),
   ])
 
@@ -1043,10 +1045,23 @@ export async function fetchGlobalDashboard(platform) {
 export async function fetchWorkspaces() {
   const uid = await getCurrentUserId()
   if (!uid) return []
-  const { data, error } = await local.from('kb_workspaces').select('*')
+  const run = () => local.from('kb_workspaces').select('*')
     .eq('user_id', uid).order('sort_order', { ascending: true })
+  let { data, error } = await run()
+  // 页面跳转 / HMR 热更新 / 切后台会主动中断在途请求（AbortError 或 net::ERR_ABORTED），
+  // 属瞬时可恢复失败：静默重试一次尽量拿回数据，再失败才按「加载失败」兜底。
+  if (error && (error?.name === 'AbortError' || /failed to fetch|networkerror/i.test(error?.message || ''))) {
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    const retry = await run()
+    data = retry.data
+    error = retry.error
+  }
   if (error) {
     if (isColumnNotExistError(error)) return []
+    // 重试后仍被中断：不再打印误导性的“Failed to fetch”，但继续抛错，让上层按“加载失败”兜底并保留缓存工作空间。
+    if (error?.name === 'AbortError' || /failed to fetch|networkerror/i.test(error?.message || '')) {
+      throw new Error('请求已中断，稍后自动重试')
+    }
     console.error('[fetchWorkspaces]', error)
     throw new Error(error.message || '查询 kb_workspaces 失败')
   }

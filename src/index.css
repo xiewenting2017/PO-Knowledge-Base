@@ -113,3 +113,46 @@ body {
 .kb-dialog-panel {
   animation: kb-dialog-pop 0.2s cubic-bezier(0.16, 1, 0.3, 1);
 }
+
+/* ============ 登录页打字机光标 + 对话气泡声波 ============ */
+@keyframes kb-cursor-blink {
+  0%, 49.9% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+.kb-typing-cursor {
+  animation: kb-cursor-blink 1s step-start infinite;
+}
+@keyframes kb-typing-dot {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.35; }
+  30%           { transform: translateY(-3px); opacity: 1; }
+}
+.kb-typing-dot {
+  animation: kb-typing-dot 0.9s ease-in-out infinite;
+}
+
+/* AI 助手面板弹出：向上滑入 + 缩放淡入 */
+@keyframes kb-ai-panel-in {
+  from { opacity: 0; transform: translateY(20px) scale(0.96); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+.kb-ai-panel-in {
+  animation: kb-ai-panel-in 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* AI 待机机器人悬浮呼吸动效（仅视觉浮动，不参与位置定位） */
+@keyframes kb-ai-float {
+  0%, 100% { transform: translateY(0); }
+  50%      { transform: translateY(-6px); }
+}
+.kb-ai-float {
+  animation: kb-ai-float 3s ease-in-out infinite;
+}
+
+/* AI 机器人悬停提示气泡轻微上浮动效 */
+@keyframes kb-tooltip-float {
+  0%, 100% { transform: translateY(0); }
+  50%      { transform: translateY(-3px); }
+}
+.kb-tooltip-float {
+  animation: kb-tooltip-float 2.5s ease-in-out infinite;
+}

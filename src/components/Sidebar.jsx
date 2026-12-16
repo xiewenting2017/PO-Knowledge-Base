@@ -875,7 +875,7 @@ export function PlatformSwitcher({ onHome }) {
 
 // ============ Sidebar 主组件 ============
 export default function Sidebar({ activeView, onNavigate, search, onSearch, notify, formCount, overviewStats, refreshSignal, switching = false }) {
-  const { currentPlatform, currentWorkspace, workspaces } = usePlatform()
+  const { currentPlatform, currentWorkspace, workspaces, createWorkspace } = usePlatform()
   const [collapsed, setCollapsed] = useState(() => new Set())
   const [expandedStages, setExpandedStages] = useState(() => new Set())
   const [expandedTree, setExpandedTree] = useState(() => new Set())
@@ -888,6 +888,9 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
   const applyRootSortOrder = useTreeStore((s) => s.applyRootSortOrder)
   const [showRecycle, setShowRecycle] = useState(false)
   const [showNewRoot, setShowNewRoot] = useState(false)
+  const [showNewWorkspace, setShowNewWorkspace] = useState(false)
+  const [wsForm, setWsForm] = useState({ platform: '', name: '', description: '' })
+  const [wsSaving, setWsSaving] = useState(false)
   // 新手引导气泡：有工作空间但还没有任何知识库目录时提示点击「新增知识库」
   const [showNewbieTip, setShowNewbieTip] = useState(false)
   const kw = search.trim().toLowerCase()
@@ -909,6 +912,24 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
       await loadTree(currentPlatform)
     } catch (err) {
       notify?.(`加载目录树失败：${err.message}`)
+    }
+  }
+
+  const submitCreateWorkspace = async () => {
+    if (wsSaving) return
+    setWsSaving(true)
+    try {
+      await createWorkspace({
+        platform: wsForm.platform.trim(),
+        name: wsForm.name.trim(),
+        description: wsForm.description.trim(),
+      })
+      setShowNewWorkspace(false)
+      notify?.('工作空间已创建')
+    } catch (err) {
+      notify?.(`创建空间失败：${err.message}`)
+    } finally {
+      setWsSaving(false)
     }
   }
 
@@ -1301,7 +1322,13 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
           <button
             onMouseEnter={() => setShowNewbieTip(false)}
             onClick={() => {
-              setShowNewRoot(true)
+              // 还没有任何工作空间时，禁止直接建知识库目录，改为引导先创建空间
+              if (!workspaces || workspaces.length === 0) {
+                setWsForm({ platform: currentPlatform, name: '', description: '' })
+                setShowNewWorkspace(true)
+              } else {
+                setShowNewRoot(true)
+              }
               setShowNewbieTip(false)
             }}
             className="flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 py-2 text-sm font-medium text-white transition hover:bg-blue-700"
@@ -1350,6 +1377,65 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
           notify={notify}
           reloadTree={reloadTree}
         />
+      )}
+
+      {/* 无工作空间时：先创建空间的弹窗 */}
+      {showNewWorkspace && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/30" onClick={() => !wsSaving && setShowNewWorkspace(false)}>
+          <div className="w-[420px] rounded-xl bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-base font-semibold text-gray-900">新建工作空间</h3>
+            <p className="mt-1 text-xs text-gray-500">创建空间后，才能在其中新建知识库目录。</p>
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="text-xs text-gray-500">平台标识（如 B端 / C端 / 小程序端）</label>
+                <input
+                  value={wsForm.platform}
+                  onChange={(e) => setWsForm({ ...wsForm, platform: e.target.value })}
+                  onKeyDown={(e) => e.key === 'Enter' && submitCreateWorkspace()}
+                  className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
+                  placeholder="B端"
+                  autoFocus
+                />
+              </div>
+              <div>
+                <label className="text-xs text-gray-500">显示名</label>
+                <input
+                  value={wsForm.name}
+                  onChange={(e) => setWsForm({ ...wsForm, name: e.target.value })}
+                  onKeyDown={(e) => e.key === 'Enter' && submitCreateWorkspace()}
+                  className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
+                  placeholder="产品知识库"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-gray-500">描述</label>
+                <textarea
+                  value={wsForm.description}
+                  onChange={(e) => setWsForm({ ...wsForm, description: e.target.value })}
+                  className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
+                  rows={2}
+                  placeholder="一句话描述这个知识库"
+                />
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                onClick={() => setShowNewWorkspace(false)}
+                disabled={wsSaving}
+                className="rounded-lg border border-gray-200 px-3.5 py-2 text-sm text-gray-600 transition hover:bg-gray-50 disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                onClick={submitCreateWorkspace}
+                disabled={wsSaving || !wsForm.platform.trim() || !wsForm.name.trim()}
+                className="rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-50"
+              >
+                {wsSaving ? '保存中...' : '保存'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* 新增顶级目录输入对话框 */}

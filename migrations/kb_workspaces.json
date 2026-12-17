@@ -1,0 +1,26 @@
+[
+  {
+    "id": "8e506ce7f34a4e7acb2e9835c8bc1a04",
+    "user_id": "680a568b6cb68fbbb0e2e7467eadb303",
+    "platform": "B端测试空间",
+    "name": "B端测试空间",
+    "description": null,
+    "icon": "知",
+    "color": "#2563eb",
+    "sort_order": 99,
+    "is_active": 1,
+    "created_at": "2026-12-15 14:06:28"
+  },
+  {
+    "id": "9aa1e045f30754e7c4bad220b6bef626",
+    "user_id": "d925d9336d55242789aeee6a15e3c518",
+    "platform": "B端知识库",
+    "name": "B端知识库",
+    "description": null,
+    "icon": "知",
+    "color": "#2563eb",
+    "sort_order": 999,
+    "is_active": 1,
+    "created_at": "2026-12-16 17:15:18"
+  }
+]

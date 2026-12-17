@@ -144,6 +144,19 @@ class LocalQuery {
 
   async run() {
     const token = getToken()
+    // ===== 调试日志：打印实际执行的查询参数（仅 SELECT，临时排查用） =====
+    if (this.mode === 'select') {
+      console.log('[SQL]', {
+        table: this.table,
+        filters: this.filters,
+        or: this.orExpr,
+        order: this.orders,
+        select: this.selectCols,
+        limit: this.limitVal,
+        offset: this.offsetVal,
+        count: this.wantCount,
+      })
+    }
     try {
       if (this.mode === 'select') {
         const body = {
@@ -320,7 +333,38 @@ export async function updateUserProfile({ name }) {
   }
 }
 
+// ============================================================
+// Auth 后端切换开关（local / supabase）
+// 当前默认 local：本地 SQLite 认证（kb_users 表）。
+// 迁移到线上 Supabase 时，把 AUTH_BACKEND 改为 'supabase'，
+// 所有 getCurrentUserId / signIn / signUp 等调用会自动切换到 Supabase Auth。
+// ============================================================
+export const AUTH_BACKEND = (() => {
+  try {
+    return (import.meta.env.VITE_AUTH_BACKEND || 'local').toLowerCase()
+  } catch {
+    return 'local'
+  }
+})()
+
+// 判断当前是否走 Supabase Auth（用于路由层分支）
+export function isSupabaseAuth() {
+  return AUTH_BACKEND === 'supabase'
+}
+
+// 统一用户 ID 格式：本地为 hex(32)，线上为 UUID。
+// 迁移时若需要校验格式，用此 helper。
+export function isUuid(id) {
+  return typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+}
+
 export async function getCurrentUserId() {
+  if (AUTH_BACKEND === 'supabase') {
+    // 迁移到线上后：从 Supabase Auth session 取 user.id（标准 UUID）
+    // const { data: { user } } = await supabase.auth.getUser()
+    // return user?.id ?? null
+    return null // 骨架：尚未接入 @supabase/supabase-js
+  }
   const user = readLocalUser()
   return user?.id ?? null
 }
@@ -484,15 +528,22 @@ export async function deleteKbEntry(id) {
 
 // ============ kb_tree_nodes ============
 
-export async function fetchTreeNodes(platform = currentPlatform) {
+// 按 platform 关联（platform 存的是工作空间名称，如「B端知识库」）。
+// 注意：kb_tree_nodes 已回填 workspace_id，但为了与既有数据兼容，
+// 这里仍然优先用 platform 字符串精确匹配，避免某些历史行 workspace_id 为空时查不到。
+export async function fetchTreeNodes(platform = currentPlatform, workspaceId = null) {
   const uid = await getCurrentUserId()
+  console.log('[fetchTreeNodes] 入参:', { uid, platform, workspaceId })
   if (!uid) return []
+  // 始终用 platform 精确匹配（不再用 workspace_id 过滤）
   const { data, error } = await local.from('kb_tree_nodes').select('*')
-    .eq('user_id', uid).eq('platform', platform).eq('is_deleted', false).order('sort_order', { ascending: true })
+    .eq('user_id', uid).eq('platform', platform).eq('is_deleted', false)
+    .order('sort_order', { ascending: true }).order('created_at', { ascending: true })
   if (error) {
     console.error('[fetchTreeNodes]', error)
     return []
   }
+  console.log('[fetchTreeNodes] 结果行数:', data?.length || 0, data?.map((n) => ({ name: n.name, parent_id: n.parent_id, platform: n.platform })))
   return data || []
 }
 
@@ -508,8 +559,9 @@ export async function fetchDeletedNodes() {
 export async function insertTreeNode(payload) {
   const uid = await getCurrentUserId()
   if (!uid) throw new Error('登录已过期，请重新登录')
+  const wsId = payload.workspaceId || null
   const { data, error } = await local.from('kb_tree_nodes')
-    .insert({ ...payload, platform: currentPlatform, user_id: uid }).select().single()
+    .insert({ ...payload, platform: currentPlatform, workspace_id: wsId, user_id: uid }).select().single()
   if (error) throw new Error(friendlyError(error, '新增节点失败'))
   return data
 }
@@ -680,9 +732,11 @@ export async function fetchStageResources(nodeId) {
   return data ?? []
 }
 
-export async function fetchAllStageResources() {
+export async function fetchAllStageResources(workspaceId = null) {
   const uid = await getCurrentUserId()
+  console.log('[fetchAllStageResources] 入参:', { uid, platform: currentPlatform, workspaceId })
   if (!uid) return []
+  // 始终用 platform 精确匹配（与 fetchTreeNodes 保持一致）
   const { data: aliveNodes, error: nodeErr } = await local.from('kb_tree_nodes').select('id')
     .eq('user_id', uid).eq('platform', currentPlatform).eq('is_deleted', false)
   if (nodeErr) {
@@ -690,11 +744,13 @@ export async function fetchAllStageResources() {
     return []
   }
   const aliveNodeIds = (aliveNodes || []).map((n) => n.id)
+  console.log('[fetchAllStageResources] 存活节点数:', aliveNodeIds.length)
   if (aliveNodeIds.length === 0) return []
   const { data, error } = await local.from('kb_stage_resources').select('*')
     .eq('user_id', uid).eq('platform', currentPlatform).eq('is_deleted', false)
     .in('stage_no', aliveNodeIds).order('created_at', { ascending: false })
   if (error) return []
+  console.log('[fetchAllStageResources] 结果行数:', data?.length || 0)
   return data ?? []
 }
 
@@ -711,6 +767,16 @@ export async function fetchDeletedStageResources() {
 export async function insertStageResource(payload) {
   const uid = await getCurrentUserId()
   if (!uid) throw new Error('登录已过期，请重新登录')
+  const searchText = payload.searchText != null ? String(payload.searchText) : null
+  console.log('[insertStageResource] 写入 kb_stage_resources:', {
+    platform: currentPlatform,
+    user_id: uid,
+    name: payload.name,
+    file_name: payload.fileName,
+    category: payload.category || '其他分类',
+    file_type: payload.fileType,
+    search_text_长度: searchText ? searchText.length : 0,
+  })
   const { data, error } = await local.from('kb_stage_resources').insert({
     platform: currentPlatform,
     user_id: uid,
@@ -722,9 +788,46 @@ export async function insertStageResource(payload) {
     file_url: payload.fileUrl || null,
     storage_path: payload.storagePath || null,
     category: payload.category || '其他分类',
+    search_text: searchText,
   }).select().single()
   if (error) throw new Error(friendlyError(error, '上传资源失败'))
   return data
+}
+
+// 抽取上传文件的正文/表格/纯文本，写入 kb_stage_resources.search_text，
+// 让 AI 助手能按内容（而非仅文件名）检索到 docx/xlsx/md/txt 附件。
+export async function extractResourceText(file) {
+  try {
+    const name = file?.name || ''
+    const ext = (name.split('.').pop() || '').toLowerCase()
+    if (ext === 'md' || ext === 'txt') return await file.text()
+    if (ext === 'docx') {
+      const mod = await import('mammoth')
+      const mammoth = mod && (mod.extractRawText ? mod : mod.default || mod)
+      const buf = await file.arrayBuffer()
+      const result = await mammoth.extractRawText({ arrayBuffer: buf })
+      return (result && (result.value ?? result)) || ''
+    }
+    if (ext === 'xlsx') {
+      const XLSX = await import('xlsx')
+      const buf = await file.arrayBuffer()
+      const wb = XLSX.read(buf, { type: 'array' })
+      const lines = []
+      for (const sheetName of wb.SheetNames || []) {
+        const ws = wb.Sheets[sheetName]
+        const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' })
+        for (const row of rows) {
+          const line = (row || []).map((c) => (c == null ? '' : String(c))).join(' ').trim()
+          if (line) lines.push(line)
+        }
+      }
+      return lines.join('\n')
+    }
+    return ''
+  } catch (e) {
+    console.warn('[extractResourceText] 解析失败，跳过正文索引：', e?.message || e)
+    return ''
+  }
 }
 
 export async function softDeleteStageResource(id) {
@@ -885,7 +988,7 @@ export async function fetchStageStats(stageId) {
   return { topicCount, articleCount, resourceCount, tagCounts }
 }
 
-export async function fetchNodeBadges(nodeIds) {
+export async function fetchNodeBadges(nodeIds, platform = currentPlatform) {
   if (!Array.isArray(nodeIds) || nodeIds.length === 0) return {}
   const uid = await getCurrentUserId()
   if (!uid) return {}
@@ -895,7 +998,7 @@ export async function fetchNodeBadges(nodeIds) {
   const topicsByNode = {}
   try {
     const { data: topics } = await local.from('kb_topics').select('id, stage_id')
-      .eq('user_id', uid).eq('platform', currentPlatform).in('stage_id', nodeIds)
+      .eq('user_id', uid).eq('platform', platform).in('stage_id', nodeIds)
       .or('is_deleted.is.null,is_deleted.eq.false')
     ;(topics || []).forEach((t) => {
       if (!topicsByNode[t.stage_id]) topicsByNode[t.stage_id] = []
@@ -909,7 +1012,7 @@ export async function fetchNodeBadges(nodeIds) {
   if (allTopicIds.length > 0) {
     try {
       const { data: articles } = await local.from('kb_articles').select('topic_id')
-        .eq('user_id', uid).eq('platform', currentPlatform).in('topic_id', allTopicIds)
+        .eq('user_id', uid).eq('platform', platform).in('topic_id', allTopicIds)
       const topicToNode = {}
       Object.entries(topicsByNode).forEach(([nodeId, tids]) => tids.forEach((tid) => (topicToNode[tid] = nodeId)))
       ;(articles || []).forEach((a) => {
@@ -923,7 +1026,7 @@ export async function fetchNodeBadges(nodeIds) {
 
   try {
     const { data: resources } = await local.from('kb_stage_resources').select('stage_no')
-      .eq('user_id', uid).eq('platform', currentPlatform).in('stage_no', nodeIds)
+      .eq('user_id', uid).eq('platform', platform).in('stage_no', nodeIds)
       .or('is_deleted.is.null,is_deleted.eq.false')
     ;(resources || []).forEach((r) => {
       if (result[r.stage_no]) result[r.stage_no].resourceCount += 1
@@ -945,6 +1048,180 @@ export async function fetchKbArticleById(articleId) {
     return null
   }
   return data
+}
+
+// ============ 知识库关键词检索（AI 助手） ============
+// 在当前工作空间内，对 kb_topics（名称/描述）+ kb_articles（标题/摘要/正文）
+// + kb_stage_resources（名称/文件名/分类）+ kb_tree_nodes（目录名/描述）做关键词包含匹配，
+// 返回所有命中结果（article / resource / topic / dir），按相关度降序。
+// 支持 1-2 字短关键词模糊检索（如「战略」「SWOT」「方法」「定位」）：字段只要 LIKE「%关键词%」即命中，
+// 不做整句精确匹配；长句先剥离「帮我/查询/有哪些」等语气词再 OR 包含匹配。
+// 预留：后续接入嵌入模型后，可在此替换为 sqlite-vec 语义检索，返回结构保持不变。
+const SEARCH_FILLERS = [
+  '帮我', '帮忙', '请问', '麻烦', '请', '查询', '查一下', '查', '搜索', '检索', '找一下', '找',
+  '看一下', '看看', '了解一下', '了解', '介绍', '介绍一下', '告诉我', '给我', '显示', '列出',
+  '一下', '在做', '做的', '如何', '怎么', '怎样', '为什么', '什么', '哪些', '有哪些', '有什么',
+  '有没有', '是否', '是', '的', '时候', '时', '呢', '吗', '么', '呀', '啊', '吧',
+]
+function escapeRegExpChars(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') }
+const SEARCH_FILLER_RE = new RegExp(
+  SEARCH_FILLERS.slice().sort((a, b) => b.length - a.length).map(escapeRegExpChars).join('|'),
+  'g',
+)
+
+function extractSearchKeywords(raw) {
+  const q = String(raw || '').toLowerCase().trim()
+  if (!q) return []
+  const seen = new Set()
+  const add = (t) => { const v = String(t || '').trim(); if (v) seen.add(v) }
+  const segs = q.split(/[\s,，、。.!！?？;；:：“”"'()（）\[\]【】《》<>/\\]+/).filter(Boolean)
+  for (const s of segs) {
+    // 按语气/疑问/辅助词切开，剥离「帮我/查询/有哪些」等，只保留业务关键词
+    s.split(SEARCH_FILLER_RE).map((p) => p.trim()).filter(Boolean).forEach(add)
+  }
+  // 剥离后为空（纯语气词/助词输入）时退回原始片段，避免空检索
+  if (seen.size === 0) segs.forEach(add)
+  return [...seen]
+}
+
+function fieldMatchScore(text, q, keywords) {
+  const f = String(text || '').toLowerCase()
+  if (!f) return 0
+  let score = 0
+  for (const k of keywords) {
+    if (k && f.includes(k)) score += k.length + 1
+  }
+  // 反向命中：字段本身是问句里的完整短语（如目录名「战略定位与规划」）
+  if (f.length >= 2 && q.includes(f)) score += f.length * 3
+  return score
+}
+
+export async function searchKnowledgeBase(queryText, platform = currentPlatform, workspaceId = null) {
+  const uid = await getCurrentUserId()
+  const q = String(queryText || '').trim()
+  console.log('[searchKnowledgeBase] 入参:', { uid, platform, workspaceId, 模块currentPlatform: currentPlatform, query: q })
+  if (!uid || !q) return []
+
+  const keywords = extractSearchKeywords(q)
+  console.log('[searchKnowledgeBase] 提取关键词:', keywords)
+
+  // local.from(...) 是 thenable，用 Promise.resolve 包成真 Promise 以便 .catch 兜底
+  const [articlesRes, resourcesRes, treeRes, topicsRes] = await Promise.all([
+    Promise.resolve(local.from('kb_articles').select('*').eq('user_id', uid).eq('platform', platform))
+      .catch((e) => { console.warn('[searchKnowledgeBase articles]', e?.message); return { data: [] } }),
+    Promise.resolve(local.from('kb_stage_resources').select('*')
+      .eq('user_id', uid).eq('platform', platform)
+      .or('is_deleted.is.null,is_deleted.eq.false'))
+      .catch((e) => { console.warn('[searchKnowledgeBase resources]', e?.message); return { data: [] } }),
+    Promise.resolve(local.from('kb_tree_nodes').select('*')
+      .eq('user_id', uid).eq('platform', platform).eq('is_deleted', false))
+      .catch((e) => { console.warn('[searchKnowledgeBase tree]', e?.message); return { data: [] } }),
+    Promise.resolve(local.from('kb_topics').select('*')
+      .eq('user_id', uid).eq('platform', platform)
+      .or('is_deleted.is.null,is_deleted.eq.false'))
+      .catch((e) => { console.warn('[searchKnowledgeBase topics]', e?.message); return { data: [] } }),
+  ])
+
+  const articles = (articlesRes?.data || []).filter((a) => a?.is_deleted !== true)
+  const resources = (resourcesRes?.data || []).filter((r) => r?.is_deleted !== true)
+  const treeNodes = (treeRes?.data || []).filter((n) => n?.is_deleted !== true)
+  const topics = topicsRes?.data || []
+  console.log('[searchKnowledgeBase] 各表检索行数:', {
+    kb_articles: articles.length,
+    kb_stage_resources: resources.length,
+    kb_tree_nodes: treeNodes.length,
+    kb_topics: topics.length,
+  })
+  console.log('[searchKnowledgeBase] kb_stage_resources 行明细:', resources.map((r) => ({
+    id: r.id,
+    name: r.name,
+    file_name: r.file_name,
+    category: r.category,
+    has_search_text: !!r.search_text,
+    search_text_len: (r.search_text || '').length,
+  })))
+
+  // topic_id → stage_id（用于构造文章跳转路由：article:stage_id:topic_id:custom:article_id）
+  const stageByTopic = {}
+  topics.forEach((t) => { if (t?.id) stageByTopic[t.id] = t.stage_id })
+
+  const results = []
+
+  for (const t of topics) {
+    const score =
+      fieldMatchScore(t.name, q, keywords) * 3 +
+      fieldMatchScore(t.description, q, keywords) * 2
+    if (score <= 0) continue
+    results.push({
+      type: 'topic',
+      id: `topic-${t.id}`,
+      title: t.name || '未命名专题',
+      summary: t.description || '',
+      stageNo: t.stage_id,
+      topicId: t.id,
+      category: '专题',
+      score,
+    })
+  }
+
+  for (const n of treeNodes) {
+    const score = fieldMatchScore(`${n.name || ''} ${n.description || ''}`, q, keywords)
+    if (score <= 0) continue
+    results.push({
+      type: 'dir',
+      id: `dir-${n.id}`,
+      nodeId: n.id,
+      title: n.name || '未命名目录',
+      summary: n.description || '知识库目录',
+      category: '目录',
+      score,
+    })
+  }
+
+  for (const a of articles) {
+    const plainContent = htmlToPlainText(a.content)
+    const score =
+      fieldMatchScore(a.title, q, keywords) * 3 +
+      fieldMatchScore(a.summary, q, keywords) * 2 +
+      fieldMatchScore(plainContent, q, keywords) * 1
+    if (score <= 0) continue
+    results.push({
+      type: 'article',
+      id: a.id,
+      title: a.title || '未命名文章',
+      summary: a.summary || plainContent.slice(0, 80),
+      content: plainContent.slice(0, 800), // 正文片段（截断控 token），供 AI RAG 喂给 LLM
+      stageNo: a.topic_id ? stageByTopic[a.topic_id] || null : null,
+      topicId: a.topic_id || null,
+      articleId: a.id,
+      score,
+    })
+  }
+
+  for (const r of resources) {
+    const score =
+      fieldMatchScore(r.name, q, keywords) * 3 +
+      fieldMatchScore(r.file_name, q, keywords) * 2 +
+      fieldMatchScore(r.category, q, keywords) * 1 +
+      fieldMatchScore(r.search_text, q, keywords) * 1
+    if (score <= 0) continue
+    results.push({
+      type: 'resource',
+      id: r.id,
+      title: r.name || r.file_name || '未命名资源',
+      summary: r.file_name || r.name || '',
+      category: r.category || '其他分类',
+      fileName: r.file_name || r.name || 'download',
+      fileUrl: r.file_url || r.storage_path || '',
+      content: (r.search_text || '').slice(0, 800), // 附件正文索引片段（无正文时为空字符串，不伪造）
+      score,
+    })
+  }
+
+  results.sort((x, y) => y.score - x.score)
+  console.log('[searchKnowledgeBase] 命中结果:', results.map((r) => ({ type: r.type, title: r.title, score: r.score })))
+  console.log('[searchKnowledgeBase] 命中的资源附件:', results.filter((r) => r.type === 'resource').map((r) => ({ title: r.title, fileName: r.fileName, score: r.score })))
+  return results
 }
 
 export async function fetchOverviewStats() {
@@ -1044,6 +1321,7 @@ export async function fetchGlobalDashboard(platform) {
 
 export async function fetchWorkspaces() {
   const uid = await getCurrentUserId()
+  console.log('[fetchWorkspaces] 当前 user_id:', uid)
   if (!uid) return []
   const run = () => local.from('kb_workspaces').select('*')
     .eq('user_id', uid).order('sort_order', { ascending: true })
@@ -1065,6 +1343,7 @@ export async function fetchWorkspaces() {
     console.error('[fetchWorkspaces]', error)
     throw new Error(error.message || '查询 kb_workspaces 失败')
   }
+  console.log('[fetchWorkspaces] 结果行数:', data?.length || 0, data?.map((w) => ({ id: w.id, platform: w.platform, name: w.name })))
   return data || []
 }
 
@@ -1222,17 +1501,20 @@ export async function saveActiveWorkspace(activeWorkspaceId) {
 
 export async function fetchCategories(workspaceId, platform) {
   const uid = await getCurrentUserId()
+  console.log('[fetchCategories] user_id:', uid, 'workspaceId:', workspaceId, 'platform:', platform)
   if (!uid) return []
-  let q = local.from('kb_categories').select('*').eq('user_id', uid)
-  if (workspaceId) q = q.eq('workspace_id', workspaceId)
-  else if (platform) q = q.eq('platform', platform)
-  q = q.order('sort_order', { ascending: true })
-  const { data, error } = await q
+  // 分类严格按 workspace_id 定位（kb_categories 有 workspace_id 外键）：
+  // 不再回退到 platform 字符串匹配，避免与历史 platform 值（工作空间名称）误匹配。
+  if (!workspaceId) return []
+  const { data, error } = await local.from('kb_categories').select('*')
+    .eq('user_id', uid).eq('workspace_id', workspaceId)
+    .order('sort_order', { ascending: true }).order('created_at', { ascending: true })
   if (error) {
     if (isColumnNotExistError(error)) return []
     console.warn('[fetchCategories]', error.message)
     return []
   }
+  console.log('[fetchCategories] 结果行数:', data?.length || 0)
   return data || []
 }
 

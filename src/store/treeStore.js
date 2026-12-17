@@ -17,13 +17,14 @@ export const useTreeStore = create((set, get) => ({
   badgesMap: {}, // { [nodeId]: { articleCount, resourceCount } }
   loading: false,
 
-  loadTree: async (platform) => {
+  loadTree: async (platform, workspaceId = null) => {
     if (!platform) return []
     const token = ++loadToken
+    const cacheKey = workspaceId ? `${platform}:${workspaceId}` : platform
 
     // 1) 缓存命中 + 未过期：直接秒出，不发请求
-    const cached = treeCache.get(platform)
-    const cachedAt = CACHE_TIMESTAMP.get(platform) || 0
+    const cached = treeCache.get(cacheKey)
+    const cachedAt = CACHE_TIMESTAMP.get(cacheKey) || 0
     if (cached && (Date.now() - cachedAt < CACHE_TTL)) {
       set({ treeNodes: cached.treeNodes, badgesMap: cached.badgesMap })
       return cached.treeNodes
@@ -31,22 +32,22 @@ export const useTreeStore = create((set, get) => ({
 
     set({ loading: true })
     try {
-      const rows = (await fetchTreeNodes(platform)) || []
+      const rows = (await fetchTreeNodes(platform, workspaceId)) || []
       // 请求锁：旧请求直接丢弃
       if (token !== loadToken) return []
 
       let badgesMap = {}
       const nodeIds = rows.map((n) => n.id).filter(Boolean)
       if (nodeIds.length > 0) {
-        badgesMap = await fetchNodeBadges(nodeIds)
+        badgesMap = await fetchNodeBadges(nodeIds, platform)
         if (token !== loadToken) return []
       }
 
       // 只缓存非空结果。空结果（rows.length === 0）不写缓存，
       // 避免「一次查空 → 缓存 5 分钟」挡住后续数据库已写入数据的正确请求。
       if (rows.length > 0) {
-        treeCache.set(platform, { treeNodes: rows, badgesMap })
-        CACHE_TIMESTAMP.set(platform, Date.now())
+        treeCache.set(cacheKey, { treeNodes: rows, badgesMap })
+        CACHE_TIMESTAMP.set(cacheKey, Date.now())
       }
 
       set({ treeNodes: rows, badgesMap, loading: false })

@@ -67,7 +67,8 @@ CREATE INDEX IF NOT EXISTS idx_kb_categories_workspace ON kb_categories(workspac
 CREATE TABLE IF NOT EXISTS kb_tree_nodes (
   id          TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
   user_id     TEXT,
-  platform    TEXT NOT NULL DEFAULT 'B端',
+  workspace_id TEXT,                                -- 关联 kb_workspaces.id（迁移到 PostgreSQL 后优先用此列关联）
+  platform    TEXT NOT NULL DEFAULT 'B端',          -- 仅作显示/兼容，不再作为主查询条件
   parent_id   TEXT REFERENCES kb_tree_nodes(id) ON DELETE CASCADE,
   name        TEXT NOT NULL,
   description TEXT,
@@ -124,6 +125,7 @@ CREATE TABLE IF NOT EXISTS kb_articles (
   attachment_path TEXT,                                -- 附件在 Storage 里的真实路径
   attachment_url  TEXT,                                -- 附件公开下载 URL
   attachment_name TEXT,                                -- 附件原始文件名
+  embedding       TEXT,                                -- 预留：向量检索 embedding（后续接入嵌入模型 + sqlite-vec）
   is_deleted      INTEGER NOT NULL DEFAULT 0,
   deleted_at      TEXT,
   created_at      TEXT NOT NULL DEFAULT (datetime('now')),
@@ -148,6 +150,7 @@ CREATE TABLE IF NOT EXISTS kb_stage_resources (
   file_url     TEXT,                                   -- 公开下载 URL（Supabase Storage）
   storage_path TEXT,                                   -- Storage 内对象路径，用于彻底删除时清理物理文件
   category     TEXT DEFAULT '其他分类',
+  search_text  TEXT,                                   -- 从 docx/xlsx/md/txt 抽取的正文，供 AI 助手按内容检索
   is_deleted   INTEGER NOT NULL DEFAULT 0,
   deleted_at   TEXT,
   created_at   TEXT NOT NULL DEFAULT (datetime('now'))

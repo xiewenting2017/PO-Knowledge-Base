@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useLocation, useNavigate } from 'react-router-dom'
 import Sidebar, { PlatformSwitcher } from './components/Sidebar'
 import GlobalConfirmDialog from './components/GlobalConfirmDialog'
@@ -11,7 +12,10 @@ import {
   ClockIcon,
   ArrowLeftIcon,
   FileIcon,
+  FolderIcon,
+  BookIcon,
   DownloadIcon,
+  EyeIcon,
   SearchIcon,
   ChevronDownIcon,
   WordFileIcon,
@@ -51,12 +55,14 @@ import {
   fetchStageResources,
   fetchAllStageResources,
   insertStageResource,
+  extractResourceText,
   softDeleteStageResource,
   restoreStageResource,
   fetchDeletedStageResources,
   purgeStageResource,
   fetchArticlesByTopicId,
   fetchKbArticleById,
+  searchKnowledgeBase,
   fetchTreeNodes,
   fetchTopicsByStage,
   fetchStageStats,
@@ -111,6 +117,43 @@ const FILE_TYPE_META = {
   docx: { label: 'DOCX', Icon: WordFileIcon, iconClass: 'text-blue-600', badgeClass: 'bg-blue-50 text-blue-600' },
   xlsx: { label: 'XLSX', Icon: ExcelFileIcon, iconClass: 'text-emerald-600', badgeClass: 'bg-emerald-50 text-emerald-600' },
   md: { label: 'MD', Icon: MdFileIcon, iconClass: 'text-gray-700', badgeClass: 'bg-gray-100 text-gray-700' },
+}
+
+// 极简行内 Markdown 渲染：仅处理 **加粗** 与行首列表标记，避免引入重型依赖。
+// 返回 React 节点数组；其他字符原样保留，换行由外层 whitespace-pre-wrap 处理。
+function renderInlineMarkdown(text) {
+  const str = String(text ?? '').trim()
+  if (!str) return str
+  // 1) 行首列表标记（- / * / 数字.）→ 小圆点 + 缩进
+  const listMatch = str.match(/^\s*(?:[-*]|\d+\.)\s+(.*)$/)
+  let body = str
+  let listBullet = false
+  if (listMatch) {
+    body = listMatch[1]
+    listBullet = true
+  }
+  // 2) 行内 **加粗** → <strong>（用惰性匹配，避免贪婪吞掉多对 **）
+  const parts = body.split(/(\*\*[^*]+?\*\*)/g)
+  const nodes = parts.map((seg, i) => {
+    if (!seg) return null
+    if (/^\*\*[^*]+?\*\*$/.test(seg)) {
+      return (
+        <strong key={i} className="font-semibold text-slate-900">
+          {seg.slice(2, -2)}
+        </strong>
+      )
+    }
+    return <span key={i}>{seg}</span>
+  })
+  if (listBullet) {
+    return (
+      <span className="flex">
+        <span className="mr-2 select-none text-slate-400">•</span>
+        <span className="min-w-0">{nodes}</span>
+      </span>
+    )
+  }
+  return nodes
 }
 
 // 业务分类 → 强调色（用于概览卡片）
@@ -245,6 +288,188 @@ async function downloadFile(entry) {
   }
 }
 
+// 根据真实文件名后缀判断预览方式（file_type 只做图标分类，未必等于扩展名）
+function previewKind(fileName) {
+  const ext = (fileName || '').split('.').pop().toLowerCase()
+  if (ext === 'pdf') return 'pdf'
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].includes(ext)) return 'image'
+  if (ext === 'docx') return 'docx'
+  if (ext === 'xlsx') return 'xlsx'
+  if (ext === 'md' || ext === 'txt') return 'text'
+  return 'unsupported'
+}
+
+// 在线预览弹窗：通过 /api/files/:id 拉取真实文件流，按类型渲染。
+// 用 createPortal 挂到 body，避免被带 transform（hover 上浮）的卡片祖先改变 fixed 定位基准。
+function FilePreviewModal({ resource, onClose }) {
+  const name = resource?.name || resource?.title || resource?.fileName || '文件'
+  const kind = previewKind(resource?.fileName || '')
+  const src = `/api/files/${resource?.id}`
+
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [docHtml, setDocHtml] = useState('')
+  const [rows, setRows] = useState(null)
+  const [text, setText] = useState('')
+
+  useEffect(() => {
+    let alive = true
+    setLoading(true)
+    setError('')
+    setDocHtml('')
+    setRows(null)
+    setText('')
+
+    if (!resource?.id) {
+      setLoading(false)
+      setError('缺少文件信息，无法预览')
+      return () => {}
+    }
+    // pdf / 图片 / 不支持格式：直接交给 iframe / img / 兜底渲染，无需提前 fetch
+    if (kind === 'pdf' || kind === 'image' || kind === 'unsupported') {
+      setLoading(false)
+      return () => {}
+    }
+
+    ;(async () => {
+      try {
+        const resp = await fetch(src)
+        if (!resp.ok) throw new Error(`加载失败（HTTP ${resp.status}）`)
+        if (kind === 'docx') {
+          const mod = await import('mammoth')
+          const mammothMod = mod.convertToHtml ? mod : mod.default || mod
+          const buf = await resp.arrayBuffer()
+          const result = await mammothMod.convertToHtml({ arrayBuffer: buf })
+          if (alive) setDocHtml(result.value || '<p class="text-gray-400">该文档没有可预览的内容</p>')
+        } else if (kind === 'xlsx') {
+          const XLSX = await import('xlsx')
+          const buf = await resp.arrayBuffer()
+          const wb = XLSX.read(buf, { type: 'array' })
+          const ws = wb.Sheets[wb.SheetNames[0]]
+          if (alive) setRows(ws ? XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' }) : [])
+        } else if (kind === 'text') {
+          const t = await resp.text()
+          if (alive) setText(t)
+        }
+      } catch (e) {
+        if (alive) setError(e?.message || '预览失败，请稍后重试或下载查看')
+      } finally {
+        if (alive) setLoading(false)
+      }
+    })()
+
+    return () => {
+      alive = false
+    }
+  }, [resource, kind, src])
+
+  let body = null
+  if (error) {
+    body = (
+      <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-3 text-center">
+        <svg className="h-10 w-10 text-red-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <circle cx="12" cy="12" r="10" />
+          <path d="M12 8v4M12 16h.01" />
+        </svg>
+        <div className="text-sm font-medium text-gray-700">预览失败</div>
+        <div className="text-xs text-gray-400">{error}</div>
+        <div className="text-xs text-gray-400">你可以点击右上角「下载」查看原文件</div>
+      </div>
+    )
+  } else if (loading) {
+    body = (
+      <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-3 text-gray-400">
+        <div className="h-8 w-8 animate-spin rounded-full border-2 border-gray-200 border-t-blue-600" />
+        <div className="text-sm">正在加载预览…</div>
+      </div>
+    )
+  } else if (kind === 'pdf') {
+    body = <iframe src={src} title={name} className="h-full w-full rounded-lg border border-gray-200 bg-white" />
+  } else if (kind === 'image') {
+    body = (
+      <div className="flex h-full min-h-[200px] items-center justify-center">
+        <img src={src} alt={name} className="max-h-full max-w-full rounded-lg object-contain shadow" />
+      </div>
+    )
+  } else if (kind === 'docx') {
+    body = (
+      <div
+        className="prose prose-slate mx-auto max-w-3xl rounded-xl bg-white p-6 shadow-sm"
+        dangerouslySetInnerHTML={{ __html: docHtml }}
+      />
+    )
+  } else if (kind === 'xlsx') {
+    body = (
+      <div className="overflow-auto rounded-xl border border-gray-200 bg-white shadow-sm">
+        {rows && rows.length ? (
+          <table className="min-w-full border-collapse text-sm">
+            <tbody>
+              {(rows || []).map((row, ri) => (
+                <tr key={ri} className={ri === 0 ? 'bg-gray-50 font-semibold text-gray-700' : 'text-gray-600'}>
+                  {(row || []).map((cell, ci) => (
+                    <td key={ci} className="whitespace-nowrap border border-gray-200 px-3 py-1.5">
+                      {cell == null ? '' : String(cell)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <div className="p-6 text-center text-sm text-gray-400">表格为空</div>
+        )}
+      </div>
+    )
+  } else if (kind === 'text') {
+    body = <pre className="h-full overflow-auto whitespace-pre-wrap rounded-xl bg-white p-5 text-sm leading-relaxed text-gray-700 shadow-sm">{text}</pre>
+  } else {
+    body = (
+      <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-3 text-center">
+        <FileIcon className="h-12 w-12 text-gray-300" />
+        <div className="text-sm font-medium text-gray-700">该格式暂不支持在线预览</div>
+        <div className="text-xs text-gray-400">请点击右上角「下载」查看原文件</div>
+      </div>
+    )
+  }
+
+  return createPortal(
+    <div
+      data-file-preview=""
+      className="fixed inset-0 z-[120] flex items-center justify-center bg-black/50 p-4 sm:p-8"
+      onClick={onClose}
+    >
+      <div
+        className="flex h-[80vh] w-[80vw] min-w-[320px] flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-gray-100 px-5 py-3">
+          <div className="min-w-0">
+            <div className="truncate text-base font-semibold text-gray-800">{name}</div>
+            <div className="text-xs text-gray-400">在线预览 · 关闭后回到原页面</div>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              onClick={() => downloadFile(resource)}
+              className="flex items-center gap-1 rounded-lg border border-gray-200 px-3 py-1.5 text-sm font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
+            >
+              <DownloadIcon className="h-4 w-4" />
+              下载
+            </button>
+            <button
+              onClick={onClose}
+              className="rounded-lg border border-gray-200 px-3 py-1.5 text-sm font-medium text-gray-600 transition hover:bg-gray-50"
+            >
+              关闭
+            </button>
+          </div>
+        </header>
+        <div className="flex-1 overflow-auto bg-gray-50 p-4">{body}</div>
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
 function BackLink({ onClick }) {
   return (
     <button
@@ -261,7 +486,9 @@ function EntryRow({ entry, onNavigate, onDelete }) {
   const isP0 = entry.category === 'P0 必查'
   const meta = FILE_TYPE_META[entry.fileType]
   const TypeIcon = meta ? meta.Icon : null
+  const [previewResource, setPreviewResource] = useState(null)
   return (
+    <>
     <li>
       <div
         onClick={() => entry.view && onNavigate(entry.view)}
@@ -315,6 +542,25 @@ function EntryRow({ entry, onNavigate, onDelete }) {
             下载
           </button>
         )}
+        {entry.downloadable && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation()
+              setPreviewResource({
+                id: entry.id,
+                fileName: entry.fileName,
+                fileType: entry.fileType,
+                fileUrl: entry.fileUrl,
+                name: entry.title,
+              })
+            }}
+            title={`预览 ${entry.fileName || entry.title}`}
+            className="flex shrink-0 items-center gap-1 rounded-lg border border-gray-200 px-2 py-1.5 text-xs font-medium text-gray-500 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
+          >
+            <EyeIcon className="h-3.5 w-3.5" />
+            预览
+          </button>
+        )}
         {onDelete && (
           <button
             onClick={(e) => {
@@ -333,6 +579,10 @@ function EntryRow({ entry, onNavigate, onDelete }) {
         </span>
       </div>
     </li>
+    {previewResource && (
+      <FilePreviewModal resource={previewResource} onClose={() => setPreviewResource(null)} />
+    )}
+    </>
   )
 }
 
@@ -2503,6 +2753,8 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
   const [quickCategoryModalOpen, setQuickCategoryModalOpen] = useState(false)
   const [quickCategoryName, setQuickCategoryName] = useState('')
   const [quickCategorySaving, setQuickCategorySaving] = useState(false)
+  // 在线预览弹窗：当前要预览的资源（只读预览，不碰上传/删除/下载逻辑）
+  const [previewResource, setPreviewResource] = useState(null)
   // 场景二：上传弹窗内联「+ 新建」分类
   const [showInlineCategoryInput, setShowInlineCategoryInput] = useState(false)
   const [inlineCategoryName, setInlineCategoryName] = useState('')
@@ -2853,7 +3105,15 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
       savedPath = `stage-resources/${fileNameSafe}`
       const { url: fileUrl, path } = await uploadFile(savedPath, selectedFile)
 
-      // 2) 再把元数据（含 file_url / storage_path / category）写入数据库
+      // 2) 解析正文/表格文本，写入 search_text，用于 AI 助手按内容检索（docx/xlsx/md/txt）
+      let searchText = ''
+      try {
+        searchText = await extractResourceText(selectedFile)
+      } catch (e) {
+        console.warn('[handleUploadSubmit] 正文解析失败，仅按文件名检索：', e?.message || e)
+      }
+
+      // 3) 再把元数据（含 file_url / storage_path / category / search_text）写入数据库
       let saved
       try {
         saved = await insertStageResource({
@@ -2865,6 +3125,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
           fileUrl,
           storagePath: path,
           category: resourceCategory,
+          searchText,
         })
       } catch (dbErr) {
         // DB 写入失败 → 回滚 Storage 文件，避免留下"幽灵文件"
@@ -3170,6 +3431,22 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
                 </div>
                 <span className="shrink-0 text-[11px] text-blue-500">下载 ↓</span>
                 <button
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setPreviewResource({
+                      id: r.id,
+                      fileName: r.fileName || r.name,
+                      fileType: r.fileType,
+                      fileUrl: r.fileUrl || '',
+                      name: r.name,
+                    })
+                  }}
+                  title="在线预览"
+                  className="shrink-0 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-500 transition hover:border-blue-300 hover:bg-blue-50 hover:text-blue-600"
+                >
+                  预览
+                </button>
+                <button
                   onClick={(e) => handleResourceDelete(e, r)}
                   title="删除该资源"
                   className="shrink-0 rounded p-1 text-gray-300 opacity-0 transition group-hover:opacity-100 hover:bg-red-50 hover:text-red-500"
@@ -3183,6 +3460,11 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
           )}
         </div>
       </section>
+
+      {/* 在线预览弹窗（用 portal，不受卡片 transform 影响） */}
+      {previewResource && (
+        <FilePreviewModal resource={previewResource} onClose={() => setPreviewResource(null)} />
+      )}
 
       {/* 就地创建分类 Modal（场景一：无分类时先轻量建分类，再无缝继续上传） */}
       {quickCategoryModalOpen && (
@@ -4368,32 +4650,57 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
 }
 
 // ============ 个人设置视图 ============
+// 头像颜色候选（与设计稿一致：蓝 / 紫 / 绿 / 红）
+const AVATAR_COLORS = [
+  { key: 'blue', bg: 'bg-blue-600', ring: 'ring-blue-500/30' },
+  { key: 'purple', bg: 'bg-purple-600', ring: 'ring-purple-500/30' },
+  { key: 'emerald', bg: 'bg-emerald-600', ring: 'ring-emerald-500/30' },
+  { key: 'red', bg: 'bg-red-600', ring: 'ring-red-500/30' },
+]
+
 function ProfileView({ user, notify, onBack, onUserUpdated }) {
-  const [name, setName] = useState(user?.user_metadata?.name || '')
+  const defaultName = user?.user_metadata?.name || ''
+  const [name, setName] = useState(defaultName)
+  const [bio, setBio] = useState('')
+  const [avatarColor, setAvatarColor] = useState(AVATAR_COLORS[0].key)
+  const [showAiAssistant, setShowAiAssistant] = useState(true)
   const [saving, setSaving] = useState(false)
-  const [msg, setMsg] = useState('')
 
   // 用户变化时（如登录后恢复会话）同步输入框
   useEffect(() => {
     setName(user?.user_metadata?.name || '')
   }, [user?.id])
 
+  const displayName = name.trim() || defaultName || user?.email?.split('@')[0] || '我'
+  const avatarBg = AVATAR_COLORS.find((c) => c.key === avatarColor)?.bg || AVATAR_COLORS[0].bg
+  const avatarInitial = displayName.trim().slice(0, 1)
+
+  // 放弃修改：恢复原始称呼
+  const discard = () => {
+    setName(defaultName)
+    setBio('')
+    setAvatarColor(AVATAR_COLORS[0].key)
+    setShowAiAssistant(true)
+    notify?.('已放弃未保存的修改')
+  }
+
+  // 保存修改：仅称呼走后端接口，其余（简介/头像颜色/AI 助手开关）为本地会话偏好
   const save = async () => {
     const trimmed = name.trim()
     if (!trimmed) {
-      setMsg('称呼不能为空')
-      notify?.('称呼不能为空')
+      notify?.('显示名称不能为空')
       return
     }
     setSaving(true)
-    setMsg('')
     try {
       const updated = await updateUserProfile({ name: trimmed })
       onUserUpdated?.(updated)
-      setMsg('保存成功')
-      notify?.('已更新称呼')
+      // 本地偏好写入 sessionStorage，页脚已声明「仅在当前页面会话中生效」
+      try {
+        sessionStorage.setItem('kb_profile_prefs', JSON.stringify({ bio, avatarColor, showAiAssistant }))
+      } catch {}
+      notify?.('已保存修改')
     } catch (err) {
-      setMsg(err.message)
       notify?.(err.message)
     } finally {
       setSaving(false)
@@ -4401,50 +4708,137 @@ function ProfileView({ user, notify, onBack, onUserUpdated }) {
   }
 
   return (
-    <div>
-      <BackLink onClick={onBack} />
-      <div className="max-w-2xl rounded-2xl border border-gray-200 bg-white p-8 shadow-sm">
-        <h2 className="text-xl font-semibold text-gray-900">个人设置</h2>
-        <p className="mt-1 text-sm text-gray-400">管理你的账号资料与称呼。</p>
+    <div className="space-y-6">
+      {/* 页头 */}
+      <div>
+        <h2 className="text-2xl font-bold text-gray-900">个人设置</h2>
+        <p className="mt-1 text-sm text-gray-500">管理个人资料和使用偏好。</p>
+      </div>
 
-        <div className="mt-8 space-y-6">
-          <div>
-            <label className="text-sm font-medium text-gray-700">邮箱（不可修改）</label>
-            <input
-              value={user?.email || ''}
-              disabled
-              className="mt-2 w-full rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 text-sm text-gray-500"
-            />
-          </div>
-          <div>
-            <label className="text-sm font-medium text-gray-700">称呼</label>
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="怎么称呼你"
-              className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
-            />
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1fr_280px]">
+        {/* 左栏：主内容 */}
+        <div className="space-y-6">
+          {/* 个人资料卡片 */}
+          <div className="rounded-2xl border border-gray-200 bg-white shadow-sm">
+            <div className="border-b border-gray-100 px-6 py-5">
+              <h3 className="text-base font-semibold text-gray-900">个人资料</h3>
+              <p className="mt-1 text-xs text-gray-400">设置你在工具中使用的名称和头像。</p>
+            </div>
+            <div className="space-y-6 px-6 py-6">
+              {/* 头像颜色 */}
+              <div>
+                <label className="text-sm font-medium text-gray-700">头像颜色</label>
+                <div className="mt-3 flex items-center gap-3">
+                  {AVATAR_COLORS.map((c) => {
+                    const selected = c.key === avatarColor
+                    return (
+                      <button
+                        key={c.key}
+                        type="button"
+                        onClick={() => setAvatarColor(c.key)}
+                        className={`h-9 w-9 rounded-full ${c.bg} transition ring-4 ${selected ? c.ring + ' ring-offset-2' : 'ring-transparent'}`}
+                      >
+                        {selected && (
+                          <svg className="mx-auto h-4 w-4 text-white" viewBox="0 0 20 20" fill="currentColor">
+                            <path fillRule="evenodd" d="M16.7 5.3a1 1 0 010 1.4l-7 7a1 1 0 01-1.4 0l-3-3a1 1 0 111.4-1.4L9 11.6l6.3-6.3a1 1 0 011.4 0z" clipRule="evenodd" />
+                          </svg>
+                        )}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {/* 显示名称 */}
+              <div>
+                <label className="text-sm font-medium text-gray-700">显示名称</label>
+                <input
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="怎么称呼你"
+                  className="mt-2 w-full rounded-lg border border-gray-200 bg-white px-4 py-2.5 text-sm outline-none transition placeholder:text-gray-300 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                />
+              </div>
+
+              {/* 个人简介 */}
+              <div>
+                <label className="text-sm font-medium text-gray-700">个人简介（选填）</label>
+                <textarea
+                  value={bio}
+                  onChange={(e) => setBio(e.target.value.slice(0, 120))}
+                  placeholder="简单介绍一下你自己"
+                  rows={4}
+                  className="mt-2 w-full resize-none rounded-lg border border-gray-200 bg-white px-4 py-2.5 text-sm outline-none transition placeholder:text-gray-300 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+                />
+                <div className="mt-1 text-right text-xs text-gray-400">{bio.length} / 120</div>
+              </div>
+            </div>
           </div>
 
-          {msg && (
-            <p className="rounded-lg border border-blue-100 bg-blue-50 px-3 py-2 text-xs text-blue-600">{msg}</p>
-          )}
-
-          <div className="flex justify-end gap-3">
-            <button
-              onClick={() => { setName(user?.user_metadata?.name || ''); setMsg('') }}
-              className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
-            >
-              重置
-            </button>
-            <button
-              onClick={save}
-              disabled={saving}
-              className="rounded-lg bg-blue-600 px-5 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {saving ? '保存中…' : '保存'}
-            </button>
+          {/* 使用偏好卡片 */}
+          <div className="rounded-2xl border border-gray-200 bg-white shadow-sm">
+            <div className="px-6 py-5">
+              <h3 className="text-base font-semibold text-gray-900">使用偏好</h3>
+            </div>
+            <div className="px-6 pb-6">
+              <div className="flex items-center gap-4 rounded-xl border border-gray-100 bg-gray-50/60 px-4 py-4">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-600">
+                  <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M9.8 4.2L12 9l2.2-4.8M14 10l5.5.5-4.7 3.4 1.8 5.4-4.6-2.8-4.6 2.8 1.8-5.4L4.5 10.5 10 10l4 0z" />
+                  </svg>
+                </div>
+                <div className="flex-1">
+                  <div className="text-sm font-medium text-gray-900">显示 AI 知识助手</div>
+                  <div className="mt-0.5 text-xs text-gray-500">在总览右下角显示机器人入口。</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAiAssistant((v) => !v)}
+                  className={`relative h-6 w-11 shrink-0 rounded-full transition ${showAiAssistant ? 'bg-blue-600' : 'bg-gray-300'}`}
+                >
+                  <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all ${showAiAssistant ? 'left-[22px]' : 'left-0.5'}`} />
+                </button>
+              </div>
+            </div>
           </div>
+        </div>
+
+        {/* 右栏：资料预览 */}
+        <div className="lg:sticky lg:top-6 lg:self-start">
+          <div className="rounded-2xl border border-blue-100 bg-gradient-to-b from-blue-50/60 to-white shadow-sm">
+            <div className="border-b border-blue-100/60 px-5 py-4">
+              <h3 className="text-sm font-semibold text-blue-900">资料预览</h3>
+            </div>
+            <div className="px-5 py-5">
+              <div className={`flex h-16 w-16 items-center justify-center rounded-2xl ${avatarBg} text-2xl font-bold text-white`}>
+                {avatarInitial}
+              </div>
+              <div className="mt-4 text-base font-semibold text-gray-900">{displayName}</div>
+              <div className="mt-1 text-xs text-gray-400">{bio.trim() || '还没有填写个人简介。'}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 底部操作栏 */}
+      <div className="flex items-center justify-between border-t border-gray-200 pt-5">
+        <p className="text-xs text-gray-400">设置仅在当前页面会话中生效</p>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={discard}
+            className="rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
+          >
+            放弃修改
+          </button>
+          <button
+            type="button"
+            onClick={save}
+            disabled={saving}
+            className="rounded-lg bg-blue-600 px-5 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {saving ? '保存中…' : '保存更改'}
+          </button>
         </div>
       </div>
     </div>
@@ -4453,13 +4847,13 @@ function ProfileView({ user, notify, onBack, onUserUpdated }) {
 
 // ============ 管理中心视图 ============
 function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategoriesChanged, onWorkspaceDeleted }) {
-  const { currentPlatform, currentWorkspace, setCurrentPlatform } = usePlatform()
+  const { currentPlatform, currentWorkspace, setCurrentPlatform, workspaces: globalWorkspaces } = usePlatform()
   const confirm = useConfirm()
   const [tab, setTab] = useState('workspace') // workspace / category
 
-  // ---- 工作空间数据 ----
-  const [workspaces, setWorkspaces] = useState([])
-  const [wsLoading, setWsLoading] = useState(false)
+  // 工作空间列表：只读全局 globalWorkspaces，不再单独 useState / 单独 fetch。
+  // 全局状态由 App 在登录/切端/增删工作空间时统一刷新，保证管理中心列表与侧边栏下拉同源。
+  const workspaces = globalWorkspaces || []
 
   // ---- 分类数据 ----
   const [categories, setCategories] = useState([])
@@ -4487,18 +4881,6 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
     }
   }
 
-  const loadWorkspaces = async () => {
-    setWsLoading(true)
-    try {
-      const rows = await fetchWorkspaces()
-      setWorkspaces(rows || [])
-    } catch (e) {
-      notify?.(`加载工作空间失败：${e.message}`)
-    } finally {
-      setWsLoading(false)
-    }
-  }
-
   const loadCategories = async () => {
     setCatLoading(true)
     try {
@@ -4511,8 +4893,8 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
     }
   }
 
+  // 首次挂载：直接拉一次大盘（工作空间列表来自全局，无需再 fetch）
   useEffect(() => {
-    loadWorkspaces()
     loadDashboard()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -4522,7 +4904,10 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
   useEffect(() => {
     if (!currentWorkspace) {
       setDashboard({ workspaceCount: 0, categoryCount: 0, resourceCount: 0, articleCount: 0, topicCount: 0 })
+      return
     }
+    // 激活工作空间就绪后，重新拉取「账号概况 / 工作空间概况」，补上此前因 currentWorkspace 为空而归零的计数。
+    loadDashboard()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentWorkspace])
 
@@ -4533,8 +4918,10 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
   }, [dashPlatform])
 
   // 全局激活端变化时，把查看端默认对齐到新激活端（用户未手动选过则跟随）
+  // 切换工作空间时立即触发一次 loadDashboard()，确保管理中心「账号概况 / 工作空间概况」马上刷新。
   useEffect(() => {
     setDashPlatform(currentPlatform)
+    loadDashboard()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentPlatform])
 
@@ -4564,8 +4951,7 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
         setCurrentPlatform(created?.platform || wsEdit.platform, created?.id)
       }
       setWsEdit(null)
-      loadWorkspaces()
-      onWorkspacesChanged?.() // 同步刷新侧边栏下拉
+      onWorkspacesChanged?.() // 同步刷新侧边栏下拉 + 全局工作空间列表
       loadDashboard()
     } catch (e) {
       notify?.(`保存失败：${e.message}`)
@@ -4611,10 +4997,9 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
       setDeleteTarget(null)
       // 删除成功后：强制清空全局状态 + 切断子路由 + 全屏锁（内部已刷新全局工作空间列表）
       await onWorkspaceDeleted?.(deletedPlatform)
-      // 无论删除的是否为当前激活端，都刷新管理中心的工作空间列表与大盘，
-      // 确保列表立即移除已删除的空间，不再出现「提示成功但列表里仍存在」的陈旧状态。
+      // 无论删除的是否为当前激活端，都刷新管理中心大盘。
+      // 工作空间列表已由全局 globalWorkspaces 驱动（onWorkspaceDeleted 内部已刷新全局），无需再单独 loadWorkspaces。
       loadDashboard()
-      loadWorkspaces()
     } catch (e) {
       notify?.(`删除失败：${e.message}`)
     } finally {
@@ -4806,12 +5191,12 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
               onClick={() => setWsEdit({ platform: '', name: '', description: '', icon: '知', color: '#2563eb', sortOrder: 99 })}
               className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700"
             >
-              + 新增端
+              + 新增空间
             </button>
           </div>
           <p className="mt-2 text-xs text-gray-400">内置 B/C 端保留原有内容；新增的端从空目录开始。</p>
 
-          {wsLoading ? (
+          {globalWorkspaces === undefined ? (
             <div className="flex min-h-[50vh] items-center justify-center">
               <LoadingDots compact />
             </div>
@@ -5294,11 +5679,55 @@ function AIRobotAvatar({ size = 'md' }) {
   )
 }
 
-function AIChatWidget({ forms = [] }) {
+// 「小知」回答卡顶部用的迷你星标（与欢迎卡片星标同款渐变）
+function XiaozhiSpark({ className = 'h-3.5 w-3.5' }) {
+  return (
+    <svg className={className} viewBox="0 0 97 91" fill="none">
+      <path d="M66.3355 33.0343L42.0799 24.1579L33.1677 0L24.2555 24.1579L0 33.0343L24.2555 41.9106L33.1677 66.0685L42.0799 41.9106L66.3355 33.0343Z" fill="url(#ai_spark_grad_1)" />
+      <path d="M97.0001 66.0685L78.694 59.3694L71.9678 41.137L65.2416 59.3694L46.9355 66.0685L65.2416 72.7676L71.9678 91L78.694 72.7676L97.0001 66.0685Z" fill="url(#ai_spark_grad_2)" />
+      <defs>
+        <linearGradient id="ai_spark_grad_1" x1="33.1677" y1="66.0686" x2="33.1677" y2="0" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#3461E5" />
+          <stop offset="1" stopColor="#82A1FF" />
+        </linearGradient>
+        <linearGradient id="ai_spark_grad_2" x1="71.9678" y1="91" x2="71.9678" y2="41.137" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#3461E5" />
+          <stop offset="1" stopColor="#82A1FF" />
+        </linearGradient>
+      </defs>
+    </svg>
+  )
+}
+
+function AIChatWidget({ onNavigate, activeView }) {
   const { currentPlatform, currentWorkspace, workspaces } = usePlatform()
-  const treeNodes = useTreeStore((s) => s.treeNodes)
   const [open, setOpen] = useState(false)
+  const panelRef = useRef(null)
+  const inputRef = useRef(null)
+  // 对话内附件卡片点击「预览」时打开的预览弹窗
+  const [previewResource, setPreviewResource] = useState(null)
+  // 点击其他功能点（activeView 变化）时自动收起 AI 对话面板
+  const prevViewRef = useRef(activeView)
+  useEffect(() => {
+    if (prevViewRef.current !== activeView) setOpen(false)
+    prevViewRef.current = activeView
+  }, [activeView])
+  // 面板打开时，点击面板以外的任意区域（包括同一视图内的其他功能按钮）也收起面板
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (e) => {
+      // 预览弹窗（portal 到 body）内的点击不算「点击其他功能」
+      if (e.target?.closest?.('[data-file-preview]')) return
+      if (panelRef.current && !panelRef.current.contains(e.target)) setOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    return () => document.removeEventListener('pointerdown', onPointerDown, true)
+  }, [open])
   const [messages, setMessages] = useState([])
+  // 长回答折叠：按消息 index 记录哪些已展开（默认折叠，>6 段才显示「展开全文」按钮）
+  const [expandedAnswers, setExpandedAnswers] = useState({})
+  const [history, setHistory] = useState([]) // 历史询问的问题（含来源 key，便于一键重问）
+  const [showHistory, setShowHistory] = useState(false) // 是否显示历史询问视图
   const [input, setInput] = useState('')
   const [robotState, setRobotState] = useState('idle') // 'idle' 待机 / 'thinking' 思考 / 'answered' 回复完成
   // 趴框视频：按 robotState 切换动画；thinking/answered 素材若尚未加载成功，自动回退，避免机器人消失或黑屏
@@ -5310,17 +5739,21 @@ function AIChatWidget({ forms = [] }) {
   const perchVideoRef = useRef(null)
   const [perchFailed, setPerchFailed] = useState(false) // 连待机视频都加载失败时，退回静态图
   const [brokenSources, setBrokenSources] = useState([]) // 已确认加载失败、需要跳过的视频源
+  const [answeredAvailable, setAnsweredAvailable] = useState(false) // HEAD 确认 answered 素材存在后才启用
   const idleOnceRef = useRef(false) // 待机动画 hover 一次后「单次完整播放」进行中标记
-  const desiredSrc = PERCH_VIDEO[robotState] || PERCH_VIDEO.idle
-  // answered 素材缺失：检索完成后不再停留在「检索动画」的冻结帧，而是回到待机姿态静止不动；
-  // thinking 状态始终渲染 thinking 动画，不会被 brokenSources 里的陈旧标记误降级成待机。
-  const answeredFallback = desiredSrc === PERCH_VIDEO.answered && brokenSources.includes(PERCH_VIDEO.answered)
-  let fallbackSrc = desiredSrc
-  if (answeredFallback) fallbackSrc = PERCH_VIDEO.idle
-  const perchSrc = fallbackSrc
+  // answered 视频只有在 HEAD 探测确认存在时才启用；未确认前一律视为缺失，
+  // 从源头避免向不存在的 ai-answered.webm 发起请求（不再出现 ERR_ABORTED）。
+  // PERCH_VIDEO.answered 预留路径保持不变：补上文件后 mount 探测返回 200 即自动生效。
+  const useAnswered = robotState === 'answered' && answeredAvailable && !brokenSources.includes(PERCH_VIDEO.answered)
+  const useThinking = robotState === 'thinking'
+  let perchSrc = PERCH_VIDEO.idle
+  if (useThinking) perchSrc = PERCH_VIDEO.thinking
+  else if (useAnswered) perchSrc = PERCH_VIDEO.answered
+  const answeredFallback = robotState === 'answered' && !useAnswered
+  // answered 素材缺失：回到待机姿态（ai-perch）并静止停在尾帧，不停留在检索动画的中间帧
   const shouldFreeze = answeredFallback
   // 检索中（thinking / answered 有素材时）循环播放；待机默认停在首帧，hover 一次触发单次播放
-  const perchShouldPlay = robotState === 'thinking' || (robotState === 'answered' && !answeredFallback)
+  const perchShouldPlay = useThinking || useAnswered
 
   useEffect(() => {
     const v = perchVideoRef.current
@@ -5362,12 +5795,9 @@ function AIChatWidget({ forms = [] }) {
   // 避免「thinking → answered」切换瞬间才 404 再回退，引发视频重建/闪烁卡顿。
   useEffect(() => {
     let cancelled = false
-    const markAnsweredBroken = () => {
-      setBrokenSources((prev) => (prev.includes(PERCH_VIDEO.answered) ? prev : [...prev, PERCH_VIDEO.answered]))
-    }
     fetch(PERCH_VIDEO.answered, { method: 'HEAD' })
-      .then((r) => { if (!cancelled && !r.ok) markAnsweredBroken() })
-      .catch(() => { if (!cancelled) markAnsweredBroken() })
+      .then((r) => { if (!cancelled) setAnsweredAvailable(!!r.ok) })
+      .catch(() => { if (!cancelled) setAnsweredAvailable(false) })
     return () => { cancelled = true }
   }, [])
 
@@ -5384,6 +5814,8 @@ function AIChatWidget({ forms = [] }) {
     }
   }
   const listRef = useRef(null)
+  // 指向最新一条用户消息的 DOM 节点，用于发送后精确定位滚动（避免被底部输入框遮挡）
+  const userMsgAnchorRef = useRef(null)
   // 右下角机器人：可拖拽悬浮定位
   const robotRef = useRef(null)
   const dragRef = useRef({ active: false, startX: 0, startY: 0, startLeft: 0, startTop: 0, moved: false })
@@ -5457,69 +5889,78 @@ function AIChatWidget({ forms = [] }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // 新消息或打开面板时，滚动到底部
+  // 判断用户是否停在滚动容器底部附近（距底 < 100px 才允许自动滚；用户向上翻旧消息时不强制拉回）
+  const isNearBottom = () => {
+    const el = listRef.current
+    if (!el) return false
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 100
+  }
+
+  // 消息列表滚动定位：
+  // 1) 最新一条是用户消息 → 滚到该消息位置（中上部，预留顶部/底部输入框高度）
+  // 2) 其他情况（AI 回答、thinking）→ 仅当用户原本在底部附近才滚到底
   useEffect(() => {
-    if (open && listRef.current) {
+    if (!open || !listRef.current) return
+
+    const lastMsg = messages[messages.length - 1]
+    if (lastMsg?.role === 'user' && userMsgAnchorRef.current) {
+      requestAnimationFrame(() => {
+        const el = userMsgAnchorRef.current
+        if (!el) return
+        const container = listRef.current
+        if (!container) return
+        // 让用户消息出现在可视区中上部：offsetTop - 80px（顶部留白，避免贴顶）
+        container.scrollTop = Math.max(0, el.offsetTop - 80)
+      })
+      return
+    }
+
+    if (isNearBottom()) {
       listRef.current.scrollTop = listRef.current.scrollHeight
     }
   }, [messages, open])
 
-  // 依据扁平 treeNodes 构建目录层级（与左侧侧边栏一致：parent_id 挂载 + sort_order 升序）
-  const buildTreeForChat = (nodes) => {
-    const map = new Map()
-    nodes.forEach((n) => map.set(n.id, { ...n, children: [] }))
-    const roots = []
-    map.forEach((node) => {
-      if (node.parent_id && map.has(node.parent_id)) {
-        map.get(node.parent_id).children.push(node)
-      } else {
-        roots.push(node)
-      }
-    })
-    return roots.sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
-  }
+  // 知识库检索兜底文案（检索无结果时）
+  const EMPTY_RESULT_MSG = '未找到相关记录，可以换个关键词或补充资料'
 
-  // 基于当前工作空间真实数据生成快捷问题回复
-  const buildQuickAnswer = (key) => {
-    const wsName = currentWorkspace?.name || currentPlatform
-    if (key === 'next') {
-      if (workspaces.length === 0) {
-        return '你还没有创建工作空间。建议先到首页点击「开始创建空间」，创建后再来建立知识库目录。'
-      }
-      const dirs = buildTreeForChat(treeNodes)
-      if (dirs.length === 0) {
-        return `你已经创建了工作空间「${wsName}」，但还没有知识库目录。建议去左侧「新增知识库」建立第一层目录。`
-      }
-      return `工作空间「${wsName}」已有 ${dirs.length} 个一级目录。接下来可以：\n1. 点「查看知识库目录」浏览现有目录；\n2. 在左侧「新增知识库」继续完善结构；\n3. 上传手边表单到对应目录。`
+  // 统一检索入口：关键词模糊匹配 kb_topics + kb_articles + kb_stage_resources + kb_tree_nodes，返回 { content, results }
+  // results 为所有命中卡片数据；results 为空时用兜底文案。
+  const buildRetrievalAnswer = async (text) => {
+    const results = await searchKnowledgeBase(text, currentPlatform, currentWorkspace?.id)
+    if (!results || results.length === 0) {
+      return { content: EMPTY_RESULT_MSG, results: [] }
     }
-    if (key === 'tree') {
-      const dirs = buildTreeForChat(treeNodes)
-      if (dirs.length === 0) {
-        return '当前工作空间还没有知识库目录，先去左侧「新增知识库」创建吧。'
-      }
-      const lines = []
-      const walk = (nodes, depth) => {
-        nodes.forEach((n) => {
-          lines.push('  '.repeat(depth) + '· ' + (n.name || '未命名'))
-          walk(n.children || [], depth + 1)
-        })
-      }
-      walk(dirs, 0)
-      return `当前工作空间「${wsName}」的知识库目录如下：\n${lines.join('\n')}`
-    }
-    if (key === 'forms') {
-      if (!forms || forms.length === 0) {
-        return '当前工作空间还没有上传手边表单。可以选一个目录，把常用表单文件上传进来。'
-      }
-      const byCat = {}
-      forms.forEach((f) => {
-        const c = f.category || '其他分类'
-        byCat[c] = (byCat[c] || 0) + 1
+    // 调用后端 RAG 接口（DeepSeek），由后端拼 system prompt 并调用 LLM；前端只负责把检索到的 top 5 片段传过去
+    try {
+      const resp = await fetch('/api/ai/rag-answer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          question: text,
+          sources: results.slice(0, 5).map((r) => ({
+            title: r.title || r.name || '',
+            summary: r.summary || r.category || r.type || '',
+            content: r.content || '', // 附件/文章正文片段（可能为空，由后端优先使用，空则降级用 summary）
+          })),
+        }),
       })
-      const lines = Object.keys(byCat).map((c) => `${c}：${byCat[c]} 个`)
-      return `当前工作空间共有 ${forms.length} 个手边表单：\n${lines.join('\n')}`
+      if (!resp.ok) throw new Error(`rag-answer ${resp.status}`)
+      const data = await resp.json()
+      return {
+        content: data?.content || `为你找到 ${results.length} 条相关内容：`,
+        results,
+      }
+    } catch (e) {
+      // 后端不可用时降级为纯检索卡片模式（保持原有交互，不影响展示）
+      console.warn('[AI RAG] 后端调用失败，降级为检索卡片:', e?.message || e)
+      const hasDir = results.some((r) => r.type === 'dir')
+      const hasDoc = results.some((r) => r.type !== 'dir')
+      let lead
+      if (hasDir && !hasDoc) lead = '找到以下相关目录/资料：'
+      else if (hasDir && hasDoc) lead = `为你找到 ${results.length} 条相关内容（含相关目录/资料）：`
+      else lead = `为你找到 ${results.length} 条相关内容：`
+      return { content: lead, results }
     }
-    return ''
   }
 
   // 新建对话：清空聊天记录，回到欢迎卡片 / 快捷问题状态
@@ -5527,6 +5968,54 @@ function AIChatWidget({ forms = [] }) {
     setMessages([])
     setInput('')
     setRobotState('idle')
+  }
+
+  const historyKey = `kb_ai_history_${currentPlatform}`
+  // 读取当前平台下的历史询问（localStorage 持久化，跨会话保留，最多 30 条）
+  useEffect(() => {
+    setShowHistory(false)
+    try {
+      const raw = localStorage.getItem(historyKey)
+      setHistory(raw ? JSON.parse(raw) : [])
+    } catch {
+      setHistory([])
+    }
+  }, [historyKey])
+
+  const recordHistory = (text, key) => {
+    setHistory((prev) => {
+      const next = [{ text, key, ts: Date.now() }, ...prev.filter((h) => h.text !== text)].slice(0, 30)
+      try { localStorage.setItem(historyKey, JSON.stringify(next)) } catch {}
+      return next
+    })
+  }
+
+  // 删除单条历史询问
+  const removeHistory = (ts) => {
+    setHistory((prev) => {
+      const next = prev.filter((h) => h.ts !== ts)
+      try { localStorage.setItem(historyKey, JSON.stringify(next)) } catch {}
+      return next
+    })
+  }
+
+  // 清空全部历史询问
+  const clearHistory = () => {
+    setHistory([])
+    try { localStorage.removeItem(historyKey) } catch {}
+  }
+
+  // 点击历史项 → 一键重问同一条问题（按来源 key 走对应查询，自由输入走整体检索）
+  const askFromHistory = (item) => {
+    if (robotState === 'thinking') return
+    setShowHistory(false)
+    setMessages((prev) => [...prev, { role: 'user', content: item.text }])
+    recordHistory(item.text, item.key)
+    let builder = () => buildRetrievalAnswer(item.text)
+    if (item.key === 'tree') builder = buildDirectoryAnswer
+    else if (item.key === 'forms') builder = buildFormsAnswer
+    else if (item.key === 'next') builder = buildNextStepAnswer
+    runThinkingFlow(builder)
   }
 
   // 思考态由「实际请求 + 最低展示时长」共同决定：thinking 视频是循环素材，不写死素材时长
@@ -5540,6 +6029,7 @@ function AIChatWidget({ forms = [] }) {
   // 3) 只有两者都完成后才切 answered；4) 约 2.5s 后回 idle；超时/异常则给出兜底并恢复输入。
   const runThinkingFlow = (buildAnswer) => {
     setRobotState('thinking')
+    console.log('[AI状态] → thinking')
     const queryPromise = new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('AI 检索超时')), AI_REQUEST_TIMEOUT_MS)
       Promise.resolve()
@@ -5550,21 +6040,104 @@ function AIChatWidget({ forms = [] }) {
     const minDelay = new Promise((resolve) => setTimeout(resolve, MIN_THINKING_MS))
     Promise.all([queryPromise, minDelay])
       .then(([answer]) => {
-        setMessages((prev) => [...prev, { role: 'ai', content: answer }])
+        const msg = typeof answer === 'string'
+          ? { role: 'ai', content: answer }
+          : { role: 'ai', content: answer?.content, results: answer?.results || [] }
+        setMessages((prev) => [...prev, msg])
         setRobotState('answered')
+        console.log('[AI状态] → answered', { content: answer?.content ?? answer, resultCount: answer?.results?.length ?? 0 })
         setTimeout(() => setRobotState((prev) => (prev === 'answered' ? 'idle' : prev)), 2500)
       })
-      .catch(() => {
+      .catch((err) => {
         // 查询异常或超时：给出兜底提示并恢复输入（回 idle，解除输入框/快捷按钮禁用）
+        console.warn('[AI状态] 查询异常/超时 → idle', err?.message || err)
         setMessages((prev) => [...prev, { role: 'ai', content: '抱歉，检索暂时不可用或超时，请稍后再试。' }])
         setRobotState('idle')
       })
   }
 
-  const handleQuickQuestion = (key, text) => {
-    if (robotState === 'thinking') return
+  // —— 快捷问题①：下一步怎么做？根据工作空间/目录/附件给引导 ——
+  const buildNextStepAnswer = async () => {
+    const [nodes, resources] = await Promise.all([fetchTreeNodes(currentPlatform), fetchAllStageResources()])
+    console.log('[AI快捷·下一步] 上下文:', {
+      workspaceCount: workspaces.length,
+      currentWorkspace: currentWorkspace?.name || null,
+      dirCount: nodes?.length || 0,
+      resourceCount: resources?.length || 0,
+    })
+    let content
+    if (workspaces.length === 0 || !currentWorkspace) {
+      content = '当前还没有工作空间，先去「新增知识库」创建一个工作空间，再往里建目录、上传资料。'
+    } else if (!nodes || nodes.length === 0) {
+      content = '工作空间已就绪，但还没有目录。下一步建议：在左侧新建目录节点（如「战略定位与规划」），先把知识分类搭起来。'
+    } else if (!resources || resources.length === 0) {
+      content = `已有 ${nodes.length} 个目录，但还没有附件。下一步建议：进入具体目录上传文档 / 表格，充实行业洞察、产品定位等资料。`
+    } else {
+      content = `知识库结构已完善：${nodes.length} 个目录、${resources.length} 个附件。可以继续补充资料，或点下方目录 / 附件卡片直接查看。`
+    }
+    const results = (nodes || []).map((n) => ({
+      type: 'dir',
+      id: `dir-${n.id}`,
+      nodeId: n.id,
+      title: n.name || '未命名目录',
+      summary: n.description || '知识库目录',
+      category: '目录',
+    }))
+    return { content, results }
+  }
+
+  // —— 快捷问题②：查看知识库目录（列出当前工作空间的 kb_tree_nodes） ——
+  const buildDirectoryAnswer = async () => {
+    const nodes = await fetchTreeNodes(currentPlatform)
+    console.log('[AI快捷·查看知识库目录] 结果行数:', nodes?.length || 0, nodes?.map((n) => n.name))
+    if (!nodes || nodes.length === 0) {
+      return { content: '当前工作空间下还没有目录，可先在左侧「知识库」里新建目录节点。', results: [] }
+    }
+    const results = nodes.map((n) => ({
+      type: 'dir',
+      id: `dir-${n.id}`,
+      nodeId: n.id,
+      title: n.name || '未命名目录',
+      summary: n.description || '知识库目录',
+      category: '目录',
+    }))
+    return { content: `当前工作空间下共有 ${nodes.length} 个目录：`, results }
+  }
+
+  // —— 快捷问题③：手边表单有哪些（列出当前工作空间的 kb_stage_resources） ——
+  const buildFormsAnswer = async () => {
+    const resources = await fetchAllStageResources()
+    console.log('[AI快捷·手边表单] 结果行数:', resources?.length || 0, resources?.map((r) => r.name || r.file_name))
+    if (!resources || resources.length === 0) {
+      return { content: '当前工作空间下还没有附件，可到对应目录里上传文档 / 表格。', results: [] }
+    }
+    const results = resources.map((r) => ({
+      type: 'resource',
+      id: r.id,
+      title: r.name || r.file_name || '未命名资源',
+      summary: r.file_name || r.name || '',
+      category: r.category || '其他分类',
+      fileName: r.file_name || r.name || 'download',
+      fileUrl: r.file_url || r.storage_path || '',
+    }))
+    return { content: `为你找到 ${resources.length} 个附件：`, results }
+  }
+
+  const handleQuickQuestion = (key, text, e) => {
+    e?.stopPropagation()
+    console.log('[AI快捷·点击]', { key, text, robotState })
+    if (robotState === 'thinking') {
+      console.warn('[AI快捷·点击] 正在思考中，忽略本次点击')
+      return
+    }
     setMessages((prev) => [...prev, { role: 'user', content: text }])
-    runThinkingFlow(() => buildQuickAnswer(key))
+    recordHistory(text, key)
+    console.log('[AI快捷·点击] 用户消息已上屏，即将进入 thinking')
+    let builder
+    if (key === 'tree') builder = buildDirectoryAnswer
+    else if (key === 'forms') builder = buildFormsAnswer
+    else builder = buildNextStepAnswer
+    runThinkingFlow(builder)
   }
 
   const sendMessage = () => {
@@ -5572,8 +6145,8 @@ function AIChatWidget({ forms = [] }) {
     if (!text || robotState === 'thinking') return
     setMessages((prev) => [...prev, { role: 'user', content: text }])
     setInput('')
-    // 自由输入暂用模拟回复占位（后续再接真实 RAG）
-    runThinkingFlow(() => '（小知思考中）这是模拟回复，后续将接入知识库检索能力。你可以先点上方快捷问题，我会基于当前工作空间真实数据回答。')
+    recordHistory(text, 'free')
+    runThinkingFlow(() => buildRetrievalAnswer(text))
   }
 
   const handleKeyDown = (e) => {
@@ -5675,6 +6248,82 @@ function AIChatWidget({ forms = [] }) {
     },
   ]
 
+  // 附件图标：按真实文件后缀取图标与配色（与附件列表保持一致）
+  const resourceIconMeta = (r) => {
+    const ext = String(r.fileName || r.title || '').split('.').pop().toLowerCase()
+    if (ext === 'docx') return { Icon: WordFileIcon, cls: 'text-blue-600', bg: 'bg-blue-50' }
+    if (ext === 'xlsx') return { Icon: ExcelFileIcon, cls: 'text-emerald-600', bg: 'bg-emerald-50' }
+    if (ext === 'md' || ext === 'txt') return { Icon: MdFileIcon, cls: 'text-gray-600', bg: 'bg-gray-100' }
+    return { Icon: FileIcon, cls: 'text-sky-600', bg: 'bg-sky-50' }
+  }
+
+  // 附件卡片：圆角浅色背景 + 图标/名称/文件名/分类 + 预览/下载小按钮
+  const renderResourceCard = (r, j) => {
+    const { Icon, cls, bg } = resourceIconMeta(r)
+    return (
+      <div key={r.id || j} className="rounded-xl border border-blue-100/80 bg-blue-50/60 p-3">
+        <div className="flex items-start gap-2.5">
+          <span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${bg}`}>
+            <Icon className={`h-4 w-4 ${cls}`} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-sm font-medium text-gray-800">{r.title}</div>
+            <div className="mt-0.5 truncate text-xs text-gray-400">{r.fileName || r.summary}</div>
+            <span className="mt-1.5 inline-block rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-blue-600">
+              {r.category || '其他分类'}
+            </span>
+          </div>
+        </div>
+        <div className="mt-2 flex items-center justify-end gap-2">
+          <button
+            onClick={() => setPreviewResource({ id: r.id, fileName: r.fileName || r.title, name: r.title, fileUrl: r.fileUrl || '' })}
+            className="flex items-center gap-1 rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
+          >
+            <EyeIcon className="h-3.5 w-3.5" />
+            预览
+          </button>
+          <button
+            onClick={() => downloadFile({ fileUrl: r.fileUrl, fileName: r.fileName, title: r.title })}
+            className="flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-500 transition hover:border-blue-200 hover:text-blue-600"
+          >
+            <DownloadIcon className="h-3.5 w-3.5" />
+            下载
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  // 非附件类结果（文章 / 专题 / 目录）的来源卡片
+  const renderLinkCard = (r, j) => (
+    <button
+      key={r.id || j}
+      onClick={() => {
+        if (r.type === 'topic' && r.stageNo && r.topicId) onNavigate(`topic:${r.stageNo}:${r.topicId}`)
+        else if (r.type === 'dir' && r.nodeId) onNavigate(`node:${r.nodeId}`)
+        else if (r.type === 'article' && r.stageNo && r.articleId) onNavigate(`article:${r.stageNo}:${r.topicId}:custom:${r.articleId}`)
+      }}
+      className="flex w-full items-start gap-2.5 rounded-xl border border-gray-100 bg-gray-50/70 px-3 py-2.5 text-left transition hover:border-blue-200 hover:bg-blue-50/60"
+    >
+      {r.type === 'article' ? (
+        <FileIcon className="mt-0.5 h-4 w-4 shrink-0 text-blue-500" />
+      ) : r.type === 'dir' ? (
+        <FolderIcon className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+      ) : (
+        <BookIcon className="mt-0.5 h-4 w-4 shrink-0 text-indigo-500" />
+      )}
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-sm font-medium text-gray-800">{r.title}</span>
+        <span className="mt-0.5 line-clamp-2 block text-xs text-gray-400">{r.summary}</span>
+        <span className={`mt-1 inline-block rounded px-1.5 py-0.5 text-[10px] font-medium ${r.type === 'article' ? 'bg-blue-50 text-blue-600' : r.type === 'dir' ? 'bg-amber-50 text-amber-600' : 'bg-indigo-50 text-indigo-600'}`}>
+          {r.type === 'article' ? '文章' : r.type === 'dir' ? '目录' : '专题'}
+        </span>
+      </span>
+    </button>
+  )
+
+  const SOURCE_LABELS = { article: '文章', dir: '目录', topic: '专题', resource: '附件' }
+
   return (
     <>
       {/* 触发按钮：右下角悬浮机器人（可拖拽，待机透明视频，短距离点击展开面板） */}
@@ -5725,7 +6374,7 @@ function AIChatWidget({ forms = [] }) {
 
       {/* 对话面板 */}
       {open && (
-        <div className="kb-ai-panel-in fixed bottom-6 right-6 z-[110] flex h-[500px] w-[380px] flex-col overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-2xl">
+        <div ref={panelRef} className="kb-ai-panel-in fixed bottom-6 right-6 z-[110] flex h-[620px] w-[480px] flex-col overflow-hidden rounded-2xl bg-white shadow-[0_0_30px_rgba(37,99,235,0.2)]">
           {/* 头部：机器人小头像 + 标题 + 状态 + 新建/关闭 */}
           <div className="flex items-center gap-3 border-b border-gray-100 bg-white px-4 py-3">
             <AIRobotAvatar size="sm" />
@@ -5735,6 +6384,15 @@ function AIChatWidget({ forms = [] }) {
                 {workspaces.length === 0 ? '未创建工作空间' : currentWorkspace?.name || currentPlatform}
               </p>
             </div>
+            <button
+              onClick={() => setShowHistory((v) => !v)}
+              title="历史询问"
+              className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
+                showHistory ? 'bg-blue-50 text-blue-600' : 'text-gray-400 hover:bg-gray-100 hover:text-gray-600'
+              }`}
+            >
+              <ClockIcon className="h-4 w-4" />
+            </button>
             <button
               onClick={clearChat}
               title="新建对话 / 清空聊天记录"
@@ -5757,13 +6415,76 @@ function AIChatWidget({ forms = [] }) {
 
           {/* 内容区：欢迎卡片 + 快捷问题（未对话） 或 消息列表（已对话） */}
           <div ref={listRef} className="flex-1 overflow-y-auto bg-[#f7f8fa] px-4 py-4">
-            {messages.length === 0 ? (
+            {showHistory ? (
+              <div className="flex h-full flex-col">
+                <div className="mb-3 flex items-center justify-between">
+                  <h4 className="text-sm font-semibold text-gray-800">历史询问</h4>
+                  <div className="flex items-center gap-3">
+                    {history.length > 0 && (
+                      <button
+                        onClick={clearHistory}
+                        className="text-xs font-medium text-gray-400 transition hover:text-red-500"
+                      >
+                        清空全部
+                      </button>
+                    )}
+                    <button
+                      onClick={() => setShowHistory(false)}
+                      className="text-xs font-medium text-gray-400 transition hover:text-blue-600"
+                    >
+                      返回对话
+                    </button>
+                  </div>
+                </div>
+                {history.length === 0 ? (
+                  <PageState type="empty" compact title="暂无历史询问" description="去问问小知吧" />
+                ) : (
+                  <div className="space-y-2">
+                    {history.map((h, i) => (
+                      <button
+                        key={`${h.ts}-${i}`}
+                        onClick={() => askFromHistory(h)}
+                        disabled={robotState === 'thinking'}
+                        className="group flex w-full items-center gap-3 rounded-xl border border-gray-100 bg-white px-3.5 py-3 text-left shadow-sm transition hover:border-blue-200 hover:shadow disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <ClockIcon className="h-4 w-4 shrink-0 text-gray-300 transition group-hover:text-blue-500" />
+                        <span className="min-w-0 flex-1 truncate text-sm font-medium text-gray-700">{h.text}</span>
+                        <span
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            removeHistory(h.ts)
+                          }}
+                          title="删除该条历史"
+                          className="shrink-0 rounded-md p-1 text-gray-300 transition hover:bg-red-50 hover:text-red-500"
+                        >
+                          <TrashIcon className="h-4 w-4" />
+                        </span>
+                        <svg className="h-4 w-4 shrink-0 text-gray-300 transition group-hover:text-blue-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M9 18l6-6-6-6" />
+                        </svg>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : messages.length === 0 ? (
               <div className="flex flex-col gap-4">
                 {/* 欢迎卡片 */}
                 <div className="rounded-2xl border border-blue-100 bg-gradient-to-br from-blue-50 to-sky-100 p-4 shadow-sm">
                   <div className="flex items-center gap-1.5">
-                    <svg className="h-4 w-4 text-blue-500" viewBox="0 0 24 24" fill="currentColor">
-                      <path d="M12 2l1.9 5.3L19.5 9l-5.6 4.3L15.7 19 12 15.5 8.3 19l1.8-5.7L4.5 9l5.6-1.7L12 2z" />
+                    <svg className="h-4 w-4" viewBox="0 0 97 91" fill="none">
+                      <path d="M66.3355 33.0343L42.0799 24.1579L33.1677 0L24.2555 24.1579L0 33.0343L24.2555 41.9106L33.1677 66.0685L42.0799 41.9106L66.3355 33.0343Z" fill="url(#linear_fill_289_1)" />
+                      <path d="M97.0001 66.0685L78.694 59.3694L71.9678 41.137L65.2416 59.3694L46.9355 66.0685L65.2416 72.7676L71.9678 91L78.694 72.7676L97.0001 66.0685Z" fill="url(#linear_fill_289_2)" />
+                      <defs>
+                        <linearGradient id="linear_fill_289_1" x1="33.1677" y1="66.0686" x2="33.1677" y2="0" gradientUnits="userSpaceOnUse">
+                          <stop offset="0" stopColor="#3461E5" />
+                          <stop offset="1" stopColor="#82A1FF" />
+                        </linearGradient>
+                        <linearGradient id="linear_fill_289_2" x1="71.9678" y1="91" x2="71.9678" y2="41.137" gradientUnits="userSpaceOnUse">
+                          <stop offset="0" stopColor="#3461E5" />
+                          <stop offset="1" stopColor="#82A1FF" />
+                        </linearGradient>
+                      </defs>
                     </svg>
                     <span className="text-xs font-medium text-blue-600">知识库向导</span>
                   </div>
@@ -5777,7 +6498,7 @@ function AIChatWidget({ forms = [] }) {
                 {quickQuestions.map((q) => (
                   <button
                     key={q.key}
-                    onClick={() => handleQuickQuestion(q.key, q.text)}
+                    onClick={(e) => handleQuickQuestion(q.key, q.text, e)}
                     disabled={robotState === 'thinking'}
                     className="group flex w-full items-center gap-3 rounded-xl border border-gray-100 bg-white px-3.5 py-3 text-left shadow-sm transition hover:border-blue-200 hover:shadow disabled:cursor-not-allowed disabled:opacity-50"
                   >
@@ -5791,21 +6512,136 @@ function AIChatWidget({ forms = [] }) {
               </div>
             ) : (
               <div className="space-y-3">
-                {messages.map((m, i) =>
-                  m.role === 'user' ? (
-                    <div key={i} className="flex justify-end">
-                      <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-blue-600 px-3.5 py-2.5 text-sm text-white">
-                        {m.content}
+                {messages.map((m, i) => {
+                  if (m.role === 'user') {
+                    return (
+                      <div
+                        key={i}
+                        className="flex justify-end"
+                        ref={i === messages.length - 1 ? userMsgAnchorRef : null}
+                      >
+                        <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-blue-600 px-3.5 py-2.5 text-sm text-white shadow-sm">
+                          {m.content}
+                        </div>
                       </div>
-                    </div>
-                  ) : (
+                    )
+                  }
+                  const prev = messages[i - 1]
+                  const queryText = prev && prev.role === 'user' ? prev.content : ''
+                  const results = Array.isArray(m.results) ? m.results : []
+                  const resourceResults = results.filter((r) => r.type === 'resource')
+                  const otherResults = results.filter((r) => r.type !== 'resource')
+                  const isNoResult = m.content === EMPTY_RESULT_MSG
+                  const isAttachmentOnly = results.length > 0 && resourceResults.length === results.length
+
+                  // 1) 无结果兜底卡：浅蓝卡片 + 小知图标 + 两个可点击建议
+                  if (isNoResult) {
+                    return (
+                      <div key={i} className="flex justify-start">
+                        <div className="w-full max-w-[92%] rounded-2xl rounded-bl-sm border border-blue-100 bg-gradient-to-br from-blue-50 to-sky-50 p-3.5 shadow-sm">
+                          <div className="flex items-start gap-2.5">
+                            <AIRobotAvatar size="sm" />
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-medium text-blue-600">小知</div>
+                              <p className="mt-1 text-sm leading-relaxed text-gray-700">
+                                暂时没找到和“<span className="font-medium text-blue-600">{queryText}</span>”相关的资料
+                              </p>
+                              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                                <button
+                                  onClick={() => {
+                                    inputRef.current?.focus()
+                                    inputRef.current?.select?.()
+                                  }}
+                                  className="rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 text-xs font-medium text-blue-600 shadow-sm transition hover:bg-blue-50"
+                                >
+                                  换个关键词
+                                </button>
+                                <button
+                                  onClick={(e) => handleQuickQuestion('tree', '查看知识库目录', e)}
+                                  disabled={robotState === 'thinking'}
+                                  className="rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 text-xs font-medium text-blue-600 shadow-sm transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                  查看全部目录
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  }
+
+                  // 2) 附件推荐卡：标题「为你找到以下附件」 + 附件卡片列表
+                  if (isAttachmentOnly) {
+                    return (
+                      <div key={i} className="flex justify-start">
+                        <div className="w-full max-w-[92%] rounded-2xl rounded-bl-sm border border-gray-100 bg-white p-3.5 shadow-sm">
+                          <div className="flex items-center gap-1.5">
+                            <XiaozhiSpark />
+                            <span className="text-xs font-medium text-blue-600">小知回答</span>
+                          </div>
+                          <div className="mt-1.5 flex items-baseline gap-1.5">
+                            <span className="text-sm font-medium text-gray-800">为你找到以下附件</span>
+                            <span className="text-xs text-gray-400">共 {resourceResults.length} 个</span>
+                          </div>
+                          <div className="mt-2.5 space-y-2">
+                            {resourceResults.map((r, j) => renderResourceCard(r, j))}
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  }
+
+                  // 3) 普通回答卡：白色圆角气泡 + 顶部「小知回答」 + 正文分段 + 来源标签
+                  const paragraphs = String(m.content || '').split(/\n+/).map((s) => s.trim()).filter(Boolean)
+                  const sourceCounts = {}
+                  results.forEach((r) => {
+                    const label = SOURCE_LABELS[r.type]
+                    if (label) sourceCounts[label] = (sourceCounts[label] || 0) + 1
+                  })
+                  const sourceTags = Object.entries(sourceCounts).map(([label, count]) => ({ label, count }))
+                  return (
                     <div key={i} className="flex justify-start">
-                      <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-bl-sm border border-gray-100 bg-white px-3.5 py-2.5 text-sm text-gray-700 shadow-sm">
-                        {m.content}
+                      <div className="max-w-[92%] rounded-2xl rounded-bl-sm border border-gray-100 bg-white px-3.5 py-3 shadow-sm">
+                        <div className="flex items-center gap-1.5">
+                          <XiaozhiSpark />
+                          <span className="text-xs font-medium text-blue-600">小知回答</span>
+                        </div>
+                        <div className="mt-1.5 space-y-1.5">
+                          {(paragraphs.length ? paragraphs : ['']).map((p, k) => (
+                            <p key={k} className={`whitespace-pre-wrap text-sm leading-relaxed text-gray-700 ${
+                              !expandedAnswers[i] && k > 2 ? 'hidden' : ''
+                            }`}>{renderInlineMarkdown(p)}</p>
+                          ))}
+                          {paragraphs.length > 3 && (
+                            <button
+                              onClick={() => setExpandedAnswers((prev) => ({ ...prev, [i]: !prev[i] }))}
+                              className="mt-1 text-xs font-medium text-blue-600 hover:text-blue-700"
+                            >
+                              {expandedAnswers[i] ? '收起' : `展开全文（${paragraphs.length - 3} 段）`}
+                            </button>
+                          )}
+                        </div>
+                        {(otherResults.length > 0 || resourceResults.length > 0) && (
+                          <div className="mt-2.5 space-y-2">
+                            {otherResults.map((r, j) => renderLinkCard(r, j))}
+                            {resourceResults.map((r, j) => renderResourceCard(r, j))}
+                          </div>
+                        )}
+                        {sourceTags.length > 0 && (
+                          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-gray-100 pt-2">
+                            <span className="text-[11px] text-gray-400">来源</span>
+                            {sourceTags.map((t) => (
+                              <span key={t.label} className="rounded-md bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-600">
+                                {t.label}{t.count > 1 ? ` ×${t.count}` : ''}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     </div>
                   )
-                )}
+                })}
                 {robotState === 'thinking' && (
                   <div className="flex justify-start">
                     <div className="flex items-center gap-2 rounded-2xl rounded-bl-sm border border-gray-100 bg-white px-3.5 py-3 text-sm text-gray-500 shadow-sm">
@@ -5822,9 +6658,11 @@ function AIChatWidget({ forms = [] }) {
             )}
           </div>
 
-          {/* 底部输入区 */}
-          <div className="flex items-center gap-2 border-t border-gray-100 bg-white px-3 py-3">
+          {/* 底部输入区（历史视图下隐藏） */}
+          {!showHistory && (
+            <div className="flex items-center gap-2 border-t border-gray-100 bg-white px-3 py-3">
             <input
+              ref={inputRef}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
@@ -5843,6 +6681,7 @@ function AIChatWidget({ forms = [] }) {
               </svg>
             </button>
           </div>
+          )}
         </div>
       )}
 
@@ -5850,7 +6689,7 @@ function AIChatWidget({ forms = [] }) {
       {open && (
         <div
           className="pointer-events-auto fixed z-[105]"
-          style={{ right: '159px', bottom: '516px', width: '110px' }}
+          style={{ right: '209px', bottom: '636px', width: '110px' }}
           onMouseEnter={handlePerchEnter}
         >
           {perchFailed ? (
@@ -5888,6 +6727,11 @@ function AIChatWidget({ forms = [] }) {
           )}
         </div>
       )}
+
+      {/* 对话内附件「预览」弹窗 */}
+      {previewResource && (
+        <FilePreviewModal resource={previewResource} onClose={() => setPreviewResource(null)} />
+      )}
     </>
   )
 }
@@ -5907,6 +6751,22 @@ export default function App() {
     }
   }
   const [currentPlatform, _setCurrentPlatform] = useState(readSavedPlatform)
+
+  // 启动时清理 localStorage 中残留的旧值「B端」：
+  // 真实工作空间记录的 platform 为工作空间名称（如「B端知识库」），不再是硬编码端代码「B端」。
+  // 旧代码可能把「B端」写进 current_workspace，导致与 kb_workspaces.platform 对不上，
+  // 进而 currentWorkspace 为 null、目录树/角标/管理中心数量全部为空。
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(PLATFORM_STORAGE_KEY)
+      if (saved && saved === 'B端') {
+        localStorage.removeItem(PLATFORM_STORAGE_KEY)
+        console.warn('[启动清理] localStorage.current_workspace 残留旧代码「B端」，已清除，将按偏好/首个工作空间回填')
+      }
+    } catch {
+      // localStorage 不可用时静默降级
+    }
+  }, [])
 
   // 切换端时：进入加载中状态（带全屏遮罩）+ 请求锁（防止连续切换时旧请求回写）
   const [switchLoading, setSwitchLoading] = useState(false)
@@ -6141,13 +7001,21 @@ export default function App() {
       // 不能直接用闭包里的 currentWorkspace——异步切端时它仍是旧端对象，会导致取回旧端分类。
       const wsId = (wsRowsCache || []).find((w) => w.platform === platform)?.id
 
+      // ===== 调试日志：打印加载时的全局状态 =====
+      console.log('[reloadAllForPlatform]', {
+        platform,
+        wsId,
+        wsRowsCount: wsRowsCache?.length || 0,
+        wsNames: wsRowsCache?.map((w) => w.name) || [],
+      })
+
       // 并行发起（互不依赖）：资源 / 统计 / 分类 / 目录树，一次性拿全
       const [stageResourceRows, stats, catRows] = await withTimeout(
         Promise.all([
-          fetchAllStageResources(),
+          fetchAllStageResources(wsId),
           fetchOverviewStats(),
           fetchCategories(wsId, platform),
-          useTreeStore.getState().loadTree(platform).catch(() => []),
+          useTreeStore.getState().loadTree(platform, wsId).catch(() => []),
         ]),
         8000,
         '切换端数据加载',
@@ -6302,10 +7170,16 @@ export default function App() {
         } catch {}
       }
       let target = null
+      // 1) 优先按用户偏好 active_workspace_id（workspace_id）定位工作空间
       if (pref?.active_workspace_id && wsList.some((w) => w.id === pref.active_workspace_id)) {
         target = wsList.find((w) => w.id === pref.active_workspace_id)?.platform
       }
-      // 无记录 / 记录失效 → 默认第一个工作空间；连工作空间都没有则保持现状（走引导页）
+      // 2) 兼容旧 localStorage：若 saved 值能匹配某工作空间.platform，则直接采用
+      if (!target) {
+        const saved = (() => { try { return localStorage.getItem(PLATFORM_STORAGE_KEY) } catch { return null } })()
+        if (saved && wsList.some((w) => w.platform === saved)) target = saved
+      }
+      // 3) 无记录 / 记录失效 → 默认第一个工作空间；连工作空间都没有则保持现状（走引导页）
       if (!target && wsList.length) target = wsList[0].platform
       if (target && target !== currentPlatform) {
         prefResolvingRef.current = true // 抑制 [currentPlatform] effect，避免重复加载
@@ -6330,6 +7204,21 @@ export default function App() {
     deleteOrphanTreeNodes()
     deleteOrphanContentRows()
     deleteOrphanStageResources()
+
+    // 4) 控制台打印一次当前会话关键标识，便于与 SQLite 表对齐排查：
+    //    user_id / workspace_id / platform，以及 kb_workspaces / kb_tree_nodes 是否能对上。
+    // 注意：wsList 定义在上方 try 块内，此处用 workspaces state 兜底取值
+    const wsListForLog = (() => { try { return workspaces || [] } catch { return [] } })()
+    const activeWs = wsListForLog.find((w) => w.platform === platform) || null
+    console.info('[知识库会话]', {
+      user_id: userId,
+      workspace_id: activeWs?.id || null,
+      platform: platform || null,
+      workspaces_count: wsListForLog.length,
+      active_workspace_name: activeWs?.name || null,
+      active_workspace_platform: activeWs?.platform || null,
+      localStorage_current_workspace: (() => { try { return localStorage.getItem(PLATFORM_STORAGE_KEY) } catch { return null } })(),
+    })
   }
 
   // 从 Supabase 拉取所有配套资源（唯一数据源：kb_stage_resources）
@@ -6779,7 +7668,7 @@ export default function App() {
       {/* AI 助手悬浮面板：仅已登录会话（user 存在）且非登录页时渲染。
           退出登录 / 切换账号时 user 变为 null，条件失效 → 组件立即卸载，
           内部 open / messages / robotState 状态随之销毁并清空。 */}
-      {user && !isLoginPath && <AIChatWidget forms={uploadedForms} />}
+      {user && !isLoginPath && <AIChatWidget onNavigate={navigate} activeView={view} />}
 
       {/* 全局二次确认弹窗（useConfirm() 唤起，替代 window.confirm/alert） */}
       <GlobalConfirmDialog />

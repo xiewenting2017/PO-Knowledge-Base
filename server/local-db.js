@@ -44,6 +44,53 @@ function ensureAuthTables() {
 }
 ensureAuthTables()
 
+// 启动时幂等补齐业务表结构（如 kb_articles.embedding 预留字段）
+function ensureSchemaMigrations() {
+  try {
+    const cols = db.prepare('PRAGMA table_info("kb_articles")').all().map((c) => c.name)
+    if (!cols.includes('embedding')) {
+      db.exec('ALTER TABLE kb_articles ADD COLUMN embedding TEXT')
+    }
+  } catch (e) {
+    console.warn('[local-db] 补齐 kb_articles.embedding 失败:', e.message)
+  }
+
+  // kb_tree_nodes 增加 workspace_id 列并按 platform 回填（迁移到 PostgreSQL 后优先用此列）
+  try {
+    const cols = db.prepare('PRAGMA table_info("kb_tree_nodes")').all().map((c) => c.name)
+    if (!cols.includes('workspace_id')) {
+      db.exec('ALTER TABLE kb_tree_nodes ADD COLUMN workspace_id TEXT')
+    }
+    // 按 platform → kb_workspaces.id 回填空 workspace_id
+    try {
+      db.exec(`UPDATE kb_tree_nodes
+               SET workspace_id = (
+                 SELECT w.id FROM kb_workspaces w
+                 WHERE w.user_id = kb_tree_nodes.user_id
+                   AND w.platform = kb_tree_nodes.platform
+                   AND (w.is_active IS NULL OR w.is_active = 1)
+                 LIMIT 1
+               )
+               WHERE workspace_id IS NULL`)
+    } catch (e) {
+      console.warn('[local-db] 回填 kb_tree_nodes.workspace_id 失败:', e.message)
+    }
+  } catch (e) {
+    console.warn('[local-db] 补齐 kb_tree_nodes.workspace_id 失败:', e.message)
+  }
+
+  // kb_stage_resources 增加 search_text 列，用于 AI 助手按正文/表格内容检索附件
+  try {
+    const cols = db.prepare('PRAGMA table_info("kb_stage_resources")').all().map((c) => c.name)
+    if (!cols.includes('search_text')) {
+      db.exec('ALTER TABLE kb_stage_resources ADD COLUMN search_text TEXT')
+    }
+  } catch (e) {
+    console.warn('[local-db] 补齐 kb_stage_resources.search_text 失败:', e.message)
+  }
+}
+ensureSchemaMigrations()
+
 // 允许访问的表白名单（防止任意表名注入）
 const ALLOWED_TABLES = new Set([
   'articles',
@@ -216,6 +263,10 @@ export function dbSelect(table, opts = {}) {
   let sql = `SELECT ${cols} FROM ${t} ${where} ${orderSql}`
   if (limit !== null && limit !== undefined) { sql += ' LIMIT ?'; params.push(Number(limit)) }
   if (offset !== null && offset !== undefined) { sql += ' OFFSET ?'; params.push(Number(offset)) }
+
+  if (['kb_articles', 'kb_stage_resources', 'kb_tree_nodes', 'kb_topics'].includes(table)) {
+    console.log('[dbSelect] 检索SQL:', { table, sql, params })
+  }
 
   const rows = db.prepare(sql).all(...params).map(fromSqlRow)
   return { rows, count: countVal }
@@ -404,7 +455,7 @@ export function authResetPassword(email) {
 
 // ============ 本地文件存储（替代 Supabase Storage） ============
 
-function safeStoragePath(objectPath) {
+export function safeStoragePath(objectPath) {
   const clean = String(objectPath || '').replace(/^\/+/, '').replace(/\\/g, '/')
   if (!clean || clean.includes('..')) throw new Error('非法存储路径')
   const full = path.join(BUCKET_DIR, clean)

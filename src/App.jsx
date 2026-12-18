@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useLocation, useNavigate } from 'react-router-dom'
 import Sidebar, { PlatformSwitcher } from './components/Sidebar'
@@ -23,6 +23,17 @@ import {
   MdFileIcon,
   UploadIcon,
   TrashIcon,
+  LayersIcon,
+  ShieldIcon,
+  ClipboardIcon,
+  GaugeIcon,
+  CheckCircleIcon,
+  PlusIcon,
+  ChevronRightIcon,
+  XIcon,
+  MoreIcon,
+  InboxIcon,
+  InfoIcon,
 } from './components/Icons'
 import {
   stages,
@@ -30,7 +41,6 @@ import {
   getTopicArticles,
   getArticleDetail,
   getTemplates,
-  getP0Items,
 } from './data'
 import {
   uploadFile,
@@ -63,6 +73,7 @@ import {
   fetchArticlesByTopicId,
   fetchKbArticleById,
   searchKnowledgeBase,
+  getCurrentUserId,
   fetchTreeNodes,
   fetchTopicsByStage,
   fetchStageStats,
@@ -96,10 +107,26 @@ import {
   saveActiveWorkspace,
   abortAllRequests,
   runQueuedStorageCleanup,
+  fetchP0Articles,
+  fetchP0StageResources,
 } from './lib/supabase'
 import { PLATFORMS, PLATFORM_STATS, platformMeta } from './lib/platformData'
 import { useTreeStore } from './store/treeStore'
 import { useConfirm } from './store/confirmStore'
+import { loadUserPreferences, saveUserPreferences } from './lib/userPreferences'
+import {
+  loadP0Checklist,
+  saveP0Checklist,
+  upsertCustomItem,
+  deleteCustomItem,
+  toggleChecked,
+  getP0BadgeCount,
+  addGroup,
+  renameGroup,
+  deleteGroup,
+  assignItem,
+  unassignItem,
+} from './lib/p0Checklist'
 
 // ============ 多端知识库平台全局状态（B端 / C端 / 小程序端） ============
 const PlatformContext = createContext({
@@ -117,6 +144,104 @@ const FILE_TYPE_META = {
   docx: { label: 'DOCX', Icon: WordFileIcon, iconClass: 'text-blue-600', badgeClass: 'bg-blue-50 text-blue-600' },
   xlsx: { label: 'XLSX', Icon: ExcelFileIcon, iconClass: 'text-emerald-600', badgeClass: 'bg-emerald-50 text-emerald-600' },
   md: { label: 'MD', Icon: MdFileIcon, iconClass: 'text-gray-700', badgeClass: 'bg-gray-100 text-gray-700' },
+}
+
+// 文章正文 HTML 兜底格式化：仅针对「商业模式画布」里被拍平的「九大模块」一段。
+// 该段原本应是「右侧（市场与收入）/ 中间（核心）/ 左侧（能力与成本）」三个分组下的 9 个模块列表，
+// 但入库时被降级成了单个 <p> 内嵌多个 <strong> 小标题、所有模块内容粘成一坨。
+// 这里识别这种段落并拆成 <h4> 小节 + <ul> 列表；其他段落原样返回，绝不改动。
+function repairBmcModulesHtml(html) {
+  const source = String(html || '')
+  if (!source) return source
+  // 三段标志性小标题同时存在才触发，避免误伤其他文章
+  const hasRight = source.includes('右侧（市场与收入）')
+  const hasMiddle = source.includes('中间（核心）')
+  const hasLeft = source.includes('左侧（能力与成本）')
+  if (!hasRight || !hasMiddle || !hasLeft) return source
+
+  // 定位「拍平段」：含三段小标题的那个 <p>...</p>
+  const pRe = /<p>([\s\S]*?)<\/p>/g
+  let matched = null
+  let m
+  while ((m = pRe.exec(source)) !== null) {
+    const body = m[1]
+    if (body.includes('右侧（市场与收入）') && body.includes('中间（核心）') && body.includes('左侧（能力与成本）')) {
+      matched = { full: m[0], body, index: m.index }
+      break
+    }
+  }
+  if (!matched) return source
+
+  // 从 <strong>区域模块核心问题右侧（市场与收入）</strong>... 这种拍平文本里，
+  // 按三个 <strong> 分组标记切成 3 段，每段再按「模块名 + 描述」拆成列表项。
+  // 模块名固定为 9 个（商业模式画布标准九模块），按出现顺序匹配；描述为其后紧跟的中文文本。
+  const GROUP_MARKERS = [
+    { key: 'right', title: '右侧（市场与收入）' },
+    { key: 'middle', title: '中间（核心）' },
+    { key: 'left', title: '左侧（能力与成本）' },
+  ]
+  // 每个分组下的模块名（按九模块标准定义），用于把「模块名描述」粘在一起的文本切开
+  const GROUP_MODULES = {
+    right: ['客户细分', '渠道通路', '客户关系', '收入来源'],
+    middle: ['价值主张'],
+    left: ['核心资源', '关键活动', '重要合作', '成本结构'],
+  }
+
+  // 把 <strong>右侧（市场与收入）</strong> 这种标记换成占位，方便按 <strong> 切分
+  const body = matched.body
+  // 先把 <strong>区域模块核心问题右侧（市场与收入）</strong> 里的前缀「区域模块核心问题」剥掉，
+  // 让分组标题更干净；其他 <strong> 不动。
+  const cleanedBody = body.replace(/<strong>区域模块核心问题右侧（市场与收入）<\/strong>/, '<strong>右侧（市场与收入）</strong>')
+
+  // 按 <strong>...</strong> 切分（保留捕获的小标题），把文本切成片段
+  const parts = cleanedBody.split(/(<strong>[\s\S]*?<\/strong>)/g).filter(Boolean)
+  // 组装分组：遇到「右侧/中间/左侧」<strong> 就开新组，之后的普通文本归该组
+  const groups = []
+  let currentGroup = null
+  for (const seg of parts) {
+    const sm = seg.match(/^<strong>([\s\S]*?)<\/strong>$/)
+    if (sm) {
+      const label = sm[1].trim()
+      const marker = GROUP_MARKERS.find((g) => label.includes(g.title))
+      if (marker) {
+        currentGroup = { ...marker, text: '' }
+        groups.push(currentGroup)
+      }
+      // 其他 <strong>（旧版没有，先兼容）直接丢掉，避免重复
+      continue
+    }
+    if (currentGroup) currentGroup.text += seg
+  }
+
+  // 对每个分组，按模块名切片，生成 <ul><li><strong>模块名</strong>：描述</li></ul>
+  const buildList = (group) => {
+    const modules = GROUP_MODULES[group.key] || []
+    let text = group.text
+    const items = []
+    // 依次在 text 中定位每个模块名，截出该模块的描述
+    let cursor = 0
+    const positions = []
+    for (const name of modules) {
+      const idx = text.indexOf(name, cursor)
+      if (idx < 0) continue
+      positions.push({ name, start: idx })
+      cursor = idx + name.length
+    }
+    for (let i = 0; i < positions.length; i++) {
+      const { name, start } = positions[i]
+      const end = i + 1 < positions.length ? positions[i + 1].start : text.length
+      const desc = text.slice(start + name.length, end).trim()
+      items.push({ name, desc })
+    }
+    if (!items.length) return ''
+    return `<ul>${items.map((it) => `<li><strong>${it.name}</strong>${it.desc ? `：${it.desc}` : ''}</li>`).join('')}</ul>`
+  }
+
+  const replacementHtml = groups
+    .map((g) => `<h4>${g.title}</h4>${buildList(g)}`)
+    .join('')
+
+  return source.slice(0, matched.index) + replacementHtml + source.slice(matched.index + matched.full.length)
 }
 
 // 极简行内 Markdown 渲染：仅处理 **加粗** 与行首列表标记，避免引入重型依赖。
@@ -289,8 +414,14 @@ async function downloadFile(entry) {
 }
 
 // 根据真实文件名后缀判断预览方式（file_type 只做图标分类，未必等于扩展名）
-function previewKind(fileName) {
-  const ext = (fileName || '').split('.').pop().toLowerCase()
+// 优先从 fileName 取扩展名并转小写；fileName 缺失时回退到 fileType（兼容 docx/DOCX/带点/空值）
+function previewKind(fileName, fileType) {
+  const nameExt = (fileName || '').includes('.')
+    ? (fileName || '').split('.').pop().toLowerCase().replace(/^\./, '')
+    : ''
+  const typeExt = (fileType || '').toLowerCase().replace(/^\./, '')
+  const ext = nameExt || typeExt
+  if (!ext) return 'unsupported'
   if (ext === 'pdf') return 'pdf'
   if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].includes(ext)) return 'image'
   if (ext === 'docx') return 'docx'
@@ -303,7 +434,7 @@ function previewKind(fileName) {
 // 用 createPortal 挂到 body，避免被带 transform（hover 上浮）的卡片祖先改变 fixed 定位基准。
 function FilePreviewModal({ resource, onClose }) {
   const name = resource?.name || resource?.title || resource?.fileName || '文件'
-  const kind = previewKind(resource?.fileName || '')
+  const kind = previewKind(resource?.fileName || '', resource?.fileType || '')
   const src = `/api/files/${resource?.id}`
 
   const [loading, setLoading] = useState(true)
@@ -336,10 +467,18 @@ function FilePreviewModal({ resource, onClose }) {
         const resp = await fetch(src)
         if (!resp.ok) throw new Error(`加载失败（HTTP ${resp.status}）`)
         if (kind === 'docx') {
+          const buf = await resp.arrayBuffer()
+          if (!buf || buf.byteLength === 0) throw new Error('文件内容为空，无法解析')
           const mod = await import('mammoth')
           const mammothMod = mod.convertToHtml ? mod : mod.default || mod
-          const buf = await resp.arrayBuffer()
-          const result = await mammothMod.convertToHtml({ arrayBuffer: buf })
+          let result
+          try {
+            result = await mammothMod.convertToHtml({ arrayBuffer: buf })
+          } catch (mammothErr) {
+            // mammoth 转换失败（非合法 docx/zip 损坏等）→ 返回具体错误，不降级为「格式不支持」
+            const detail = mammothErr?.message || mammothErr?.reason || '文档解析失败，文件可能损坏或不是有效的 .docx'
+            throw new Error(`DOCX 解析失败：${detail}`)
+          }
           if (alive) setDocHtml(result.value || '<p class="text-gray-400">该文档没有可预览的内容</p>')
         } else if (kind === 'xlsx') {
           const XLSX = await import('xlsx')
@@ -2074,6 +2213,8 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
   const [saving, setSaving] = useState(false)
   const [titleDraft, setTitleDraft] = useState(isNew ? '' : fallbackArticle.title)
   const [summaryDraft, setSummaryDraft] = useState(isNew ? '' : fallbackArticle.summary)
+  // TODO(角色体系): 当前对全部登录用户开放 P0 开关，后续接入角色体系后限制为管理员/编辑者可改
+  const [isP0Checked, setIsP0Checked] = useState(false)
   const [contentDraft, setContentDraft] = useState(
     isNew ? '' : fallbackArticle.sections
       .map(
@@ -2148,6 +2289,8 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
         setContentDraft(row.content || '')
         setDbArticleId(row.id)
         setDbArticleContent(row.content || '')
+        // P0 标签回显：tags 字段为 'P0' 时开关置开
+        setIsP0Checked(row.tags === 'P0')
         // 附件字段（老表无这些列时返回 undefined，保持空字符串兜底）
         setAttachmentPath(row.attachment_path || '')
         setAttachmentUrl(row.attachment_url || '')
@@ -2231,7 +2374,7 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
           title,
           summary: summaryDraft.trim(),
           content: contentDraft,
-          tags: fallbackArticle.isP0 ? 'P0' : null,
+          tags: isP0Checked ? 'P0' : null,
           wordCount,
           ...attachmentPayload,
         })
@@ -2259,7 +2402,7 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
           title,
           summary: summaryDraft.trim(),
           content: contentDraft,
-          tags: fallbackArticle.isP0 ? 'P0' : null,
+          tags: isP0Checked ? 'P0' : null,
           wordCount,
           ...attachmentPayload,
         })
@@ -2344,6 +2487,18 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
               </span>
             )}
             <span className="text-xs font-medium tabular-nums text-gray-500">{fallbackArticle.articleNo}</span>
+            {/* P0 必查开关（仅编辑模式显示） */}
+            {isEditing && (
+              <label className="flex cursor-pointer select-none items-center gap-2.5 rounded-xl border-2 border-blue-300 bg-blue-50 px-4 py-2.5 transition hover:bg-blue-100">
+                <input
+                  type="checkbox"
+                  checked={isP0Checked}
+                  onChange={(e) => setIsP0Checked(e.target.checked)}
+                  className="h-5 w-5 cursor-pointer rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                />
+                <span className="text-base font-semibold text-blue-700">P0 必查</span>
+              </label>
+            )}
           </div>
           {/* 编辑 / 保存 / 删除 按钮组 */}
           <div className="flex items-center gap-2">
@@ -2445,7 +2600,7 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
             <section ref={contentRef} className="rounded-2xl border border-gray-200 bg-white px-7 py-6 shadow-sm">
               <div
                 className="prose prose-slate prose-img:rounded-lg prose-img:my-4 prose-blockquote:border-l-4 prose-blockquote:border-blue-500 prose-blockquote:bg-blue-50/60 prose-blockquote:rounded-r-lg prose-blockquote:py-3 prose-blockquote:px-4 prose-blockquote:text-gray-700"
-                dangerouslySetInnerHTML={{ __html: dbArticleContent }}
+                dangerouslySetInnerHTML={{ __html: repairBmcModulesHtml(dbArticleContent) }}
               />
             </section>
           ) : (
@@ -2741,6 +2896,8 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
   const [uploadResourceName, setUploadResourceName] = useState('')
   const [resourceNameError, setResourceNameError] = useState(false)
   const [selectedFile, setSelectedFile] = useState(null)
+  // TODO(角色体系): 当前对全部登录用户开放 P0 开关，后续接入角色体系后限制为管理员/编辑者可改
+  const [isResourceP0, setIsResourceP0] = useState(false)
   const fileRef = useRef(null)
   const [uploadedResources, setUploadedResources] = useState([])
   const [uploading, setUploading] = useState(false)
@@ -3126,6 +3283,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
           storagePath: path,
           category: resourceCategory,
           searchText,
+          tags: isResourceP0 ? 'P0' : null,
         })
       } catch (dbErr) {
         // DB 写入失败 → 回滚 Storage 文件，避免留下"幽灵文件"
@@ -3167,6 +3325,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
       setUploadResourceName('')
       setSelectedFile(null)
       setResourceNameError(false)
+      setIsResourceP0(false)
     } catch (err) {
       console.error('[upload resource]', err)
       notify?.(`上传失败：${err.message || '请稍后重试'}`)
@@ -3521,6 +3680,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
           onClick={() => {
             setUploadModalOpen(false)
             setResourceNameError(false)
+            setIsResourceP0(false)
           }}
         >
           <div
@@ -3608,6 +3768,20 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
               <p className="mt-1 text-[11px] text-gray-400">选择分类后，该文件会出现在「手边表单」对应分组中</p>
             </div>
 
+            {/* P0 必查开关：默认关闭，勾选后该资源自动汇入 P0 自查清单 */}
+            <div className="mt-4">
+              <label className="inline-flex cursor-pointer select-none items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={isResourceP0}
+                  onChange={(e) => setIsResourceP0(e.target.checked)}
+                  className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                />
+                <span className="text-sm font-medium text-gray-700">P0 必查</span>
+                <span className="text-xs text-gray-400">勾选后自动汇入 P0 自查清单</span>
+              </label>
+            </div>
+
             {/* 选择文件 */}
             <div className="mt-4">
               <label className="text-xs font-medium text-gray-600">上传文件</label>
@@ -3648,6 +3822,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
                   setUploadResourceName('')
                   setSelectedFile(null)
                   setResourceNameError(false)
+                  setIsResourceP0(false)
                 }}
                 className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
               >
@@ -3762,6 +3937,846 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
                   : modalMode === 'edit'
                     ? '保存修改'
                     : '确认新增'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ============ P0 必查自查清单（混合视图：自动汇入 + 模块归类 + 自定义项） ============
+function P0ChecklistView({ onOverview, onNavigate, notify }) {
+  const { currentPlatform } = usePlatform()
+  const [userId, setUserId] = useState(null)
+  const [autoItems, setAutoItems] = useState([])
+  const [autoLoading, setAutoLoading] = useState(true)
+  const [checklist, setChecklist] = useState({ customItems: [], groups: [], assignments: {}, checked: {} })
+  const [filter, setFilter] = useState('all') // all | pending | done
+  const [search, setSearch] = useState('')
+  const [editingItem, setEditingItem] = useState(null) // null | { id?, group, title, desc }
+  const [editorOpen, setEditorOpen] = useState(false)
+  const [groupEditorOpen, setGroupEditorOpen] = useState(false)
+  const [groupForm, setGroupForm] = useState({ title: '', desc: '' })
+  // 模块编辑模式：null=新增，有值=重命名该模块
+  const [editingGroupKey, setEditingGroupKey] = useState(null)
+  // 模块折叠状态：默认展开
+  const [collapsedGroups, setCollapsedGroups] = useState({})
+  // 模块更多操作菜单：当前打开的模块 key
+  const [groupMenuOpen, setGroupMenuOpen] = useState(null)
+  // 自动项「归入模块」下拉：当前打开的条目 key
+  const [assignMenuOpen, setAssignMenuOpen] = useState(null)
+  const confirm = useConfirm()
+
+  // 获取当前用户 ID
+  useEffect(() => {
+    getCurrentUserId().then((uid) => setUserId(uid)).catch(() => setUserId(null))
+  }, [])
+
+  // 加载自动汇入区（tags='P0' 的文章 + 资源）
+  useEffect(() => {
+    if (!userId) return
+    let cancelled = false
+    setAutoLoading(true)
+    Promise.all([fetchP0Articles(), fetchP0StageResources()])
+      .then(([arts, res]) => {
+        if (cancelled) return
+        setAutoItems([...arts, ...res])
+      })
+      .catch(() => { if (!cancelled) setAutoItems([]) })
+      .finally(() => { if (!cancelled) setAutoLoading(false) })
+    return () => { cancelled = true }
+  }, [userId, currentPlatform])
+
+  // 加载自定义区（localStorage）
+  useEffect(() => {
+    if (!userId) return
+    setChecklist(loadP0Checklist(userId, currentPlatform))
+  }, [userId, currentPlatform])
+
+  // 统一刷新
+  const refresh = () => {
+    if (!userId) return
+    setChecklist(loadP0Checklist(userId, currentPlatform))
+  }
+
+  // 勾选切换
+  const handleToggle = (key) => {
+    if (!userId) return
+    setChecklist(toggleChecked(userId, currentPlatform, key))
+  }
+
+  // 新增/保存自定义项
+  const handleSaveCustom = () => {
+    if (!userId || !editingItem || !editingItem.title.trim()) return
+    upsertCustomItem(userId, currentPlatform, {
+      id: editingItem.id || undefined,
+      group: editingItem.group,
+      title: editingItem.title.trim(),
+      desc: (editingItem.desc || '').trim(),
+      link: (editingItem.link || '').trim(),
+    })
+    setEditorOpen(false)
+    setEditingItem(null)
+    refresh()
+    notify?.(editingItem.id ? '已更新检查项' : '已新增检查项')
+  }
+
+  const handleDeleteCustom = async (item) => {
+    const ok = await confirm({
+      title: `确定删除「${item.title}」？`,
+      desc: '删除后不可恢复。',
+      confirmText: '删除',
+      variant: 'danger',
+    })
+    if (!ok || !userId) return
+    deleteCustomItem(userId, currentPlatform, item.id)
+    refresh()
+    notify?.('已删除检查项')
+  }
+
+  // 排序：上移/下移（仅自定义项排序）
+  const handleMove = (item, direction) => {
+    if (!userId) return
+    const groupItems = checklist.customItems
+      .filter((c) => c.group === item.group)
+      .sort((a, b) => (a.sort || 0) - (b.sort || 0))
+    const idx = groupItems.findIndex((c) => c.id === item.id)
+    const swapIdx = direction === 'up' ? idx - 1 : idx + 1
+    if (swapIdx < 0 || swapIdx >= groupItems.length) return
+    const newOrder = groupItems.map((c) => c.id)
+    ;[newOrder[idx], newOrder[swapIdx]] = [newOrder[swapIdx], newOrder[idx]]
+    const otherGroupItems = checklist.customItems.filter((c) => c.group !== item.group)
+    const orderedIds = [...newOrder, ...otherGroupItems.map((c) => c.id)]
+    const data = loadP0Checklist(userId, currentPlatform)
+    orderedIds.forEach((id, i) => {
+      const ci = data.customItems.find((c) => c.id === id)
+      if (ci) ci.sort = i
+    })
+    saveP0Checklist(userId, currentPlatform, data)
+    refresh()
+  }
+
+  // 自动项归入模块
+  const handleAssign = (itemKey, groupKey) => {
+    if (!userId || !groupKey) return
+    setChecklist(assignItem(userId, currentPlatform, itemKey, groupKey))
+    notify?.('已归入模块')
+  }
+
+  // 取消归类（自动项回到自动汇入区）
+  const handleUnassign = async (itemKey) => {
+    if (!userId) return
+    setChecklist(unassignItem(userId, currentPlatform, itemKey))
+    notify?.('已取消归入')
+  }
+
+  // 新增/重命名模块
+  const handleSaveGroup = () => {
+    if (!userId || !groupForm.title.trim()) return
+    if (editingGroupKey) {
+      // 重命名模式
+      setChecklist(renameGroup(userId, currentPlatform, editingGroupKey, groupForm))
+      notify?.('已更新模块')
+    } else {
+      // 新增模式
+      setChecklist(addGroup(userId, currentPlatform, groupForm))
+      notify?.('已新增模块')
+    }
+    setGroupEditorOpen(false)
+    setGroupForm({ title: '', desc: '' })
+    setEditingGroupKey(null)
+  }
+
+  // 打开重命名弹窗
+  const openRenameGroup = (group) => {
+    setEditingGroupKey(group.key)
+    setGroupForm({ title: group.title, desc: group.desc || '' })
+    setGroupEditorOpen(true)
+    setGroupMenuOpen(null)
+  }
+
+  // 删除模块（所有模块都可删）
+  const handleDeleteGroup = async (group) => {
+    const ok = await confirm({
+      title: `确定删除模块「${group.title}」？`,
+      desc: '该模块下所有归入关系和自定义检查项将一并删除。',
+      confirmText: '删除',
+      variant: 'danger',
+    })
+    if (!ok || !userId) return
+    setChecklist(deleteGroup(userId, currentPlatform, group.key))
+    notify?.('已删除模块')
+  }
+
+  // ===== 派生数据 =====
+  // 自动项统一加 key
+  const autoWithKey = autoItems.map((a) => ({ ...a, key: `auto:${a.id}` }))
+  // 未归类的自动项（留在自动汇入区）
+  const unassignedAuto = autoWithKey.filter((a) => !checklist.assignments[a.key])
+  // 已归类的自动项（按模块分组）
+  const assignedAutoByGroup = {}
+  Object.keys(checklist.assignments).forEach((key) => {
+    const gk = checklist.assignments[key]
+    const item = autoWithKey.find((a) => a.key === key)
+    if (item) {
+      if (!assignedAutoByGroup[gk]) assignedAutoByGroup[gk] = []
+      assignedAutoByGroup[gk].push(item)
+    }
+  })
+
+  // ===== 计算进度（总数 = 所有自动项 + 所有自定义项，无论是否归类） =====
+  const autoKeys = autoWithKey.map((a) => a.key)
+  const customKeys = checklist.customItems.map((c) => `custom:${c.id}`)
+  const allKeys = [...autoKeys, ...customKeys]
+  const totalCount = allKeys.length
+  const checkedCount = allKeys.filter((k) => checklist.checked[k]).length
+  const progress = totalCount > 0 ? Math.round((checkedCount / totalCount) * 100) : 0
+
+  // ===== 筛选 + 搜索 =====
+  const kw = search.trim().toLowerCase()
+  const matchFilter = (item) => {
+    const isChecked = !!checklist.checked[item.key]
+    if (filter === 'pending') return !isChecked
+    if (filter === 'done') return isChecked
+    return true
+  }
+  const matchSearch = (item) => {
+    if (!kw) return true
+    return item.title.toLowerCase().includes(kw) || (item.desc || '').toLowerCase().includes(kw)
+  }
+
+  const filteredUnassignedAuto = unassignedAuto.filter(matchFilter).filter(matchSearch)
+
+  // 按模块构建渲染数据：归入的自动项 + 自定义项合并
+  const groupsRender = checklist.groups.map((g) => {
+    // 归入的自动项
+    const assignedItems = (assignedAutoByGroup[g.key] || [])
+      .filter(matchFilter)
+      .filter(matchSearch)
+    // 自定义项
+    const customList = checklist.customItems
+      .filter((c) => c.group === g.key)
+      .sort((a, b) => (a.sort || 0) - (b.sort || 0))
+      .map((c) => ({ ...c, key: `custom:${c.id}`, desc: c.desc || '' }))
+      .filter(matchFilter)
+      .filter(matchSearch)
+    const allGroupItems = [...assignedItems, ...customList]
+    const groupChecked = allGroupItems.filter((i) => checklist.checked[i.key]).length
+    return { ...g, assignedItems, customList, allGroupItems, groupChecked }
+  })
+
+  // 待自查 / 已自查计数
+  const pendingCount = allKeys.length - checkedCount
+  const doneCount = checkedCount
+
+  // 模块折叠切换
+  const toggleCollapse = (groupKey) => {
+    setCollapsedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }))
+  }
+
+  return (
+    <div className="mt-2 pb-6">
+      <BackLink onClick={onOverview} />
+
+      {/* ===== 顶部横幅：浅蓝渐变 ===== */}
+      <div className="relative overflow-hidden rounded-3xl border-2 border-[#ffffff] bg-gradient-to-br from-blue-50 via-white to-blue-100/60 px-8 py-6 [box-shadow:0_0_28px_rgba(37,99,235,0.08)]">
+        <div className="relative z-10">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-600 px-3 py-1 text-xs font-medium text-white shadow-sm">
+            <ShieldIcon className="h-3.5 w-3.5" />
+            高优先级检查
+          </span>
+          <h2 className="mt-3 text-3xl font-bold tracking-tight text-gray-900">P0 必查</h2>
+          <p className="mt-1.5 text-sm text-gray-500">优先核查需求、上线、合规与客诉红线，避免关键风险遗漏。</p>
+        </div>
+        {/* 右侧装饰：HeroArt 插画 */}
+        <div className="pointer-events-none absolute right-4 top-1/2 hidden -translate-y-1/2 md:block">
+          <img
+            src="/assets/images/HeroArt.png"
+            alt=""
+            className="h-[123px] w-auto opacity-90"
+          />
+        </div>
+      </div>
+
+      {/* ===== 三个统计卡片 ===== */}
+      <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
+        {/* 总体进度 */}
+        <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-50">
+                <GaugeIcon className="h-4 w-4 text-blue-600" />
+              </span>
+              <span className="text-sm font-medium text-gray-700">总体进度</span>
+            </div>
+            <span className="text-xl font-bold text-blue-600 tabular-nums">{progress}%</span>
+          </div>
+          <div className="mt-3 h-2 overflow-hidden rounded-full bg-blue-50">
+            <div className="h-full rounded-full bg-blue-500 transition-all duration-300" style={{ width: `${progress}%` }} />
+          </div>
+          <p className="mt-2 text-xs text-gray-500">已完成 {checkedCount} / {totalCount} 项检查</p>
+        </div>
+        {/* 待自查 */}
+        <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-50">
+                <ClockIcon className="h-4 w-4 text-blue-600" />
+              </span>
+              <span className="text-sm font-medium text-gray-700">待自查</span>
+            </div>
+            <span className="text-blue-400">›</span>
+          </div>
+          <p className="mt-2 text-2xl font-bold text-gray-900 tabular-nums">{pendingCount} 项</p>
+          <p className="mt-0.5 text-xs text-gray-500">优先处理未完成项</p>
+        </div>
+        {/* 已自查 */}
+        <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-50">
+                <CheckCircleIcon className="h-4 w-4 text-blue-600" />
+              </span>
+              <span className="text-sm font-medium text-gray-700">已自查</span>
+            </div>
+            <span className="text-blue-400">›</span>
+          </div>
+          <p className="mt-2 text-2xl font-bold text-gray-900 tabular-nums">{doneCount} 项</p>
+          <p className="mt-0.5 text-xs text-gray-500">已确认的检查项</p>
+        </div>
+      </div>
+
+      {/* ===== 主内容：左右两栏 ===== */}
+      <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3">
+        {/* ===== 左栏：检查清单主区域 ===== */}
+        <div className="lg:col-span-2">
+          {/* 标题行 + 操作按钮 */}
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <h3 className="text-base font-bold text-gray-900">检查清单</h3>
+              <p className="mt-0.5 text-xs text-gray-500">按模块自查，完成一项即可勾选。</p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => { setGroupForm({ title: '', desc: '' }); setGroupEditorOpen(true) }}
+                className="flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs font-medium text-gray-600 transition hover:border-blue-300 hover:text-blue-600"
+              >
+                <LayersIcon className="h-3.5 w-3.5" />
+                新增模块
+              </button>
+              <button
+                onClick={() => {
+                  // 默认在第一个模块新增
+                  const firstGroup = checklist.groups[0]
+                  if (firstGroup) {
+                    setEditingItem({ id: null, group: firstGroup.key, title: '', desc: '' })
+                    setEditorOpen(true)
+                  }
+                }}
+                className="flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-blue-700"
+              >
+                <PlusIcon className="h-3.5 w-3.5" />
+                新增检查项
+              </button>
+            </div>
+          </div>
+
+          {/* 筛选 Tab + 搜索框 */}
+          <div className="mt-4 flex flex-wrap items-center gap-3">
+            <div className="flex rounded-lg bg-gray-100 p-0.5">
+              {[
+                { key: 'all', label: '全部', count: totalCount },
+                { key: 'pending', label: '待自查', count: pendingCount },
+                { key: 'done', label: '已自查', count: doneCount },
+              ].map((t) => (
+                <button
+                  key={t.key}
+                  onClick={() => setFilter(t.key)}
+                  className={`flex items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                    filter === t.key ? 'bg-white text-blue-600 shadow-sm' : 'text-gray-500 hover:text-gray-700'
+                  }`}
+                >
+                  {t.label}
+                  <span className={`tabular-nums ${filter === t.key ? 'text-blue-500' : 'text-gray-400'}`}>{t.count}</span>
+                </button>
+              ))}
+            </div>
+            <div className="relative flex-1 min-w-[200px]">
+              <SearchIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="搜索标题或说明…"
+                className="w-full rounded-lg border border-gray-200 bg-white py-2 pl-9 pr-3 text-sm outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+              />
+            </div>
+          </div>
+
+          {/* 模块折叠列表 */}
+          <div className="mt-4 space-y-3">
+            {groupsRender.length === 0 ? (
+              <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-gray-200 bg-white/50 px-6 py-12 text-center">
+                <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50">
+                  <LayersIcon className="h-6 w-6 text-blue-400" />
+                </span>
+                <p className="mt-3 text-sm font-medium text-gray-600">还没有自定义模块</p>
+                <p className="mt-1 text-xs text-gray-400">点击右上角「新增模块」创建你的第一个检查模块</p>
+              </div>
+            ) : (
+            groupsRender.map((group) => {
+              const isCollapsed = !!collapsedGroups[group.key]
+              return (
+                <div key={group.key} className="overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm">
+                  {/* 模块头部（可折叠） */}
+                  <div
+                    onClick={() => toggleCollapse(group.key)}
+                    className="flex cursor-pointer items-center gap-3 px-5 py-4 transition hover:bg-blue-50/30"
+                  >
+                    <span className={`shrink-0 text-gray-400 transition-transform ${isCollapsed ? '' : 'rotate-90'}`}>
+                      <ChevronRightIcon className="h-4 w-4" />
+                    </span>
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-50">
+                      <FolderIcon className="h-4.5 w-4.5 text-blue-600" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <h4 className="text-sm font-semibold text-gray-900">{group.title}</h4>
+                      {group.desc && <p className="mt-0.5 text-xs text-gray-400">{group.desc}</p>}
+                    </div>
+                    <span className="shrink-0 rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-medium text-blue-600 tabular-nums">
+                      {group.groupChecked} / {group.allGroupItems.length}
+                    </span>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setEditingItem({ id: null, group: group.key, title: '', desc: '' })
+                        setEditorOpen(true)
+                      }}
+                      className="shrink-0 rounded p-1 text-gray-400 transition hover:bg-blue-100 hover:text-blue-600"
+                      title="新增检查项"
+                    >
+                      <PlusIcon className="h-4 w-4" />
+                    </button>
+                    {/* 更多操作菜单 */}
+                    <div className="relative shrink-0">
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setGroupMenuOpen(groupMenuOpen === group.key ? null : group.key)
+                        }}
+                        className="rounded p-1 text-gray-400 transition hover:bg-gray-100 hover:text-gray-600"
+                        title="更多操作"
+                      >
+                        <MoreIcon className="h-4 w-4" />
+                      </button>
+                      {groupMenuOpen === group.key && (
+                        <div
+                          className="absolute right-0 top-full z-20 mt-1 w-32 overflow-hidden rounded-lg border border-gray-200 bg-white shadow-lg"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            onClick={() => openRenameGroup(group)}
+                            className="block w-full px-3 py-2 text-left text-xs text-gray-600 transition hover:bg-blue-50 hover:text-blue-600"
+                          >
+                            重命名
+                          </button>
+                          <button
+                            onClick={() => {
+                              setGroupMenuOpen(null)
+                              handleDeleteGroup(group)
+                            }}
+                            className="block w-full px-3 py-2 text-left text-xs text-red-500 transition hover:bg-red-50"
+                          >
+                            删除模块
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 模块内容（折叠时隐藏） */}
+                  {!isCollapsed && (
+                    <div className="border-t border-gray-100 px-3 py-2">
+                      {group.allGroupItems.length === 0 ? (
+                        <div className="flex items-center justify-between px-3 py-4">
+                          <p className="text-xs text-gray-400">此模块还没有检查项。</p>
+                          <button
+                            onClick={() => {
+                              setEditingItem({ id: null, group: group.key, title: '', desc: '' })
+                              setEditorOpen(true)
+                            }}
+                            className="text-xs font-medium text-blue-600 transition hover:text-blue-700"
+                          >
+                            + 添加第一项
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-gray-50">
+                          {/* 归入的自动项 */}
+                          {group.assignedItems.map((item) => {
+                            const isChecked = !!checklist.checked[item.key]
+                            return (
+                              <div key={item.key} className="flex items-center gap-3 px-3 py-2.5">
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  onChange={() => handleToggle(item.key)}
+                                  className="h-4 w-4 shrink-0 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-2">
+                                    <span className={`text-sm font-medium ${isChecked ? 'text-gray-400 line-through' : 'text-gray-800'}`}>
+                                      {item.title}
+                                    </span>
+                                    <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-600">
+                                      {item.type === 'article' ? '文章' : '资源'}
+                                    </span>
+                                  </div>
+                                  <p className="mt-0.5 truncate text-xs text-gray-400">{item.category || '未分类'}</p>
+                                </div>
+                                {isChecked && (
+                                  <span className="shrink-0 rounded bg-green-50 px-2 py-0.5 text-xs text-green-600">✓ 已自查</span>
+                                )}
+                                {item.view && item.type === 'article' && (
+                                  <button
+                                    onClick={() => onNavigate(item.view)}
+                                    className="shrink-0 text-xs font-medium text-blue-600 transition hover:text-blue-800"
+                                  >
+                                    查看原文 ↗
+                                  </button>
+                                )}
+                                {item.fileUrl && item.type === 'resource' && (
+                                  <a
+                                    href={item.fileUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="shrink-0 text-xs font-medium text-blue-600 transition hover:text-blue-800"
+                                  >
+                                    打开文件 ↗
+                                  </a>
+                                )}
+                                <button
+                                  onClick={() => handleUnassign(item.key)}
+                                  className="shrink-0 rounded-lg border border-gray-200 px-2 py-1 text-xs text-gray-500 transition hover:border-gray-300 hover:bg-gray-50 hover:text-gray-700"
+                                  title="放回自动汇入"
+                                >
+                                  ↩ 放回自动汇入
+                                </button>
+                              </div>
+                            )
+                          })}
+                          {/* 自定义检查项 */}
+                          {group.customList.map((item, idx) => {
+                            const isChecked = !!checklist.checked[item.key]
+                            return (
+                              <div key={item.key} className="flex items-center gap-3 px-3 py-2.5">
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  onChange={() => handleToggle(item.key)}
+                                  className="h-4 w-4 shrink-0 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className={`text-sm font-medium ${isChecked ? 'text-gray-400 line-through' : 'text-gray-800'}`}>
+                                    {item.title}
+                                  </div>
+                                  {item.desc && (
+                                    <p className={`mt-0.5 text-xs ${isChecked ? 'text-gray-300' : 'text-gray-500'}`}>{item.desc}</p>
+                                  )}
+                                </div>
+                                {isChecked && (
+                                  <span className="shrink-0 rounded bg-green-50 px-2 py-0.5 text-xs text-green-600">✓ 已自查</span>
+                                )}
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <button
+                                    onClick={() => handleMove(item, 'up')}
+                                    disabled={idx === 0}
+                                    className="rounded px-1 text-gray-300 transition hover:text-blue-600 disabled:opacity-30"
+                                    title="上移"
+                                  >
+                                    ↑
+                                  </button>
+                                  <button
+                                    onClick={() => handleMove(item, 'down')}
+                                    disabled={idx === group.customList.length - 1}
+                                    className="rounded px-1 text-gray-300 transition hover:text-blue-600 disabled:opacity-30"
+                                    title="下移"
+                                  >
+                                    ↓
+                                  </button>
+                                </div>
+                                <button
+                                  onClick={() => {
+                                    setEditingItem({ id: item.id, group: item.group, title: item.title, desc: item.desc })
+                                    setEditorOpen(true)
+                                  }}
+                                  className="shrink-0 text-xs text-gray-500 transition hover:text-blue-600"
+                                >
+                                  编辑
+                                </button>
+                                <button
+                                  onClick={() => handleDeleteCustom(item)}
+                                  className="shrink-0 text-xs text-red-400 transition hover:text-red-600"
+                                >
+                                  删除
+                                </button>
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })
+            )}
+          </div>
+        </div>
+
+        {/* ===== 右栏：自动汇入 + 自查提示 ===== */}
+        <div className="space-y-4">
+          {/* 自动汇入卡片 */}
+          <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-50">
+                  <InboxIcon className="h-4 w-4 text-blue-600" />
+                </span>
+                <span className="text-sm font-semibold text-gray-900">自动汇入</span>
+              </div>
+              <span className="rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-medium text-blue-600 tabular-nums">
+                {filteredUnassignedAuto.length} 项待归类
+              </span>
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-gray-500">
+              集中查看知识库中标记为 P0、尚未归入模块的文章或资源。
+            </p>
+            <div className="mt-3 space-y-2">
+              {autoLoading ? (
+                <PageState type="loading" compact />
+              ) : filteredUnassignedAuto.length === 0 ? (
+                <div className="flex items-center gap-2 rounded-lg border border-dashed border-blue-200 bg-blue-50/30 px-3 py-3">
+                  <CheckCircleIcon className="h-4 w-4 shrink-0 text-blue-400" />
+                  <span className="text-xs text-gray-500">所有 P0 条目已归入模块</span>
+                </div>
+              ) : (
+                filteredUnassignedAuto.map((item) => {
+                  const isChecked = !!checklist.checked[item.key]
+                  return (
+                    <div key={item.key} className="rounded-lg border border-gray-100 bg-gray-50/50 p-3">
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => handleToggle(item.key)}
+                          className="h-3.5 w-3.5 shrink-0 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+                        />
+                        <span className={`min-w-0 flex-1 truncate text-xs font-medium ${isChecked ? 'text-gray-400 line-through' : 'text-gray-700'}`}>
+                          {item.title}
+                        </span>
+                      </div>
+                      <p className="mt-1 truncate text-[10px] text-gray-400">{item.category || '未分类'}</p>
+                      <div className="mt-2 flex items-center gap-2">
+                        {item.view && item.type === 'article' && (
+                          <button
+                            onClick={() => onNavigate(item.view)}
+                            className="rounded border border-blue-100 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 transition hover:bg-blue-50"
+                          >
+                            查看原文
+                          </button>
+                        )}
+                        {/* 自定义「归入模块」下拉 */}
+                        <div className="relative flex-1">
+                          <button
+                            onClick={() => {
+                              if (checklist.groups.length === 0) return
+                              setAssignMenuOpen(assignMenuOpen === item.key ? null : item.key)
+                            }}
+                            className={`flex w-full items-center justify-between rounded-lg border px-3 py-2.5 text-xs transition ${
+                              checklist.groups.length === 0
+                                ? 'cursor-not-allowed border-gray-200 bg-gray-50 text-gray-400'
+                                : 'border-gray-200 bg-white text-gray-600 hover:border-blue-300 hover:text-blue-600'
+                            }`}
+                          >
+                            <span className="truncate">{checklist.groups.length === 0 ? '请先新增模块' : '归入模块…'}</span>
+                            <ChevronDownIcon className="h-3 w-3 shrink-0 text-gray-400" />
+                          </button>
+                          {assignMenuOpen === item.key && checklist.groups.length > 0 && (
+                            <div className="absolute left-0 top-full z-20 mt-1 w-full min-w-[140px] overflow-hidden rounded-lg border border-gray-200 bg-white shadow-lg">
+                              {checklist.groups.map((g) => (
+                                <button
+                                  key={g.key}
+                                  onClick={() => {
+                                    handleAssign(item.key, g.key)
+                                    setAssignMenuOpen(null)
+                                  }}
+                                  className="flex w-full items-center justify-between px-3 py-2 text-left text-xs text-gray-700 transition hover:bg-blue-50 hover:text-blue-600"
+                                >
+                                  <span className="truncate">{g.title}</span>
+                                  {checklist.assignments[item.key] === g.key && (
+                                    <span className="shrink-0 text-blue-600">✓</span>
+                                  )}
+                                </button>
+                              ))}
+                              {/* 已归入某模块时，显示「放回自动汇入」选项 */}
+                              {checklist.assignments[item.key] && (
+                                <>
+                                  <div className="border-t border-gray-100" />
+                                  <button
+                                    onClick={() => {
+                                      handleUnassign(item.key)
+                                      setAssignMenuOpen(null)
+                                    }}
+                                    className="flex w-full items-center justify-between px-3 py-2 text-left text-xs text-gray-500 transition hover:bg-gray-50 hover:text-gray-700"
+                                  >
+                                    <span className="truncate">放回自动汇入</span>
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })
+              )}
+            </div>
+          </div>
+
+          {/* 自查提示卡片 */}
+          <div className="rounded-2xl border border-blue-100 bg-gradient-to-br from-blue-50 to-blue-100/50 p-5 shadow-sm">
+            <div className="flex items-center gap-2">
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/70">
+                <InfoIcon className="h-4 w-4 text-blue-600" />
+              </span>
+              <span className="text-sm font-semibold text-gray-900">自查提示</span>
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-gray-600">
+              先处理「待自查」，确认原文或检查依据后再勾选。进度会随清单实时更新。
+            </p>
+            <button className="mt-3 flex items-center gap-1 text-xs font-medium text-blue-600 transition hover:text-blue-800">
+              查看使用指南 <span>→</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* 新增/编辑检查项弹窗 */}
+      {editorOpen && editingItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={() => { setEditorOpen(false); setEditingItem(null) }}>
+          <div className="w-full max-w-md rounded-xl bg-white p-5 shadow-xl" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-base font-semibold text-gray-900">{editingItem.id ? '编辑检查项' : '新增检查项'}</h3>
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="text-xs font-medium text-gray-600">检查项标题 <span className="text-red-500">*</span></label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={editingItem.title}
+                  onChange={(e) => setEditingItem({ ...editingItem, title: e.target.value })}
+                  onKeyDown={(e) => { if (e.key === 'Enter') handleSaveCustom() }}
+                  placeholder="请输入名称"
+                  className="mt-1.5 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-gray-600">所属模块</label>
+                <select
+                  value={editingItem.group}
+                  onChange={(e) => setEditingItem({ ...editingItem, group: e.target.value })}
+                  className="mt-1.5 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                >
+                  {checklist.groups.map((g) => (
+                    <option key={g.key} value={g.key}>{g.title}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="text-xs font-medium text-gray-600">说明（选填）</label>
+                <textarea
+                  value={editingItem.desc}
+                  onChange={(e) => setEditingItem({ ...editingItem, desc: e.target.value })}
+                  rows={3}
+                  placeholder="补充检查标准或适用范围"
+                  className="mt-1.5 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-gray-600">参考链接（选填）</label>
+                <input
+                  type="text"
+                  value={editingItem.link || ''}
+                  onChange={(e) => setEditingItem({ ...editingItem, link: e.target.value })}
+                  placeholder="https:///"
+                  className="mt-1.5 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                />
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                onClick={() => { setEditorOpen(false); setEditingItem(null) }}
+                className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
+              >
+                取消
+              </button>
+              <button
+                onClick={handleSaveCustom}
+                disabled={!editingItem.title.trim()}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-50"
+              >
+                {editingItem.id ? '保存' : '确认新增'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 新增/重命名模块弹窗 */}
+      {groupEditorOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={() => { setGroupEditorOpen(false); setEditingGroupKey(null) }}>
+          <div className="w-full max-w-md rounded-xl bg-white p-5 shadow-xl" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-base font-semibold text-gray-900">{editingGroupKey ? '重命名模块' : '新增模块'}</h3>
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="text-xs font-medium text-gray-600">模块名称 <span className="text-red-500">*</span></label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={groupForm.title}
+                  onChange={(e) => setGroupForm({ ...groupForm, title: e.target.value })}
+                  onKeyDown={(e) => { if (e.key === 'Enter') handleSaveGroup() }}
+                  placeholder="例如：合规与风控"
+                  className="mt-1.5 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-gray-600">说明（可选）</label>
+                <textarea
+                  value={groupForm.desc}
+                  onChange={(e) => setGroupForm({ ...groupForm, desc: e.target.value })}
+                  rows={2}
+                  placeholder="模块说明"
+                  className="mt-1.5 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                />
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                onClick={() => setGroupEditorOpen(false)}
+                className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
+              >
+                取消
+              </button>
+              <button
+                onClick={handleSaveGroup}
+                disabled={!groupForm.title.trim()}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-50"
+              >
+                保存
               </button>
             </div>
           </div>
@@ -4660,48 +5675,75 @@ const AVATAR_COLORS = [
 
 function ProfileView({ user, notify, onBack, onUserUpdated }) {
   const defaultName = user?.user_metadata?.name || ''
+  // 从本地偏好恢复已保存值（bio / avatarColor / showAiAssistant）
+  const savedPrefs = useMemo(
+    () => loadUserPreferences(user?.id),
+    [user?.id]
+  )
+  // 「已保存值」快照：脏检查与放弃修改都以此为基准
+  const [saved, setSaved] = useState({ name: defaultName, bio: savedPrefs.bio, avatarColor: savedPrefs.avatarColor, showAiAssistant: savedPrefs.showAiAssistant })
   const [name, setName] = useState(defaultName)
-  const [bio, setBio] = useState('')
-  const [avatarColor, setAvatarColor] = useState(AVATAR_COLORS[0].key)
-  const [showAiAssistant, setShowAiAssistant] = useState(true)
+  const [bio, setBio] = useState(savedPrefs.bio)
+  const [avatarColor, setAvatarColor] = useState(AVATAR_COLORS.find((c) => c.key === savedPrefs.avatarColor)?.key || AVATAR_COLORS[0].key)
+  const [showAiAssistant, setShowAiAssistant] = useState(savedPrefs.showAiAssistant !== false)
   const [saving, setSaving] = useState(false)
 
-  // 用户变化时（如登录后恢复会话）同步输入框
+  // 用户变化时（如登录后恢复会话）同步输入框，并按新用户的已保存偏好重置快照
   useEffect(() => {
-    setName(user?.user_metadata?.name || '')
+    const prefs = loadUserPreferences(user?.id)
+    const freshName = user?.user_metadata?.name || ''
+    setSaved({ name: freshName, bio: prefs.bio, avatarColor: prefs.avatarColor, showAiAssistant: prefs.showAiAssistant !== false })
+    setName(freshName)
+    setBio(prefs.bio)
+    setAvatarColor(AVATAR_COLORS.find((c) => c.key === prefs.avatarColor)?.key || AVATAR_COLORS[0].key)
+    setShowAiAssistant(prefs.showAiAssistant !== false)
   }, [user?.id])
+
+  // 脏检查：任一字段与「已保存值」不同即视为有修改
+  const isDirty =
+    name !== saved.name ||
+    bio !== saved.bio ||
+    avatarColor !== saved.avatarColor ||
+    showAiAssistant !== saved.showAiAssistant
 
   const displayName = name.trim() || defaultName || user?.email?.split('@')[0] || '我'
   const avatarBg = AVATAR_COLORS.find((c) => c.key === avatarColor)?.bg || AVATAR_COLORS[0].bg
   const avatarInitial = displayName.trim().slice(0, 1)
 
-  // 放弃修改：恢复原始称呼
+  // 放弃修改：恢复为「上次已保存值」
   const discard = () => {
-    setName(defaultName)
-    setBio('')
-    setAvatarColor(AVATAR_COLORS[0].key)
-    setShowAiAssistant(true)
+    setName(saved.name)
+    setBio(saved.bio)
+    setAvatarColor(saved.avatarColor)
+    setShowAiAssistant(saved.showAiAssistant)
     notify?.('已放弃未保存的修改')
   }
 
-  // 保存修改：仅称呼走后端接口，其余（简介/头像颜色/AI 助手开关）为本地会话偏好
+  // 保存修改：显示名称走后端 updateUserProfile；其余偏好写本地 userPreferences 模块
   const save = async () => {
     const trimmed = name.trim()
     if (!trimmed) {
       notify?.('显示名称不能为空')
       return
     }
+    // 头像颜色仅限 4 个候选
+    if (!AVATAR_COLORS.some((c) => c.key === avatarColor)) {
+      notify?.('头像颜色无效')
+      return
+    }
     setSaving(true)
     try {
       const updated = await updateUserProfile({ name: trimmed })
       onUserUpdated?.(updated)
-      // 本地偏好写入 sessionStorage，页脚已声明「仅在当前页面会话中生效」
-      try {
-        sessionStorage.setItem('kb_profile_prefs', JSON.stringify({ bio, avatarColor, showAiAssistant }))
-      } catch {}
+      const nextPrefs = { bio, avatarColor, showAiAssistant }
+      saveUserPreferences(user?.id, nextPrefs)
+      setSaved({ name: trimmed, bio, avatarColor, showAiAssistant })
+      // 通知同标签页的 AIChatWidget 立即按新偏好显隐机器人入口
+      window.dispatchEvent(new Event('kb-user-prefs-changed'))
       notify?.('已保存修改')
     } catch (err) {
-      notify?.(err.message)
+      notify?.(err.message || '保存失败，请稍后重试')
+      // 失败时保留输入内容，不回滚
     } finally {
       setSaving(false)
     }
@@ -4822,19 +5864,20 @@ function ProfileView({ user, notify, onBack, onUserUpdated }) {
 
       {/* 底部操作栏 */}
       <div className="flex items-center justify-between border-t border-gray-200 pt-5">
-        <p className="text-xs text-gray-400">设置仅在当前页面会话中生效</p>
+        <p className="text-xs text-gray-400">设置已保存到本地</p>
         <div className="flex items-center gap-3">
           <button
             type="button"
             onClick={discard}
-            className="rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
+            disabled={saving || !isDirty}
+            className="rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
           >
             放弃修改
           </button>
           <button
             type="button"
             onClick={save}
-            disabled={saving}
+            disabled={saving || !isDirty}
             className="rounded-lg bg-blue-600 px-5 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {saving ? '保存中…' : '保存更改'}
@@ -5699,9 +6742,32 @@ function XiaozhiSpark({ className = 'h-3.5 w-3.5' }) {
   )
 }
 
-function AIChatWidget({ onNavigate, activeView }) {
+function AIChatWidget({ onNavigate, activeView, userId }) {
   const { currentPlatform, currentWorkspace, workspaces } = usePlatform()
   const [open, setOpen] = useState(false)
+  // 「显示 AI 知识助手」偏好：从本地 userPreferences 读取，控制右下角悬浮入口显隐。
+  // 监听 storage 变化（同一账号在其他标签页保存/关闭）时同步刷新。
+  const [assistantEnabled, setAssistantEnabled] = useState(() => loadUserPreferences(userId).showAiAssistant !== false)
+  useEffect(() => {
+    setAssistantEnabled(loadUserPreferences(userId).showAiAssistant !== false)
+  }, [userId])
+  useEffect(() => {
+    const onStorage = (e) => {
+      if (e.key === null || e.key.startsWith('kb_user_prefs_')) {
+        setAssistantEnabled(loadUserPreferences(userId).showAiAssistant !== false)
+      }
+    }
+    // 同一标签页内 ProfileView 保存后派发该事件，立即同步开关状态
+    const onLocalPrefsChange = () => {
+      setAssistantEnabled(loadUserPreferences(userId).showAiAssistant !== false)
+    }
+    window.addEventListener('storage', onStorage)
+    window.addEventListener('kb-user-prefs-changed', onLocalPrefsChange)
+    return () => {
+      window.removeEventListener('storage', onStorage)
+      window.removeEventListener('kb-user-prefs-changed', onLocalPrefsChange)
+    }
+  }, [userId])
   const panelRef = useRef(null)
   const inputRef = useRef(null)
   // 对话内附件卡片点击「预览」时打开的预览弹窗
@@ -5726,6 +6792,8 @@ function AIChatWidget({ onNavigate, activeView }) {
   const [messages, setMessages] = useState([])
   // 长回答折叠：按消息 index 记录哪些已展开（默认折叠，>6 段才显示「展开全文」按钮）
   const [expandedAnswers, setExpandedAnswers] = useState({})
+  // 目录列表折叠：按消息 index 记录哪些已展开（默认折叠，>6 条才显示「查看全部」按钮）
+  const [expandedDirLists, setExpandedDirLists] = useState({})
   const [history, setHistory] = useState([]) // 历史询问的问题（含来源 key，便于一键重问）
   const [showHistory, setShowHistory] = useState(false) // 是否显示历史询问视图
   const [input, setInput] = useState('')
@@ -5741,6 +6809,23 @@ function AIChatWidget({ onNavigate, activeView }) {
   const [brokenSources, setBrokenSources] = useState([]) // 已确认加载失败、需要跳过的视频源
   const [answeredAvailable, setAnsweredAvailable] = useState(false) // HEAD 确认 answered 素材存在后才启用
   const idleOnceRef = useRef(false) // 待机动画 hover 一次后「单次完整播放」进行中标记
+  // answered 视频实测时长：首次加载后写入，之后所有兜底 setTimeout 都按「实测时长 + 1s」计算，
+  // 不硬编码毫秒数；未取到时兜底用 4000ms，保证 onEnded 异常时也能回 idle。
+  const answeredDurationRef = useRef(4000)
+  // answered 动画播完后的「尾帧停留 + 淡出」过渡状态机：
+  //  - 'hold'：onEnded 后停在尾帧 500ms（透明度 1）
+  //  - 'fade-out'：从 500ms 开始，200ms 内 opacity → 0（缓慢回首帧）
+  //  - 'fade-in'：切回 idle 视频后，200ms 内 opacity → 1
+  // 避免「一下切回首帧」的突兀感。
+  const [answeredExitPhase, setAnsweredExitPhase] = useState(null) // null | 'hold' | 'fade-out' | 'fade-in'
+  const answeredExitTimerRef = useRef(null)
+  // 清理过渡定时器（组件卸载 / 重新进入 thinking 时调用）
+  const clearAnsweredExitTimer = () => {
+    if (answeredExitTimerRef.current) {
+      clearTimeout(answeredExitTimerRef.current)
+      answeredExitTimerRef.current = null
+    }
+  }
   // answered 视频只有在 HEAD 探测确认存在时才启用；未确认前一律视为缺失，
   // 从源头避免向不存在的 ai-answered.webm 发起请求（不再出现 ERR_ABORTED）。
   // PERCH_VIDEO.answered 预留路径保持不变：补上文件后 mount 探测返回 200 即自动生效。
@@ -5776,10 +6861,20 @@ function AIChatWidget({ onNavigate, activeView }) {
       return
     }
 
-    if (perchShouldPlay) {
-      // thinking / answered：循环播放
+    if (useThinking) {
+      // thinking：检索动画循环播放；进入 thinking 时清理上一轮 answered 的过渡定时器
+      clearAnsweredExitTimer()
+      setAnsweredExitPhase(null)
       idleOnceRef.current = false
       v.loop = true
+      v.play().catch(() => {})
+    } else if (useAnswered) {
+      // answered：单次完整播放，从 0 秒开始；播完由 onEnded 触发「停留 2s → 淡出 → 回 idle」
+      clearAnsweredExitTimer()
+      setAnsweredExitPhase(null)
+      idleOnceRef.current = false
+      v.loop = false
+      try { if (v.currentTime !== 0) v.currentTime = 0 } catch {}
       v.play().catch(() => {})
     } else {
       // 待机：默认停在趴框首帧；若正在「单次待机播放」则不打断，让其自然播完回到趴框
@@ -5923,36 +7018,123 @@ function AIChatWidget({ onNavigate, activeView }) {
   // 知识库检索兜底文案（检索无结果时）
   const EMPTY_RESULT_MSG = '未找到相关记录，可以换个关键词或补充资料'
 
-  // 统一检索入口：关键词模糊匹配 kb_topics + kb_articles + kb_stage_resources + kb_tree_nodes，返回 { content, results }
-  // results 为所有命中卡片数据；results 为空时用兜底文案。
+  // 统一检索入口：调用后端 /api/ai/rag-answer（服务端按 user_id+platform 独立检索 top5 片段 + LLM 流式生成）
+  // 行为：
+  //   1) 首字到达 → 立即把 AI 空消息上屏并切 answered，之后逐 token 打字机追加
+  //   2) done 事件 → 用最终 content 覆盖最后一条 AI 消息，并挂上 sources 来源卡片
+  //   3) fallback 事件（拒答/超时/后端错误）→ 直接展示兜底文案
+  //   4) 整体 8s 兜底超时；fetch 异常时降级为纯检索卡片模式（不影响展示）
+  //   5) 返回 { __streamed: true }，runThinkingFlow 检测到后不再重复追加消息
+  const RAG_CLIENT_TIMEOUT_MS = 8000
   const buildRetrievalAnswer = async (text) => {
-    const results = await searchKnowledgeBase(text, currentPlatform, currentWorkspace?.id)
-    if (!results || results.length === 0) {
-      return { content: EMPTY_RESULT_MSG, results: [] }
+    let user_id = ''
+    try { user_id = (await getCurrentUserId()) || '' } catch { user_id = '' }
+
+    // 记录首字到达前的 messages 长度，便于精确替换「最后一条 AI 消息」
+    let aiMsgIndex = -1 // -1 表示尚未上屏
+    let streamedText = ''
+
+    const patchLastAiMessage = (patch) => {
+      setMessages((prev) => {
+        if (aiMsgIndex < 0 || aiMsgIndex >= prev.length) return prev
+        const next = prev.slice()
+        next[aiMsgIndex] = { ...next[aiMsgIndex], ...patch }
+        return next
+      })
     }
-    // 调用后端 RAG 接口（DeepSeek），由后端拼 system prompt 并调用 LLM；前端只负责把检索到的 top 5 片段传过去
+
+    const t0 = Date.now()
+    const timer = setTimeout(() => {
+      if (aiMsgIndex < 0) {
+        // 首字未到即超时：直接上屏兜底
+        setMessages((prev) => [...prev, { role: 'ai', content: '抱歉，小知思考超时了，你可以换个关键词再试一次。' }])
+        setRobotState('answered')
+        setTimeout(() => setRobotState((prev) => (prev === 'answered' ? 'idle' : prev)), answeredDurationRef.current + 1000)
+      }
+    }, RAG_CLIENT_TIMEOUT_MS)
+
     try {
       const resp = await fetch('/api/ai/rag-answer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           question: text,
-          sources: results.slice(0, 5).map((r) => ({
-            title: r.title || r.name || '',
-            summary: r.summary || r.category || r.type || '',
-            content: r.content || '', // 附件/文章正文片段（可能为空，由后端优先使用，空则降级用 summary）
-          })),
+          user_id,
+          platform: currentPlatform,
+          stream: true,
         }),
       })
-      if (!resp.ok) throw new Error(`rag-answer ${resp.status}`)
-      const data = await resp.json()
-      return {
-        content: data?.content || `为你找到 ${results.length} 条相关内容：`,
-        results,
+      if (!resp.ok || !resp.body) throw new Error(`rag-answer ${resp.status}`)
+
+      const reader = resp.body.getReader()
+      const decoder = new TextDecoder('utf-8')
+      let buffer = ''
+      let done = false
+      while (!done) {
+        const { done: rd, value } = await reader.read()
+        if (rd) break
+        buffer += decoder.decode(value, { stream: true })
+        let idx
+        while ((idx = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, idx).replace(/\r$/, '')
+          buffer = buffer.slice(idx + 1)
+          if (!line.startsWith('data:')) continue
+          const payload = line.slice(5).trim()
+          if (!payload) continue
+          let evt = null
+          try { evt = JSON.parse(payload) } catch { continue }
+
+          if (evt?.type === 'token' && evt.text) {
+            // 首字到达：上屏空 AI 消息并切 answered
+            if (aiMsgIndex < 0) {
+              setMessages((prev) => {
+                aiMsgIndex = prev.length
+                return [...prev, { role: 'ai', content: '' }]
+              })
+              setRobotState('answered')
+              console.log('[AI RAG] 首字到达，耗时ms:', Date.now() - t0)
+            }
+            streamedText += evt.text
+            patchLastAiMessage({ content: streamedText })
+          } else if (evt?.type === 'done') {
+            // done：用最终 content 覆盖（后端可能强制拒答），并挂来源卡片
+            clearTimeout(timer)
+            if (aiMsgIndex < 0) {
+              // 无 token（如直接拒答）：直接上屏
+              setMessages((prev) => [...prev, { role: 'ai', content: evt.content || '', results: evt.sources || [] }])
+              setRobotState('answered')
+            } else {
+              patchLastAiMessage({ content: evt.content || streamedText, results: evt.sources || [] })
+            }
+            console.log('[AI RAG] done，总耗时ms:', Date.now() - t0, { 片段数: evt.sources?.length || 0, refused: evt.refused })
+            setTimeout(() => setRobotState((prev) => (prev === 'answered' ? 'idle' : prev)), answeredDurationRef.current + 1000)
+            done = true
+          } else if (evt?.type === 'fallback') {
+            // 拒答/超时/后端错误：直接展示兜底文案
+            clearTimeout(timer)
+            const fbContent = evt.content || '知识库中未找到相关信息'
+            if (aiMsgIndex < 0) {
+              setMessages((prev) => [...prev, { role: 'ai', content: fbContent, results: evt.sources || [] }])
+            } else {
+              patchLastAiMessage({ content: fbContent, results: evt.sources || [] })
+            }
+            setRobotState('answered')
+            setTimeout(() => setRobotState((prev) => (prev === 'answered' ? 'idle' : prev)), answeredDurationRef.current + 1000)
+            console.log('[AI RAG] fallback:', fbContent, '总耗时ms:', Date.now() - t0)
+            done = true
+          }
+        }
       }
+      clearTimeout(timer)
+      return { __streamed: true, results: [] }
     } catch (e) {
-      // 后端不可用时降级为纯检索卡片模式（保持原有交互，不影响展示）
-      console.warn('[AI RAG] 后端调用失败，降级为检索卡片:', e?.message || e)
+      clearTimeout(timer)
+      console.warn('[AI RAG] SSE 调用失败，降级为纯检索卡片:', e?.message || e)
+      // 降级：退回原有关键词检索卡片（后端不可用时不白屏）
+      const results = await searchKnowledgeBase(text, currentPlatform, currentWorkspace?.id)
+      if (!results || results.length === 0) {
+        return { content: EMPTY_RESULT_MSG, results: [] }
+      }
       const hasDir = results.some((r) => r.type === 'dir')
       const hasDoc = results.some((r) => r.type !== 'dir')
       let lead
@@ -5968,6 +7150,8 @@ function AIChatWidget({ onNavigate, activeView }) {
     setMessages([])
     setInput('')
     setRobotState('idle')
+    // 从历史询问视图点「新建对话」时，切回空白对话视图，避免停留在历史页造成按钮失效的错觉
+    setShowHistory(false)
   }
 
   const historyKey = `kb_ai_history_${currentPlatform}`
@@ -6040,13 +7224,19 @@ function AIChatWidget({ onNavigate, activeView }) {
     const minDelay = new Promise((resolve) => setTimeout(resolve, MIN_THINKING_MS))
     Promise.all([queryPromise, minDelay])
       .then(([answer]) => {
+        // RAG 流式回答（buildRetrievalAnswer）已在首字上屏并逐 token 渲染，这里跳过一次性追加
+        if (answer && typeof answer === 'object' && answer.__streamed) {
+          console.log('[AI状态] RAG 流式已自行上屏，等待 2.5s 后回 idle')
+          setTimeout(() => setRobotState((prev) => (prev === 'answered' ? 'idle' : prev)), answeredDurationRef.current + 1000)
+          return
+        }
         const msg = typeof answer === 'string'
           ? { role: 'ai', content: answer }
           : { role: 'ai', content: answer?.content, results: answer?.results || [] }
         setMessages((prev) => [...prev, msg])
         setRobotState('answered')
         console.log('[AI状态] → answered', { content: answer?.content ?? answer, resultCount: answer?.results?.length ?? 0 })
-        setTimeout(() => setRobotState((prev) => (prev === 'answered' ? 'idle' : prev)), 2500)
+        setTimeout(() => setRobotState((prev) => (prev === 'answered' ? 'idle' : prev)), answeredDurationRef.current + 1000)
       })
       .catch((err) => {
         // 查询异常或超时：给出兜底提示并恢复输入（回 idle，解除输入框/快捷按钮禁用）
@@ -6260,74 +7450,156 @@ function AIChatWidget({ onNavigate, activeView }) {
   // 附件卡片：圆角浅色背景 + 图标/名称/文件名/分类 + 预览/下载小按钮
   const renderResourceCard = (r, j) => {
     const { Icon, cls, bg } = resourceIconMeta(r)
+    // 判断预览所需字段是否齐全
+    const canPreview = !!(r.id && (r.fileUrl || r.fileName))
+    const handleCardClick = () => {
+      if (!canPreview) {
+        console.warn('[RAG source] 附件缺少预览字段，无法定位来源:', r)
+        setAppToast?.('无法定位来源，缺少文件 ID 或下载地址')
+        return
+      }
+      try {
+        setPreviewResource({ id: r.id, fileName: r.fileName || r.title, name: r.title, fileUrl: r.fileUrl || '' })
+      } catch (err) {
+        console.warn('[RAG source] 打开预览失败:', err)
+        setAppToast?.('打开文件预览失败')
+      }
+    }
     return (
-      <div key={r.id || j} className="rounded-xl border border-blue-100/80 bg-blue-50/60 p-3">
+      <div
+        key={r.id || j}
+        onClick={handleCardClick}
+        className={`rounded-xl border p-3 transition ${
+          canPreview
+            ? 'cursor-pointer border-blue-100/80 bg-blue-50/60 hover:border-blue-300 hover:shadow-md'
+            : 'cursor-not-allowed border-dashed border-gray-200 bg-gray-50/50 opacity-70'
+        }`}
+      >
         <div className="flex items-start gap-2.5">
           <span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${bg}`}>
             <Icon className={`h-4 w-4 ${cls}`} />
           </span>
           <div className="min-w-0 flex-1">
             <div className="truncate text-sm font-medium text-gray-800">{r.title}</div>
-            <div className="mt-0.5 truncate text-xs text-gray-400">{r.fileName || r.summary}</div>
-            <span className="mt-1.5 inline-block rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-blue-600">
-              {r.category || '其他分类'}
-            </span>
+            {canPreview ? (
+              <>
+                <div className="mt-0.5 truncate text-xs text-gray-400">{r.fileName || r.summary}</div>
+                <span className="mt-1.5 inline-block rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-blue-600">
+                  {r.category || '其他分类'}
+                </span>
+              </>
+            ) : (
+              <span className="mt-0.5 block text-xs font-medium text-red-400">无法定位来源</span>
+            )}
           </div>
         </div>
-        <div className="mt-2 flex items-center justify-end gap-2">
-          <button
-            onClick={() => setPreviewResource({ id: r.id, fileName: r.fileName || r.title, name: r.title, fileUrl: r.fileUrl || '' })}
-            className="flex items-center gap-1 rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
-          >
-            <EyeIcon className="h-3.5 w-3.5" />
-            预览
-          </button>
-          <button
-            onClick={() => downloadFile({ fileUrl: r.fileUrl, fileName: r.fileName, title: r.title })}
-            className="flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-500 transition hover:border-blue-200 hover:text-blue-600"
-          >
-            <DownloadIcon className="h-3.5 w-3.5" />
-            下载
-          </button>
-        </div>
+        {canPreview && (
+          <div className="mt-2 flex items-center justify-end gap-2">
+            <button
+              onClick={(e) => {
+                e.stopPropagation()
+                handleCardClick()
+              }}
+              className="flex items-center gap-1 rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
+            >
+              <EyeIcon className="h-3.5 w-3.5" />
+              预览
+            </button>
+            <button
+              onClick={(e) => {
+                e.stopPropagation()
+                downloadFile({ fileUrl: r.fileUrl, fileName: r.fileName, title: r.title })
+              }}
+              className="flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-500 transition hover:border-blue-200 hover:text-blue-600"
+            >
+              <DownloadIcon className="h-3.5 w-3.5" />
+              下载
+            </button>
+          </div>
+        )}
       </div>
     )
   }
 
   // 非附件类结果（文章 / 专题 / 目录）的来源卡片
-  const renderLinkCard = (r, j) => (
-    <button
-      key={r.id || j}
-      onClick={() => {
+  const renderLinkCard = (r, j) => {
+    // 判断跳转所需 ID 是否齐全
+    const canNavigate =
+      (r.type === 'article' && r.stageNo && r.topicId && r.articleId) ||
+      (r.type === 'topic' && r.stageNo && r.topicId) ||
+      (r.type === 'dir' && r.nodeId)
+    const handleClick = () => {
+      if (!canNavigate) {
+        // 缺 ID：不静默，打印完整字段 + Toast 提示
+        console.warn('[RAG source] 来源缺少跳转字段，无法定位来源:', r)
+        setAppToast?.('无法定位来源，缺少必要的 ID 字段')
+        return
+      }
+      try {
         if (r.type === 'topic' && r.stageNo && r.topicId) onNavigate(`topic:${r.stageNo}:${r.topicId}`)
         else if (r.type === 'dir' && r.nodeId) onNavigate(`node:${r.nodeId}`)
-        else if (r.type === 'article' && r.stageNo && r.articleId) onNavigate(`article:${r.stageNo}:${r.topicId}:custom:${r.articleId}`)
-      }}
-      className="flex w-full items-start gap-2.5 rounded-xl border border-gray-100 bg-gray-50/70 px-3 py-2.5 text-left transition hover:border-blue-200 hover:bg-blue-50/60"
-    >
-      {r.type === 'article' ? (
-        <FileIcon className="mt-0.5 h-4 w-4 shrink-0 text-blue-500" />
-      ) : r.type === 'dir' ? (
-        <FolderIcon className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
-      ) : (
-        <BookIcon className="mt-0.5 h-4 w-4 shrink-0 text-indigo-500" />
-      )}
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-sm font-medium text-gray-800">{r.title}</span>
-        <span className="mt-0.5 line-clamp-2 block text-xs text-gray-400">{r.summary}</span>
-        <span className={`mt-1 inline-block rounded px-1.5 py-0.5 text-[10px] font-medium ${r.type === 'article' ? 'bg-blue-50 text-blue-600' : r.type === 'dir' ? 'bg-amber-50 text-amber-600' : 'bg-indigo-50 text-indigo-600'}`}>
-          {r.type === 'article' ? '文章' : r.type === 'dir' ? '目录' : '专题'}
+        else if (r.type === 'article' && r.stageNo && r.topicId && r.articleId) onNavigate(`article:${r.stageNo}:${r.topicId}:custom:${r.articleId}`)
+      } catch (err) {
+        console.warn('[RAG source] 跳转失败:', err)
+        setAppToast?.('跳转来源页面失败')
+      }
+    }
+    return (
+      <button
+        key={r.id || j}
+        onClick={handleClick}
+        className={`flex w-full items-start gap-2.5 rounded-xl border px-3 py-2.5 text-left transition ${
+          canNavigate
+            ? 'cursor-pointer border-gray-100 bg-gray-50/70 hover:border-blue-300 hover:bg-blue-50/60 hover:shadow-sm'
+            : 'cursor-not-allowed border-dashed border-gray-200 bg-gray-50/50 opacity-70'
+        }`}
+      >
+        {r.type === 'article' ? (
+          <FileIcon className="mt-0.5 h-4 w-4 shrink-0 text-blue-500" />
+        ) : r.type === 'dir' ? (
+          <FolderIcon className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+        ) : (
+          <BookIcon className="mt-0.5 h-4 w-4 shrink-0 text-indigo-500" />
+        )}
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-sm font-medium text-gray-800">{r.title}</span>
+          {canNavigate ? (
+            <>
+              <span className="mt-0.5 line-clamp-2 block text-xs text-gray-400">{r.summary}</span>
+              <span className={`mt-1 inline-block rounded px-1.5 py-0.5 text-[10px] font-medium ${r.type === 'article' ? 'bg-blue-50 text-blue-600' : r.type === 'dir' ? 'bg-amber-50 text-amber-600' : 'bg-indigo-50 text-indigo-600'}`}>
+                {r.type === 'article' ? '文章' : r.type === 'dir' ? '目录' : '专题'}
+              </span>
+            </>
+          ) : (
+            <span className="mt-0.5 block text-xs font-medium text-red-400">无法定位来源</span>
+          )}
         </span>
-      </span>
-    </button>
-  )
+      </button>
+    )
+  }
 
   const SOURCE_LABELS = { article: '文章', dir: '目录', topic: '专题', resource: '附件' }
 
+  // 紧凑单行目录行（仅用于「当前工作空间下共有 X 个目录」这类纯目录列表）
+  const renderDirRow = (r, j) => (
+    <button
+      key={r.id || j}
+      onClick={() => { if (r.type === 'dir' && r.nodeId) onNavigate(`node:${r.nodeId}`) }}
+      className="flex w-full items-center gap-2.5 rounded-lg border border-gray-100 bg-white px-3 text-left transition hover:border-blue-200 hover:bg-blue-50/60"
+      style={{ minHeight: 40, height: 44 }}
+    >
+      <FolderIcon className="h-4 w-4 shrink-0 text-amber-500" />
+      <span className="min-w-0 flex-1 truncate text-sm text-gray-700">{r.title}</span>
+      <ArrowRightIcon className="h-3.5 w-3.5 shrink-0 text-gray-300" />
+    </button>
+  )
+
   return (
     <>
-      {/* 触发按钮：右下角悬浮机器人（可拖拽，待机透明视频，短距离点击展开面板） */}
-      {!open && (
+      {/* 触发按钮：右下角悬浮机器人（可拖拽，待机透明视频，短距离点击展开面板）。
+          「显示 AI 知识助手」偏好关闭时入口隐藏；面板打开时即便关闭开关也保留面板，
+          直到用户手动关闭（此时 open=false 且 assistantEnabled=false → 入口消失）。 */}
+      {!open && assistantEnabled && (
         <button
           ref={robotRef}
           onPointerDown={handleDragStart}
@@ -6531,6 +7803,8 @@ function AIChatWidget({ onNavigate, activeView }) {
                   const results = Array.isArray(m.results) ? m.results : []
                   const resourceResults = results.filter((r) => r.type === 'resource')
                   const otherResults = results.filter((r) => r.type !== 'resource')
+                  // 是否为纯目录列表（仅 dir 类型，无附件）：决定用紧凑行渲染 + 隐藏底部来源标签
+                  const dirOnly = otherResults.length > 0 && otherResults.every((r) => r.type === 'dir') && resourceResults.length === 0
                   const isNoResult = m.content === EMPTY_RESULT_MSG
                   const isAttachmentOnly = results.length > 0 && resourceResults.length === results.length
 
@@ -6622,13 +7896,35 @@ function AIChatWidget({ onNavigate, activeView }) {
                             </button>
                           )}
                         </div>
-                        {(otherResults.length > 0 || resourceResults.length > 0) && (
-                          <div className="mt-2.5 space-y-2">
-                            {otherResults.map((r, j) => renderLinkCard(r, j))}
-                            {resourceResults.map((r, j) => renderResourceCard(r, j))}
-                          </div>
-                        )}
-                        {sourceTags.length > 0 && (
+                        {(() => {
+                          if (!dirOnly) {
+                            return (
+                              <div className="mt-2.5 space-y-2">
+                                {otherResults.map((r, j) => renderLinkCard(r, j))}
+                                {resourceResults.map((r, j) => renderResourceCard(r, j))}
+                              </div>
+                            )
+                          }
+                          const COLLAPSED_LIMIT = 8
+                          const isExpanded = !!expandedDirLists[i]
+                          const visible = isExpanded ? otherResults : otherResults.slice(0, COLLAPSED_LIMIT)
+                          const hiddenCount = otherResults.length - visible.length
+                          return (
+                            <div className="mt-2.5 space-y-1.5">
+                              {visible.map((r, j) => renderDirRow(r, j))}
+                              {hiddenCount > 0 && (
+                                <button
+                                  onClick={() => setExpandedDirLists((prev) => ({ ...prev, [i]: !prev[i] }))}
+                                  className="flex w-full items-center justify-center gap-1 rounded-lg bg-blue-50/50 px-3 py-2 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
+                                >
+                                  {isExpanded ? '收起' : `查看全部 ${otherResults.length} 个目录 →`}
+                                </button>
+                              )}
+                            </div>
+                          )
+                        })()}
+                        {/* 纯目录列表（已用紧凑行渲染）不再显示底部「来源：目录 ×N」标签，避免冗余 */}
+                        {!dirOnly && sourceTags.length > 0 && (
                           <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-gray-100 pt-2">
                             <span className="text-[11px] text-gray-400">来源</span>
                             {sourceTags.map((t) => (
@@ -6715,14 +8011,49 @@ function AIChatWidget({ onNavigate, activeView }) {
               onCanPlay={() => {
                 // 源真正加载成功后，清除针对该源的历史「失败」标记，让误判自愈
                 setBrokenSources((prev) => (prev.includes(perchSrc) ? prev.filter((s) => s !== perchSrc) : prev))
+                // answered 素材就绪时，把实测时长写进 ref（单位 ms），供兜底 setTimeout 使用
+                if (perchSrc === PERCH_VIDEO.answered) {
+                  const v = perchVideoRef.current
+                  if (v && Number.isFinite(v.duration) && v.duration > 0) {
+                    answeredDurationRef.current = Math.ceil(v.duration * 1000)
+                  }
+                }
               }}
               onEnded={() => {
                 // 播放到结尾后自然停在尾帧（即趴框姿态），不再 seek 回首帧，
                 // 避免透明 webm 重解码导致的停顿/闪烁感。
                 idleOnceRef.current = false
+                // answered 动画完整播完 → 不立即切 idle，改为：
+                //   hold 500ms（停在完成姿态）→ fade-out 200ms（opacity → 0）
+                //   → setRobotState('idle') 触发 video 重建（新元素挂载时 opacity 直接为 0）
+                //   → 清掉 fade-in 状态，让新元素从 0 过渡到 1（200ms 淡入）
+                if (robotState === 'answered') {
+                  clearAnsweredExitTimer()
+                  setAnsweredExitPhase('hold')
+                  answeredExitTimerRef.current = setTimeout(() => {
+                    setAnsweredExitPhase('fade-out')
+                    answeredExitTimerRef.current = setTimeout(() => {
+                      // 切回 idle，video 元素因 key 变化重建
+                      setRobotState('idle')
+                      setAnsweredExitPhase('fade-in')
+                      // 清掉 fade-in 状态 → opacity 从 0 → 1 的 200ms transition
+                      answeredExitTimerRef.current = setTimeout(() => {
+                        setAnsweredExitPhase(null)
+                        answeredExitTimerRef.current = null
+                      }, 200)
+                    }, 200)
+                  }, 500)
+                }
               }}
               className="h-auto w-full object-contain"
-              style={{ background: 'transparent' }}
+              style={{
+                background: 'transparent',
+                // answered 播完后的「停留 0.5s → 淡出 200ms → 切 idle → 淡入 200ms」过渡
+                // fade-out：旧 answered 视频透明度 → 0
+                // fade-in：新 idle 视频刚挂载时从 0 → 1（用 transition 实现淡入）
+                opacity: answeredExitPhase === 'fade-out' || answeredExitPhase === 'fade-in' ? 0 : 1,
+                transition: 'opacity 200ms ease-in-out',
+              }}
             />
           )}
         </div>
@@ -7534,12 +8865,10 @@ export default function App() {
       )
     if (view === 'p0')
       return (
-        <SimpleListView
-          title="P0 必查"
-          desc="优先必查的高风险项，涉及需求、上线、合规与客诉红线，随时可查。"
-          entries={getP0Items()}
+        <P0ChecklistView
           onOverview={goOverview}
           onNavigate={navigate}
+          notify={setAppToast}
         />
       )
     if (view === 'templates')
@@ -7668,7 +8997,7 @@ export default function App() {
       {/* AI 助手悬浮面板：仅已登录会话（user 存在）且非登录页时渲染。
           退出登录 / 切换账号时 user 变为 null，条件失效 → 组件立即卸载，
           内部 open / messages / robotState 状态随之销毁并清空。 */}
-      {user && !isLoginPath && <AIChatWidget onNavigate={navigate} activeView={view} />}
+      {user && !isLoginPath && <AIChatWidget onNavigate={navigate} activeView={view} userId={user.id} />}
 
       {/* 全局二次确认弹窗（useConfirm() 唤起，替代 window.confirm/alert） */}
       <GlobalConfirmDialog />

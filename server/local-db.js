@@ -88,6 +88,16 @@ function ensureSchemaMigrations() {
   } catch (e) {
     console.warn('[local-db] 补齐 kb_stage_resources.search_text 失败:', e.message)
   }
+
+  // kb_stage_resources 增加 tags 列，用于标记 P0 必查资源（与 kb_articles.tags 语义一致）
+  try {
+    const cols = db.prepare('PRAGMA table_info("kb_stage_resources")').all().map((c) => c.name)
+    if (!cols.includes('tags')) {
+      db.exec('ALTER TABLE kb_stage_resources ADD COLUMN tags TEXT')
+    }
+  } catch (e) {
+    console.warn('[local-db] 补齐 kb_stage_resources.tags 失败:', e.message)
+  }
 }
 ensureSchemaMigrations()
 

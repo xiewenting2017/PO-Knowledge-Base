@@ -151,6 +151,7 @@ CREATE TABLE IF NOT EXISTS kb_stage_resources (
   storage_path TEXT,                                   -- Storage 内对象路径，用于彻底删除时清理物理文件
   category     TEXT DEFAULT '其他分类',
   search_text  TEXT,                                   -- 从 docx/xlsx/md/txt 抽取的正文，供 AI 助手按内容检索
+  tags         TEXT,                                   -- 标签，例如 'P0'（与 kb_articles.tags 语义一致）
   is_deleted   INTEGER NOT NULL DEFAULT 0,
   deleted_at   TEXT,
   created_at   TEXT NOT NULL DEFAULT (datetime('now'))
@@ -158,6 +159,7 @@ CREATE TABLE IF NOT EXISTS kb_stage_resources (
 CREATE INDEX IF NOT EXISTS idx_kb_stage_resources_stage ON kb_stage_resources(stage_no, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_kb_stage_resources_platform ON kb_stage_resources(platform);
 CREATE INDEX IF NOT EXISTS idx_kb_stage_resources_user ON kb_stage_resources(user_id);
+CREATE INDEX IF NOT EXISTS idx_kb_stage_resources_tags ON kb_stage_resources(tags);
 
 -- ------------------------------------------------------------
 -- 7. 通用条目表（待补充 / 元信息与规范 / 源料归档 共用）

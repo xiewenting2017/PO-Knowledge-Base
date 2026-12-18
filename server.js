@@ -395,29 +395,330 @@ app.get('/api/files/:id', (req, res) => {
 
 // ============ AI RAG 问答（DeepSeek / OpenAI 兼容协议） ============
 // 接口：POST /api/ai/rag-answer
-// 请求体：{ question: string, sources: Array<{ title, summary, content? }> }
+// 请求体：{ question: string, user_id: string, platform: string, stream?: boolean }
+//   - user_id + platform 共同锁定「当前用户 + 当前工作空间」，每次提问独立检索，不带历史上下文
+//   - stream=true  ：SSE 流式返回（{type:'token'} / {type:'done'} / {type:'fallback'}）
+//   - stream=false ：一次性 JSON（评测脚本 rag-eval.mjs 使用）
 // 说明：API Key 只在后端 .env 中读取，绝不暴露给前端。
 // 行为：
-//   1) sources 为空 → 不调用 LLM，直接返回「知识库中未找到相关信息」
-//   2) 取 top 5 片段拼 system prompt，调用 {LLM_BASE_URL}/chat/completions，8s 超时
-//   3) 超时/报错 → 友好兜底文案，保留 sources 让前端仍能渲染来源卡片
-app.post('/api/ai/rag-answer', async (req, res) => {
-  try {
-    const question = String(req?.body?.question || '').trim()
-    const rawSources = Array.isArray(req?.body?.sources) ? req.body.sources : []
-    const sources = rawSources.slice(0, 5)
+//   1) 服务端按 user_id+platform 检索 kb_articles + kb_stage_resources，top 5 片段，1s 内完成
+//   2) top 片段得分低于阈值（MIN_TOP_SCORE=6）或无命中 → 不调 LLM，直接返回「知识库中未找到相关信息」
+//   3) 拼 system prompt（强制只依据资料、每条结论标注 [n] 来源），调用 {LLM_BASE_URL}/chat/completions
+//      stream: true，整体 8s 超时（首字超时与总超时均受此约束）
+//   4) LLM 输出若未包含任何 [n] 引用，或引用编号超出 1..N → 强制替换为拒答文案
+//   5) 控制台打印：检索片段数、检索耗时、LLM 首字耗时、LLM 总耗时、总耗时、引用编号集合
 
-    if (!question) {
-      return res.status(400).json({ error: '缺少 question' })
+// ---- RAG 检索辅助（与前端 searchKnowledgeBase 同一打分口径，服务端独立实现，不依赖前端） ----
+const RAG_FILLERS = [
+  '帮我', '帮忙', '请问', '麻烦', '请', '查询', '查一下', '查', '搜索', '检索', '找一下', '找',
+  '看一下', '看看', '了解一下', '了解', '介绍', '介绍一下', '告诉我', '给我', '显示', '列出',
+  '一下', '在做', '做的', '如何', '怎么', '怎样', '为什么', '为啥', '什么', '哪些', '有哪些', '有什么',
+  '有没有', '是否', '是不是', '的', '时候', '时', '呢', '吗', '么', '呀', '啊', '吧',
+  // RAG 专用补充：剥离动词/疑问/助词，让关键词回归业务词（与前端 FILLERS 独立，不影响前端卡片检索）
+  // 注意：不得加入业务实体词（如「谁付钱」「区别」「重要性」），否则会把可检索词误剥离
+  '分哪几个', '哪几个', '哪些个', '阶段', '方面', '哪些方面', '内容', '包含', '包括',
+  '主要看', '看什么', '看哪些', '看', '指什么', '指的是', '意思', '含义', '什么意思',
+  '为什么', '为啥', '原因', '重要', '衡量', '判断', '评估', '评价', '指标', '维度',
+  '应该', '该怎么', '怎么写', '如何写', '写法', '写', '怎么做', '如何做', '做法',
+  '差异', '不同', '对比', '比较', '是什么',
+  '一般', '通常', '大概', '大概有', '都有', '都包括', '具有', '具备',
+]
+function ragEscapeRegExp(s) { return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&') }
+const RAG_FILLER_RE = new RegExp(
+  RAG_FILLERS.slice().sort((a, b) => b.length - a.length).map(ragEscapeRegExp).join('|'),
+  'g',
+)
+function ragExtractKeywords(raw) {
+  const q = String(raw || '').toLowerCase().trim()
+  if (!q) return []
+  const seen = new Set()
+  const add = (t) => { const v = String(t || '').trim(); if (v) seen.add(v) }
+  const segs = q.split(/[\s,，、。.!！?？;；:：“”"'()（）\[\]【】《》<>/\\]+/).filter(Boolean)
+  for (const s of segs) {
+    s.split(RAG_FILLER_RE).map((p) => p.trim()).filter(Boolean).forEach(add)
+  }
+  if (seen.size === 0) segs.forEach(add)
+
+  // n-gram 扩展：对 >=4 字的长词，补出 2-3 字滑窗子串，避免长串因标点/括号打断而无法命中正文
+  // （如「存量市场和增量市场」→ 补「存量」「增量」「市场」「存量市场」等子串）
+  const expanded = new Set(seen)
+  for (const kw of seen) {
+    if (kw.length >= 4) {
+      for (let n = 2; n <= 3; n++) {
+        for (let i = 0; i + n <= kw.length; i++) {
+          expanded.add(kw.slice(i, i + n))
+        }
+      }
+    }
+  }
+  return [...expanded]
+}
+function ragFieldScore(text, q, keywords) {
+  const f = String(text || '').toLowerCase()
+  if (!f) return 0
+  let score = 0
+  for (const k of keywords) {
+    if (k && f.includes(k)) score += k.length + 1
+  }
+  if (f.length >= 2 && q.includes(f)) score += f.length * 3
+  return score
+}
+function ragHtmlToPlain(html) {
+  return String(html || '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<\/(p|div|li|h\d|tr|br)>/gi, '\n')
+    .replace(/<br\s*\/?\s*>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/\s+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+const RAG_TOP_K = 5
+const RAG_MIN_TOP_SCORE = 3      // top 片段得分低于此值 → 判为低相关，拒答（单关键词命中正文即可过）
+const RAG_LLM_TIMEOUT_MS = 8000  // 整体 8s 超时（含首字）
+const RAG_REFUSAL_TEXT = '知识库中未找到相关信息'
+
+// 服务端检索：kb_articles + kb_stage_resources，按 user_id+platform 过滤，返回 top 片段（含 score）
+function ragRetrieve(user_id, platform, question) {
+  const t0 = Date.now()
+  const keywords = ragExtractKeywords(question)
+  const q = String(question || '').toLowerCase().trim()
+  const results = []
+
+  if (user_id && platform && keywords.length) {
+    let articles = []
+    let resources = []
+    try {
+      articles = db.prepare(
+        `SELECT id, title, summary, content, topic_id FROM kb_articles
+         WHERE user_id = ? AND platform = ? AND (is_deleted IS NULL OR is_deleted = 0)`
+      ).all(user_id, platform)
+    } catch (e) { console.warn('[ragRetrieve articles]', e?.message) }
+    try {
+      resources = db.prepare(
+        `SELECT id, name, file_name, file_type, file_url, storage_path, category, search_text FROM kb_stage_resources
+         WHERE user_id = ? AND platform = ? AND (is_deleted IS NULL OR is_deleted = 0)`
+      ).all(user_id, platform)
+    } catch (e) { console.warn('[ragRetrieve resources]', e?.message) }
+
+    // 批量关联 kb_topics：article 结果需要 stage_id（跳转路由 article:{stageNo}:{topicId}:custom:{articleId}）
+    // 只在有关键词命中且文章非空时查一次，避免空跑
+    const topicIds = [...new Set(articles.map((a) => a.topic_id).filter(Boolean))]
+    let topicMap = {}
+    if (topicIds.length > 0) {
+      try {
+        const placeholders = topicIds.map(() => '?').join(',')
+        const topics = db.prepare(
+          `SELECT id, stage_id FROM kb_topics WHERE id IN (${placeholders})`
+        ).all(...topicIds)
+        ;(topics || []).forEach((t) => { topicMap[t.id] = t.stage_id })
+      } catch (e) { console.warn('[ragRetrieve topics]', e?.message) }
     }
 
-    // 无检索结果：不调 LLM，直接兜底
-    if (sources.length === 0) {
-      return res.json({
-        content: '知识库中未找到相关信息',
-        sources: [],
-        fallback: true,
+    for (const a of articles) {
+      const plain = ragHtmlToPlain(a.content)
+      const score =
+        ragFieldScore(a.title, q, keywords) * 3 +
+        ragFieldScore(a.summary, q, keywords) * 2 +
+        ragFieldScore(plain, q, keywords) * 1
+      if (score <= 0) continue
+      results.push({
+        type: 'article',
+        id: a.id,
+        articleId: a.id,
+        topicId: a.topic_id || null,
+        stageNo: a.topic_id ? (topicMap[a.topic_id] || null) : null,
+        title: a.title || '未命名文章',
+        summary: a.summary || plain.slice(0, 80),
+        content: plain.slice(0, 800),
+        score,
       })
+    }
+    for (const r of resources) {
+      const score =
+        ragFieldScore(r.name, q, keywords) * 3 +
+        ragFieldScore(r.file_name, q, keywords) * 2 +
+        ragFieldScore(r.category, q, keywords) * 1 +
+        ragFieldScore(r.search_text, q, keywords) * 1
+      if (score <= 0) continue
+      results.push({
+        type: 'resource',
+        id: r.id,
+        title: r.name || r.file_name || '未命名资源',
+        summary: r.file_name || r.name || '',
+        category: r.category || '其他分类',
+        fileName: r.file_name || r.name || '',   // 供前端在线预览取扩展名判断格式
+        fileType: r.file_type || '',
+        fileUrl: r.file_url || r.storage_path || '',
+        content: String(r.search_text || '').slice(0, 800),
+        score,
+      })
+    }
+  }
+
+  results.sort((x, y) => y.score - x.score)
+  const top = results.slice(0, RAG_TOP_K)
+  const elapsed = Date.now() - t0
+  return { top, allCount: results.length, elapsed }
+}
+
+// 校验 LLM 输出：必须包含至少一个落在 1..N 的 [n] 引用，否则视为「来源不匹配」→ 强制拒答
+function ragValidateCitations(content, sourceCount) {
+  const text = String(content || '')
+  const nums = []
+  const re = /\[(\d{1,2})\]/g
+  let m
+  while ((m = re.exec(text)) !== null) nums.push(Number(m[1]))
+  if (nums.length === 0) return { ok: false, nums }
+  const inRange = nums.filter((n) => n >= 1 && n <= sourceCount)
+  return { ok: inRange.length > 0, nums }
+}
+
+// 把片段拼成 system prompt（[1]..[N] 编号，强制引用）
+function ragBuildSystemPrompt(top, question) {
+  const contextText = top.map((s, i) => {
+    const idx = i + 1
+    const title = String(s?.title || '').trim()
+    const summary = String(s?.summary || '').trim()
+    const content = String(s?.content || '').trim()
+    const body = content || summary || title
+    return `[${idx}] ${title}\n${body}`
+  }).join('\n\n')
+  return [
+    '你是产品知识库的问答助手。严格遵守以下规则：',
+    '【内容规则】',
+    '1. 只能依据下方「参考资料」回答，不得编造资料以外的事实或数字。',
+    '2. 每条关键结论后面必须标注对应来源编号 [1] [2] 等，编号必须来自下方参考资料的序号；即使只有一段参考资料，也必须在至少一个结论后标注 [1]。',
+    '3. 禁止过度保守：只要「参考资料」里出现过该问题涉及的概念、对比或描述，哪怕只有一两句，也必须基于它回答并标注引用，不得仅因你觉得解释不够完整、不够系统就回复拒答。',
+    '4. 只有当「参考资料」完全不包含该问题相关的任何概念时，才直接且只回复：知识库中未找到相关信息。',
+    '【排版规则】',
+    '5. 先用 1-2 句话给出结论/总览（一段正文，不用列表）。',
+    '6. 再用短列表分点，每点格式必须为「- **小标题**：简短说明」，每条不超过 40 字。',
+    '7. 最多 5 个要点；信息多时归类合并，不要超过 5 条。',
+    '8. 只在关键结论或段落末尾标一次引用 [编号]，不要每个词后面都标。',
+    '9. 不要输出 Markdown 表格、代码块、标题井号；除了 **加粗** 与 - 列表外，不要用其他 Markdown 语法。',
+    '',
+    '【参考资料】',
+    contextText,
+  ].join('\n')
+}
+
+// 调用 DeepSeek（OpenAI 兼容），支持 stream；通过 onToken 回调逐 token 吐出
+async function ragCallLlm({ apiKey, llmUrl, model, systemPrompt, question, stream, onToken, timeoutMs }) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let firstTokenAt = null
+  try {
+    const resp = await fetch(llmUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: question },
+        ],
+        temperature: 0.2,
+        stream,
+      }),
+      signal: controller.signal,
+    })
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '')
+      let parsedErr = null
+      try { parsedErr = JSON.parse(errText)?.error || null } catch { parsedErr = null }
+      console.error('[ai/rag-answer] LLM 非 200:', {
+        status: resp.status, deepseekError: parsedErr, rawBodyHead: errText?.slice(0, 300), model,
+      })
+      clearTimeout(timer)
+      return { ok: false, reason: 'NON_200', httpStatus: resp.status, content: '' }
+    }
+
+    if (!stream) {
+      const data = await resp.json()
+      clearTimeout(timer)
+      return { ok: true, content: data?.choices?.[0]?.message?.content?.trim() || '', firstTokenAt: Date.now() }
+    }
+
+    // SSE 流：逐行解析 data: {...} / data: [DONE]
+    const reader = resp.body.getReader()
+    const decoder = new TextDecoder('utf-8')
+    let buffer = ''
+    let full = ''
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let idx
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx).replace(/\r$/, '')
+        buffer = buffer.slice(idx + 1)
+        if (!line.startsWith('data:')) continue
+        const payload = line.slice(5).trim()
+        if (!payload || payload === '[DONE]') continue
+        try {
+          const json = JSON.parse(payload)
+          const delta = json?.choices?.[0]?.delta?.content || ''
+          if (delta) {
+            if (firstTokenAt === null) firstTokenAt = Date.now()
+            full += delta
+            if (onToken) onToken(delta)
+          }
+        } catch { /* 忽略心跳/半行 */ }
+      }
+    }
+    clearTimeout(timer)
+    return { ok: true, content: full.trim(), firstTokenAt }
+  } catch (e) {
+    clearTimeout(timer)
+    const isTimeout = e?.name === 'AbortError'
+    console.error('[ai/rag-answer] LLM fetch 异常:', {
+      errName: e?.name, errMessage: e?.message, isTimeout, model,
+    })
+    return { ok: false, reason: isTimeout ? 'TIMEOUT' : 'FETCH_FAILED', content: '' }
+  }
+}
+
+app.post('/api/ai/rag-answer', async (req, res) => {
+  const tTotal0 = Date.now()
+  try {
+    const question = String(req?.body?.question || '').trim()
+    const user_id = String(req?.body?.user_id || '').trim()
+    const platform = String(req?.body?.platform || '').trim()
+    const wantStream = req?.body?.stream === true
+
+    if (!question) return res.status(400).json({ error: '缺少 question' })
+    if (!user_id || !platform) {
+      return res.status(400).json({ error: '缺少 user_id 或 platform（每次提问必须按当前用户+工作空间独立检索）' })
+    }
+
+    // 1) 服务端检索（1s 内完成）
+    const { top, allCount, elapsed: retrieveMs } = ragRetrieve(user_id, platform, question)
+    console.log('[ai/rag-answer] 检索:', {
+      user_id, platform, question, 片段数: top.length, 命中总数: allCount, 检索耗时ms: retrieveMs,
+    })
+
+    // 2) 无命中 或 top 得分低于阈值 → 不调 LLM，直接拒答
+    if (top.length === 0 || top[0].score < RAG_MIN_TOP_SCORE) {
+      console.log('[ai/rag-answer] 低相关/无命中 → 拒答', { topScore: top[0]?.score || 0 })
+      const payload = { content: RAG_REFUSAL_TEXT, sources: top, fallback: true, refused: true }
+      if (wantStream) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+        res.setHeader('Cache-Control', 'no-cache')
+        res.write(`data: ${JSON.stringify({ type: 'fallback', ...payload })}\n\n`)
+        return res.end()
+      }
+      return res.json(payload)
     }
 
     const apiKey = process.env.LLM_API_KEY
@@ -426,128 +727,78 @@ app.post('/api/ai/rag-answer', async (req, res) => {
     const llmUrl = `${baseUrl}/chat/completions`
 
     if (!apiKey) {
-      // Key 为空：明确报错日志 + 可区分的错误码，不再静默 fallback
       console.error('[ai/rag-answer] LLM_API_KEY 未加载，请检查 .env 是否配置且后端已重启')
-      return res.json({
-        content: 'LLM 未配置（后端缺少 LLM_API_KEY）',
-        sources,
-        fallback: true,
-        errorCode: 'LLM_KEY_MISSING',
-      })
-    }
-
-    console.error('[ai/rag-answer] 发起 LLM 请求:', {
-      url: llmUrl,
-      model,
-      keyMasked: apiKey ? `${apiKey.slice(0, 3)}***${apiKey.slice(-4)} (len=${apiKey.length})` : '(empty)',
-      sourcesCount: sources.length,
-    })
-
-    // 拼装检索片段（每条编号 [1]..[5]，供模型引用）
-    const contextText = sources
-      .map((s, i) => {
-        const idx = i + 1
-        const title = String(s?.title || '').trim()
-        const summary = String(s?.summary || '').trim()
-        const content = String(s?.content || '').trim()
-        const body = content || summary || title
-        return `[${idx}] ${title}\n${body}`
-      })
-      .join('\n\n')
-
-    const systemPrompt = [
-      '你是产品知识库的问答助手。严格遵守以下规则：',
-      '【内容规则】',
-      '1. 只能依据下方「参考资料」回答，不得编造资料以外的事实或数字。',
-      '2. 参考资料没有答案时，直接回复：知识库中未找到相关信息。',
-      '【排版规则】',
-      '3. 先用 1-2 句话给出结论/总览（一段正文，不用列表）。',
-      '4. 再用短列表分点，每点格式必须为「- **小标题**：简短说明」，每条不超过 40 字，不要把字段全量堆在一行。',
-      '5. 最多 5 个要点；信息多时归类合并，不要超过 5 条。',
-      '6. 只在关键结论或段落末尾标一次引用 [编号]，不要每个词后面都标。',
-      '7. 不要输出 Markdown 表格、代码块、标题井号；除了 **加粗** 与 - 列表外，不要用其他 Markdown 语法。',
-      '',
-      '【参考资料】',
-      contextText,
-    ].join('\n')
-
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 15000) // 15 秒超时
-
-    let llmResp
-    try {
-      llmResp = await fetch(llmUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: question },
-          ],
-          temperature: 0.2,
-          stream: false,
-        }),
-        signal: controller.signal,
-      })
-    } catch (e) {
-      clearTimeout(timer)
-      const isTimeout = e?.name === 'AbortError'
-      console.error('[ai/rag-answer] LLM fetch 异常:', {
-        errName: e?.name,
-        errMessage: e?.message,
-        errCause: e?.cause?.message || e?.cause?.code || null,
-        isTimeout,
-        url: llmUrl,
-        model,
-      })
-      return res.json({
-        content: isTimeout
-          ? '抱歉，小知思考超时了，你可以换个关键词再试一次。'
-          : '抱歉，小知暂时无法回答，请稍后再试。',
-        sources,
-        fallback: true,
-        errorCode: isTimeout ? 'LLM_TIMEOUT' : 'LLM_FETCH_FAILED',
-      })
-    }
-    clearTimeout(timer)
-
-    if (!llmResp.ok) {
-      const errText = await llmResp.text().catch(() => '')
-      let parsedErr = null
-      try {
-        parsedErr = JSON.parse(errText)?.error || null
-      } catch {
-        parsedErr = null
+      const payload = { content: 'LLM 未配置（后端缺少 LLM_API_KEY）', sources: top, fallback: true, errorCode: 'LLM_KEY_MISSING' }
+      if (wantStream) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+        res.write(`data: ${JSON.stringify({ type: 'fallback', ...payload })}\n\n`)
+        return res.end()
       }
-      console.error('[ai/rag-answer] LLM 非 200:', {
-        status: llmResp.status,
-        statusText: llmResp.statusText,
-        deepseekError: parsedErr,
-        rawBodyHead: errText?.slice(0, 500),
-        url: llmUrl,
-        model,
-      })
-      return res.json({
-        content: '抱歉，小知暂时无法回答，请稍后再试。',
-        sources,
-        fallback: true,
-        errorCode: 'LLM_NON_200',
-        httpStatus: llmResp.status,
-      })
+      return res.json(payload)
     }
 
-    const data = await llmResp.json()
-    const content = data?.choices?.[0]?.message?.content?.trim() || '知识库中未找到相关信息'
+    const systemPrompt = ragBuildSystemPrompt(top, question)
 
-    return res.json({
-      content,
-      sources,
-      fallback: false,
+    // SSE 响应头（流式分支）
+    if (wantStream) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+      res.setHeader('Cache-Control', 'no-cache')
+      res.setHeader('Connection', 'keep-alive')
+    }
+
+    let firstTokenAt = null
+    const llmT0 = Date.now()
+    const r = await ragCallLlm({
+      apiKey, llmUrl, model, systemPrompt, question,
+      stream: wantStream,
+      onToken: (delta) => {
+        if (firstTokenAt === null) firstTokenAt = Date.now()
+        res.write(`data: ${JSON.stringify({ type: 'token', text: delta })}\n\n`)
+      },
+      timeoutMs: RAG_LLM_TIMEOUT_MS,
     })
+    const llmMs = Date.now() - llmT0
+
+    // 失败兜底（超时/网络/非200）
+    if (!r.ok) {
+      const friendly = r.reason === 'TIMEOUT'
+        ? '抱歉，小知思考超时了，你可以换个关键词再试一次。'
+        : '抱歉，小知暂时无法回答，请稍后再试。'
+      console.log('[ai/rag-answer] LLM 失败 → 兜底', { reason: r.reason, llmMs })
+      const payload = { content: friendly, sources: top, fallback: true, errorCode: r.reason }
+      if (wantStream) {
+        res.write(`data: ${JSON.stringify({ type: 'fallback', ...payload })}\n\n`)
+        return res.end()
+      }
+      return res.json(payload)
+    }
+
+    // 3) 引用校验：无引用或超出范围 → 强制拒答
+    const valid = ragValidateCitations(r.content, top.length)
+    let finalContent = r.content
+    let refused = false
+    if (!valid.ok) {
+      finalContent = RAG_REFUSAL_TEXT
+      refused = true
+      console.warn('[ai/rag-answer] 引用校验未通过 → 强制拒答', { 引用编号: valid.nums, 片段数: top.length })
+    }
+
+    const totalMs = Date.now() - tTotal0
+    console.log('[ai/rag-answer] 完成:', {
+      片段数: top.length,
+      检索耗时ms: retrieveMs,
+      首字耗时ms: firstTokenAt ? firstTokenAt - llmT0 : null,
+      LLM总耗时ms: llmMs,
+      总耗时ms: totalMs,
+      引用编号: valid.nums,
+      强制拒答: refused,
+    })
+
+    if (wantStream) {
+      res.write(`data: ${JSON.stringify({ type: 'done', content: finalContent, sources: top, fallback: false, refused })}\n\n`)
+      return res.end()
+    }
+    return res.json({ content: finalContent, sources: top, fallback: false, refused })
   } catch (e) {
     console.error('[ai/rag-answer] 异常:', e)
     return res.status(500).json({ error: e?.message || 'rag-answer failed' })

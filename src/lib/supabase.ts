@@ -789,6 +789,7 @@ export async function insertStageResource(payload) {
     storage_path: payload.storagePath || null,
     category: payload.category || '其他分类',
     search_text: searchText,
+    tags: payload.tags || null,
   }).select().single()
   if (error) throw new Error(friendlyError(error, '上传资源失败'))
   return data
@@ -1473,6 +1474,89 @@ export async function countWorkspaceAssets(platform) {
     articleCount: articleRes.count ?? 0,
     resourceCount: resourceRes.count ?? 0,
   }
+}
+
+// ============ P0 必查清单（自动汇入区） ============
+
+// 拉取所有打了 tags='P0' 的文章，关联 topics/tree_nodes 带出所属阶段/分类
+export async function fetchP0Articles() {
+  const uid = await getCurrentUserId()
+  if (!uid) return []
+  const { data, error } = await local.from('kb_articles')
+    .select('id, title, topic_id, tags, updated_at')
+    .eq('user_id', uid).eq('platform', currentPlatform).eq('tags', 'P0')
+    .or('is_deleted.is.null,is_deleted.eq.false')
+  if (error) {
+    console.warn('[fetchP0Articles]', error.message)
+    return []
+  }
+  const articles = data || []
+  if (articles.length === 0) return []
+
+  // 批量关联 topics 取 stage_id 和标题
+  const topicIds = [...new Set(articles.map((a) => a.topic_id).filter(Boolean))]
+  let topicMap = {}
+  if (topicIds.length > 0) {
+    const { data: topics } = await local.from('kb_topics').select('id, stage_id, title').in('id', topicIds)
+    ;(topics || []).forEach((t) => { topicMap[t.id] = t })
+  }
+  // 批量关联 tree_nodes 取节点名作为阶段名
+  const stageIds = [...new Set(Object.values(topicMap).map((t) => t.stage_id).filter(Boolean))]
+  let nodeMap = {}
+  if (stageIds.length > 0) {
+    const { data: nodes } = await local.from('kb_tree_nodes').select('id, name').in('id', stageIds)
+    ;(nodes || []).forEach((n) => { nodeMap[n.id] = n.name })
+  }
+
+  return articles.map((a) => {
+    const topic = topicMap[a.topic_id]
+    const stageName = topic?.stage_id ? nodeMap[topic.stage_id] || null : null
+    return {
+      id: a.id,
+      type: 'article',
+      title: a.title,
+      category: stageName || topic?.title || '未分类',
+      stageId: topic?.stage_id || null,
+      topicId: a.topic_id,
+      view: topic?.stage_id && a.topic_id ? `article:${topic.stage_id}:${a.topic_id}:custom:${a.id}` : null,
+      updatedAt: a.updated_at,
+    }
+  })
+}
+
+// 拉取所有打了 tags='P0' 的资源
+export async function fetchP0StageResources() {
+  const uid = await getCurrentUserId()
+  if (!uid) return []
+  const { data, error } = await local.from('kb_stage_resources')
+    .select('id, name, file_name, file_type, category, stage_no, file_url, tags, created_at')
+    .eq('user_id', uid).eq('platform', currentPlatform).eq('tags', 'P0')
+    .or('is_deleted.is.null,is_deleted.eq.false')
+  if (error) {
+    console.warn('[fetchP0StageResources]', error.message)
+    return []
+  }
+  const resources = data || []
+  if (resources.length === 0) return []
+
+  // 关联 tree_nodes 取节点名作为阶段名
+  const nodeIds = [...new Set(resources.map((r) => r.stage_no).filter(Boolean))]
+  let nodeMap = {}
+  if (nodeIds.length > 0) {
+    const { data: nodes } = await local.from('kb_tree_nodes').select('id, name').in('id', nodeIds)
+    ;(nodes || []).forEach((n) => { nodeMap[n.id] = n.name })
+  }
+
+  return resources.map((r) => ({
+    id: r.id,
+    type: 'resource',
+    title: r.name || r.file_name || '未命名资源',
+    category: r.category || nodeMap[r.stage_no] || '未分类',
+    stageId: r.stage_no,
+    fileUrl: r.file_url,
+    fileType: r.file_type,
+    updatedAt: r.created_at,
+  }))
 }
 
 export async function fetchUserPreference() {

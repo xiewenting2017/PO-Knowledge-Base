@@ -50,7 +50,11 @@ import {
   purgeStageResource,
   removeFile,
   fetchNodeBadges,
+  fetchP0Articles,
+  fetchP0StageResources,
+  getCurrentUserId,
 } from '../lib/supabase'
+import { loadP0Checklist } from '../lib/p0Checklist'
 
 const iconMap = {
   grid: GridIcon,
@@ -891,6 +895,9 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
   const [showNewWorkspace, setShowNewWorkspace] = useState(false)
   const [wsForm, setWsForm] = useState({ platform: '', name: '', description: '' })
   const [wsSaving, setWsSaving] = useState(false)
+  // P0 角标：自动汇入项数（DB 中 tags='P0' 的文章+资源） + 自定义项数（localStorage）
+  const [p0AutoCount, setP0AutoCount] = useState(0)
+  const [p0CustomCount, setP0CustomCount] = useState(0)
   // 新手引导气泡：有工作空间但还没有任何知识库目录时提示点击「新增知识库」
   const [showNewbieTip, setShowNewbieTip] = useState(false)
   const kw = search.trim().toLowerCase()
@@ -938,6 +945,23 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
     reloadTree()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // 加载 P0 角标数：自动汇入项（DB tags='P0' 的文章+资源） + 自定义项（localStorage）
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      try {
+        const uid = await getCurrentUserId()
+        if (!uid) return
+        const [arts, res] = await Promise.all([fetchP0Articles(), fetchP0StageResources()])
+        if (cancelled) return
+        setP0AutoCount((arts?.length || 0) + (res?.length || 0))
+        const cl = loadP0Checklist(uid, currentPlatform)
+        setP0CustomCount(cl.customItems.length)
+      } catch { /* 静默降级，角标回退到写死的 18 */ }
+    })()
+    return () => { cancelled = true }
+  }, [currentPlatform, refreshSignal])
 
   // refreshSignal 变化（切换端成功 / 增删文件）时刷新一次角标
   useEffect(() => {
@@ -1096,6 +1120,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
               if (it.view === 'overview') return (overviewStats.resourceCount || 0) + (overviewStats.articleCount || 0)
               if (it.view === 'recent') return overviewStats.recentResourceCount || 0
             }
+            if (it.view === 'p0') return p0AutoCount + p0CustomCount
             return it.count
           }
           const items = kw

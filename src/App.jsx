@@ -96,7 +96,6 @@ import {
   deleteCategory,
   fetchGlobalDashboard,
   isSupabaseConfigured,
-  signUpUser,
   signInUser,
   signOutUser,
   getCurrentSession,
@@ -104,6 +103,10 @@ import {
   onAuthStateChange,
   resetPasswordForEmail,
   updateUserProfile,
+  adminListUsers,
+  adminCreateUser,
+  adminResetUserPassword,
+  adminSetUserActive,
   fetchUserPreference,
   saveActiveWorkspace,
   abortAllRequests,
@@ -5068,6 +5071,7 @@ function titleFor(view) {
   if (view === 'recent') return '最近更新'
   if (view === 'forms') return '手边表单'
   if (view === 'admin') return ''
+  if (view === 'admin-users') return ''
   if (view === 'profile') return ''
   if (view === 'logout') return ''
   if (view === 'p0') return 'P0 必查'
@@ -5127,15 +5131,10 @@ const STAR_PARTICLES = [
 ]
 
 function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
-  const [mode, setMode] = useState('login') // login / register / forgot
-  const [name, setName] = useState('')
+  const [mode, setMode] = useState('login') // login / forgot
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [confirmPwd, setConfirmPwd] = useState('')
   const [showPwd, setShowPwd] = useState(false)
-  const [captchaA, setCaptchaA] = useState(() => Math.floor(Math.random() * 9) + 1)
-  const [captchaB, setCaptchaB] = useState(() => Math.floor(Math.random() * 9) + 1)
-  const [captchaAnswer, setCaptchaAnswer] = useState('')
 
   // 认证方式：邮箱 / 手机号（手机号为纯 UI 占位）
   const [authChannel, setAuthChannel] = useState('email')
@@ -5196,24 +5195,14 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
   }
 
   // 表单是否填写完整（仅控制按钮 UI 态，不参与任何 Auth 验证逻辑）
+  // 公开注册已关闭：只保留登录 / 找回密码两种模式
   const filled = authChannel === 'phone'
     ? true
     : mode === 'forgot'
       ? !!email.trim()
-      : mode === 'register'
-        ? !!(name.trim() && email.trim() && password && confirmPwd && captchaAnswer.trim()) &&
-          password === confirmPwd &&
-          parseInt(captchaAnswer, 10) === captchaA + captchaB
-        : !!(email.trim() && password)
+      : !!(email.trim() && password)
 
   const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
-
-  // 生成新的算术验证码（简单防刷，后续可替换为 hCaptcha）
-  const genCaptcha = () => {
-    setCaptchaA(Math.floor(Math.random() * 9) + 1)
-    setCaptchaB(Math.floor(Math.random() * 9) + 1)
-    setCaptchaAnswer('')
-  }
 
   const submit = async () => {
     if (submitting) return
@@ -5237,47 +5226,6 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
       try {
         await resetPasswordForEmail(email.trim())
         setSuccessMsg('重置邮件已发送，请前往邮箱查收')
-      } catch (err) {
-        setErr(err.message)
-      } finally {
-        setSubmitting(false)
-      }
-      return
-    }
-    if (mode === 'register') {
-      if (!name || !email || !password || !confirmPwd) {
-        setErr('请完整填写所有字段')
-        return
-      }
-      if (!EMAIL_RE.test(email.trim())) {
-        setEmailErr('请输入有效的邮箱地址')
-        return
-      }
-      setEmailErr('')
-      if (password !== confirmPwd) {
-        setErr('两次输入的密码不一致')
-        return
-      }
-      if (password.length < 6) {
-        setErr('密码至少需要 6 位')
-        return
-      }
-      if (parseInt(captchaAnswer, 10) !== captchaA + captchaB) {
-        setErr('验证码错误，请重新计算')
-        genCaptcha()
-        return
-      }
-      setSubmitting(true)
-      try {
-        await signUpUser(email.trim(), password, name.trim(), { autoLogin: false })
-        notify?.('注册成功，请登录')
-        setSuccessMsg('注册成功，请登录')
-        setName('')
-        setEmail('')
-        setPassword('')
-        setConfirmPwd('')
-        genCaptcha()
-        setMode('login')
       } catch (err) {
         setErr(err.message)
       } finally {
@@ -5417,24 +5365,22 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
           {/* 顶部标题文字：独立 absolute 悬浮层，z-50 飘在最上层 */}
           <div className="absolute left-12 top-6 z-50">
             <h2 className="whitespace-nowrap text-3xl font-bold text-gray-900">
-              {mode === 'forgot' ? '重置密码' : mode === 'login' ? (
+              {mode === 'forgot' ? '重置密码' : (
                 <>
                   {typedTitle}
                   {cursorOn && !typedSub && <span className="kb-typing-cursor ml-0.5 font-normal text-blue-500">|</span>}
                 </>
-              ) : '创建你的账号'}
+              )}
             </h2>
             <p className="mt-3 text-sm leading-relaxed text-gray-400">
               {mode === 'forgot'
-                ? '输入注册邮箱，我们会发送重置链接。'
-                : mode === 'login'
-                  ? (
-                    <>
-                      {typedSub}
-                      {cursorOn && typedSub && <span className="kb-typing-cursor font-normal text-blue-400">|</span>}
-                    </>
-                  )
-                  : '注册后即可拥有属于自己的知识库账号。'}
+                ? '输入账号邮箱，我们会发送重置链接。'
+                : (
+                  <>
+                    {typedSub}
+                    {cursorOn && typedSub && <span className="kb-typing-cursor font-normal text-blue-400">|</span>}
+                  </>
+                )}
             </p>
           </div>
 
@@ -5458,29 +5404,8 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
             </div>
           )}
 
-          {/* Tab 切换 */}
-          {mode !== 'forgot' && (
-            <div className="mt-6 flex gap-6 border-b border-gray-100">
-              {[
-                { key: 'login', label: '登录' },
-                { key: 'register', label: '注册' },
-              ].map((t) => (
-                <button
-                  key={t.key}
-                  onClick={() => { setErrorMsg(''); setMode(t.key) }}
-                  className={`relative pb-3 text-sm font-medium transition ${
-                    mode === t.key ? 'text-blue-600' : 'text-gray-400 hover:text-gray-600'
-                  }`}
-                >
-                  {t.label}
-                  {mode === t.key && <span className="absolute inset-x-0 bottom-0 h-0.5 bg-blue-600" />}
-                </button>
-              ))}
-            </div>
-          )}
-
           {/* 表单 */}
-          <div className={`mt-6 ${mode === 'register' ? 'space-y-4' : 'space-y-5'}`}>
+          <div className="mt-6 space-y-5">
             {authChannel === 'phone' ? (
               <>
                 <div>
@@ -5514,17 +5439,6 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
               </>
             ) : (
               <>
-            {mode === 'register' && (
-              <div>
-                <label className="text-sm font-medium text-gray-700">称呼</label>
-                <input
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="怎么称呼你"
-                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
-                />
-              </div>
-            )}
             <div>
               <label className="text-sm font-medium text-gray-700">邮箱</label>
               <input
@@ -5568,48 +5482,6 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
               )}
             </div>
             )}
-            {mode === 'register' && (
-              <div>
-                <label className="text-sm font-medium text-gray-700">确认密码</label>
-                <input
-                  type={showPwd ? 'text' : 'password'}
-                  value={confirmPwd}
-                  onChange={(e) => setConfirmPwd(e.target.value)}
-                  placeholder="再次输入密码"
-                  className={`mt-2 w-full rounded-xl border bg-white px-4 py-3 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 ${password && confirmPwd && password !== confirmPwd ? 'border-red-400' : 'border-gray-200'}`}
-                />
-                {password && confirmPwd && password !== confirmPwd && (
-                  <p className="mt-1 text-xs text-red-500">两次输入的密码不一致</p>
-                )}
-              </div>
-            )}
-            {mode === 'register' && (
-              <div>
-                <label className="text-sm font-medium text-gray-700">验证码</label>
-                <div className="mt-2 flex items-center gap-2">
-                  <input
-                    value={captchaAnswer}
-                    onChange={(e) => setCaptchaAnswer(e.target.value)}
-                    placeholder="计算结果"
-                    inputMode="numeric"
-                    className={`min-w-0 flex-1 rounded-xl border bg-white px-4 py-3 text-sm outline-none transition-all duration-300 placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 ${captchaAnswer.trim() && parseInt(captchaAnswer, 10) !== captchaA + captchaB ? 'border-red-400' : 'border-gray-200'}`}
-                  />
-                  <div className="flex h-11 shrink-0 items-center rounded-xl border border-gray-100 bg-gray-50 px-3 text-sm font-semibold text-gray-700">
-                    {captchaA} + {captchaB} = ?
-                  </div>
-                  <button
-                    onClick={genCaptcha}
-                    type="button"
-                    className="shrink-0 text-xs text-blue-600 transition hover:underline"
-                  >
-                    换一题
-                  </button>
-                </div>
-                {captchaAnswer.trim() && parseInt(captchaAnswer, 10) !== captchaA + captchaB && (
-                  <p className="mt-1 text-xs text-red-500">验证码错误，请重新计算</p>
-                )}
-              </div>
-            )}
 
               </>
             )}
@@ -5635,7 +5507,7 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
                 ? '处理中…'
                 : authChannel === 'phone'
                   ? '手机号登录 / 注册'
-                  : mode === 'forgot' ? '发送重置邮件' : mode === 'login' ? '登录知识库' : '创建账号'}
+                  : mode === 'forgot' ? '发送重置邮件' : '登录知识库'}
             </button>
 
             {mode === 'forgot' ? (
@@ -5649,13 +5521,7 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
               </p>
             ) : (
               <p className="text-center text-xs text-gray-400">
-                {mode === 'login' ? '还没有账号？' : '已有账号？'}{' '}
-                <button
-                  onClick={() => { setErrorMsg(''); setMode(mode === 'login' ? 'register' : 'login') }}
-                  className="font-medium text-blue-600 hover:underline"
-                >
-                  {mode === 'login' ? '立即注册' : '返回登录'}
-                </button>
+                账号由管理员统一开通，如需使用请联系管理员。
               </p>
             )}
           </div>
@@ -6108,9 +5974,20 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
   return (
     <section className="mt-2">
       {/* 页头 */}
-      <div>
-        <h2 className="text-[22px] font-bold text-gray-900">管理中心</h2>
-        <p className="mt-1 text-sm text-gray-500">管理工作空间（端）与手边表单分类配置，配置只对当前账号生效。</p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-[22px] font-bold text-gray-900">管理中心</h2>
+          <p className="mt-1 text-sm text-gray-500">管理工作空间（端）与手边表单分类配置，配置只对当前账号生效。</p>
+        </div>
+        {/* 用户管理入口：仅管理员可见 */}
+        {user?.role === 'admin' && (
+          <button
+            onClick={() => onNavigate('admin-users')}
+            className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
+          >
+            用户管理
+          </button>
+        )}
       </div>
 
       {/* 数据概览：账号概况（跨端） + 工作空间概况（按所选端） */}
@@ -6628,6 +6505,274 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
           </div>
         </div>
       )}
+    </section>
+  )
+}
+
+// ============ 用户管理视图（仅 role=admin 可见） ============
+function AdminUsersView({ user, notify, onNavigate }) {
+  const canManage = user?.role === 'admin'
+  const [users, setUsers] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [submitting, setSubmitting] = useState(false)
+  const [showForm, setShowForm] = useState(false)
+  const [form, setForm] = useState({ email: '', name: '', password: '', role: 'user' })
+  // 正在重置密码的用户 ID（内联展开输入框，避免使用 window.prompt）
+  const [pwdTarget, setPwdTarget] = useState(null)
+  const [pwdValue, setPwdValue] = useState('')
+
+  const load = async () => {
+    setLoading(true)
+    try {
+      setUsers(await adminListUsers())
+    } catch (e) {
+      notify?.(`加载用户失败：${e.message}`)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!canManage) {
+      setLoading(false)
+      return
+    }
+    load()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canManage])
+
+  const handleCreate = async () => {
+    if (submitting) return
+    const email = form.email.trim()
+    if (!email) return notify?.('请输入邮箱')
+    if (!form.password || form.password.length < 6) return notify?.('初始密码至少需要 6 位')
+    setSubmitting(true)
+    try {
+      await adminCreateUser({
+        email,
+        password: form.password,
+        name: form.name.trim(),
+        role: form.role,
+      })
+      notify?.('账号已创建')
+      setForm({ email: '', name: '', password: '', role: 'user' })
+      setShowForm(false)
+      await load()
+    } catch (e) {
+      notify?.(`创建失败：${e.message}`)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const handleResetPassword = async (target) => {
+    if (submitting) return
+    if (!pwdValue || pwdValue.length < 6) return notify?.('新密码至少需要 6 位')
+    setSubmitting(true)
+    try {
+      await adminResetUserPassword(target.id, pwdValue)
+      notify?.(`已重置 ${target.email} 的密码`)
+      setPwdTarget(null)
+      setPwdValue('')
+    } catch (e) {
+      notify?.(`重置失败：${e.message}`)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const handleToggleActive = async (target) => {
+    if (submitting) return
+    const next = !target.is_active
+    setSubmitting(true)
+    try {
+      await adminSetUserActive(target.id, next)
+      notify?.(next ? '已启用该账号' : '已停用该账号，其登录状态已失效')
+      await load()
+    } catch (e) {
+      notify?.(`操作失败：${e.message}`)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const fmtTime = (v) => {
+    if (!v) return '—'
+    const d = new Date(v)
+    if (Number.isNaN(d.getTime())) return '—'
+    const p = (n) => String(n).padStart(2, '0')
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+  }
+
+  if (!canManage) {
+    return (
+      <section className="mt-2">
+        <PageState type="empty" title="无权访问" description="用户管理仅管理员可见。" />
+      </section>
+    )
+  }
+
+  return (
+    <section className="mt-2">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-[22px] font-bold text-gray-900">用户管理</h2>
+          <p className="mt-1 text-sm text-gray-500">账号由管理员统一预置，公开注册已关闭。</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => onNavigate?.('admin')}
+            className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
+          >
+            返回管理中心
+          </button>
+          <button
+            onClick={() => setShowForm((v) => !v)}
+            className="rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white transition hover:bg-blue-700"
+          >
+            {showForm ? '收起' : '新增用户'}
+          </button>
+        </div>
+      </div>
+
+      {showForm && (
+        <div className="mt-4 rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label className="text-sm font-medium text-gray-700">邮箱</label>
+              <input
+                value={form.email}
+                onChange={(e) => setForm((f) => ({ ...f, email: e.target.value }))}
+                placeholder="name@example.com"
+                className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+              />
+            </div>
+            <div>
+              <label className="text-sm font-medium text-gray-700">显示名</label>
+              <input
+                value={form.name}
+                onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+                placeholder="怎么称呼 TA"
+                className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+              />
+            </div>
+            <div>
+              <label className="text-sm font-medium text-gray-700">初始密码</label>
+              <input
+                type="password"
+                value={form.password}
+                onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))}
+                placeholder="至少 6 位"
+                className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+              />
+            </div>
+            <div>
+              <label className="text-sm font-medium text-gray-700">角色</label>
+              <select
+                value={form.role}
+                onChange={(e) => setForm((f) => ({ ...f, role: e.target.value }))}
+                className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+              >
+                <option value="user">普通用户</option>
+                <option value="admin">管理员</option>
+              </select>
+            </div>
+          </div>
+          <div className="mt-4 flex justify-end gap-2">
+            <button
+              onClick={() => { setShowForm(false); setForm({ email: '', name: '', password: '', role: 'user' }) }}
+              className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-600 transition hover:bg-gray-50"
+            >
+              取消
+            </button>
+            <button
+              onClick={handleCreate}
+              disabled={submitting}
+              className="rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {submitting ? '创建中…' : '创建账号'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="mt-4 overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm">
+        {loading ? (
+          <PageState type="loading" />
+        ) : users.length === 0 ? (
+          <PageState type="empty" title="暂无账号" description="点击右上角「新增用户」创建第一个账号。" />
+        ) : (
+          <table className="w-full text-left text-sm">
+            <thead className="bg-gray-50 text-xs text-gray-500">
+              <tr>
+                <th className="px-4 py-3 font-medium">邮箱</th>
+                <th className="px-4 py-3 font-medium">显示名</th>
+                <th className="px-4 py-3 font-medium">角色</th>
+                <th className="px-4 py-3 font-medium">状态</th>
+                <th className="px-4 py-3 font-medium">创建时间</th>
+                <th className="px-4 py-3 text-right font-medium">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-100">
+              {users.map((u) => (
+                <tr key={u.id} className="align-top">
+                  <td className="px-4 py-3 text-gray-900">
+                    {u.email}
+                    {u.id === user?.id && <span className="ml-2 text-[11px] text-blue-600">当前账号</span>}
+                  </td>
+                  <td className="px-4 py-3 text-gray-600">{u.name || '—'}</td>
+                  <td className="px-4 py-3">
+                    <span className={`rounded-full px-2 py-0.5 text-[11px] ${u.role === 'admin' ? 'bg-blue-50 text-blue-600' : 'bg-gray-100 text-gray-500'}`}>
+                      {u.role === 'admin' ? '管理员' : '普通用户'}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3">
+                    <span className={`rounded-full px-2 py-0.5 text-[11px] ${u.is_active ? 'bg-green-50 text-green-600' : 'bg-gray-100 text-gray-400'}`}>
+                      {u.is_active ? '启用中' : '已停用'}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3 text-gray-500">{fmtTime(u.created_at)}</td>
+                  <td className="px-4 py-3">
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        onClick={() => { setPwdTarget(pwdTarget === u.id ? null : u.id); setPwdValue('') }}
+                        className="rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
+                      >
+                        重置密码
+                      </button>
+                      <button
+                        onClick={() => handleToggleActive(u)}
+                        disabled={submitting || (u.id === user?.id && u.is_active)}
+                        className="rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        {u.is_active ? '停用' : '启用'}
+                      </button>
+                    </div>
+                    {pwdTarget === u.id && (
+                      <div className="mt-2 flex items-center justify-end gap-2">
+                        <input
+                          type="password"
+                          value={pwdValue}
+                          onChange={(e) => setPwdValue(e.target.value)}
+                          placeholder="新密码（至少 6 位）"
+                          className="w-40 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs outline-none transition placeholder:text-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                        />
+                        <button
+                          onClick={() => handleResetPassword(u)}
+                          disabled={submitting}
+                          className="rounded-lg bg-blue-600 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          保存
+                        </button>
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
     </section>
   )
 }
@@ -8180,6 +8325,8 @@ export default function App() {
       setView('overview')
     } else if (path === '/admin') {
       setView('admin')
+    } else if (path === '/admin/users') {
+      setView('admin-users')
     } else if (path === '/profile') {
       setView('profile')
     } else if (path.startsWith('/stage/')) {
@@ -8210,6 +8357,7 @@ export default function App() {
   const viewToUrl = (v) => {
     if (v === 'overview') return '/'
     if (v === 'admin') return '/admin'
+    if (v === 'admin-users') return '/admin/users'
     if (v === 'profile') return '/profile'
     if (v === 'forms') return '/forms'
     if (v === 'p0') return '/p0'
@@ -8777,7 +8925,7 @@ export default function App() {
   // 它本身就是用来创建第一个端的入口，因此绝不能被这个守卫弹回总览。
   useEffect(() => {
     if (!authReady || isInitialLoading) return
-    if (workspaces.length === 0 && view !== 'overview' && view !== 'admin') {
+    if (workspaces.length === 0 && view !== 'overview' && view !== 'admin' && view !== 'admin-users') {
       navigate('overview')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -8798,6 +8946,7 @@ export default function App() {
 
   const renderView = () => {
     if (view === 'admin') return <AdminView user={user} notify={setAppToast} onNavigate={navigate} onWorkspacesChanged={refreshWorkspaces} onCategoriesChanged={refreshOverviewStatsSilent} onWorkspaceDeleted={handleWorkspaceDeleted} />
+    if (view === 'admin-users') return <AdminUsersView user={user} notify={setAppToast} onNavigate={navigate} />
     if (view === 'profile') return <ProfileView user={user} notify={setAppToast} onBack={goOverview} onUserUpdated={setUser} />
     if (view === 'overview') return <OverviewView onNavigate={navigate} formCount={uploadedForms.length} overviewStats={overviewStats} dynamicCategories={dynamicCategories} notify={setAppToast} onWorkspaceCreated={handleCreateWorkspace} isInitialLoading={isInitialLoading} />
     if (view === 'pending')

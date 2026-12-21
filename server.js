@@ -10,12 +10,15 @@ import {
   dbUpdate,
   dbDelete,
   dbUpsert,
-  authSignUp,
   authSignIn,
   authSignOut,
   authGetUser,
   authUpdateUser,
   authResetPassword,
+  adminListUsers,
+  adminCreateUser,
+  adminResetPassword,
+  adminSetUserActive,
   storageSave,
   storageRemove,
   BUCKET_DIR,
@@ -164,6 +167,7 @@ const PROTECTED_PATHS = [
   '/api/upload-image',
   '/api/templates',
   '/api/auth/update',
+  '/api/admin',
 ]
 
 async function requireAuth(req, res, next) {
@@ -185,6 +189,12 @@ app.use((req, res, next) => {
   if (!PROTECTED_PATHS.some((p) => req.path === p || req.path.startsWith(`${p}/`))) return next()
   return requireAuth(req, res, next)
 })
+
+// 管理员校验：必须已通过 requireAuth，且 kb_users.role = 'admin'
+function requireAdmin(req, res, next) {
+  if (req.authUser?.role !== 'admin') return res.status(403).json({ error: '仅管理员可访问' })
+  next()
+}
 
 // ============================================================
 // 本地 SQLite 数据 API（替代 Supabase PostgREST）
@@ -255,12 +265,8 @@ function bearerToken(req) {
 }
 
 app.post('/api/auth/signup', async (req, res) => {
-  try {
-    const { email, password, name } = req.body || {}
-    res.json(await authSignUp(email, password, name))
-  } catch (e) {
-    res.status(400).json({ error: e.message })
-  }
+  // 公开注册已关闭：账号一律由管理员在「用户管理」中预置
+  res.status(403).json({ error: '当前仅支持管理员预置账号' })
 })
 
 app.post('/api/auth/signin', async (req, res) => {
@@ -299,6 +305,50 @@ app.post('/api/auth/update', async (req, res) => {
 app.post('/api/auth/reset-password', async (req, res) => {
   try {
     res.json(await authResetPassword(req.body?.email))
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// ============================================================
+// 管理员：用户管理（预置账号 + 白名单登录）
+// 全部接口先经统一鉴权（requireAuth），再做 admin 角色校验
+// ============================================================
+
+// 列表：GET /api/admin/users
+app.get('/api/admin/users', requireAdmin, async (req, res) => {
+  try {
+    res.json({ users: await adminListUsers() })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// 新增：POST /api/admin/users  body: { email, password, name, role }
+app.post('/api/admin/users', requireAdmin, async (req, res) => {
+  try {
+    const user = await adminCreateUser(req.body || {})
+    res.json({ user })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// 重置密码：POST /api/admin/users/:id/password  body: { password }
+app.post('/api/admin/users/:id/password', requireAdmin, async (req, res) => {
+  try {
+    const user = await adminResetPassword(req.params.id, req.body?.password)
+    res.json({ user })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// 启用 / 停用：POST /api/admin/users/:id/status  body: { is_active }
+app.post('/api/admin/users/:id/status', requireAdmin, async (req, res) => {
+  try {
+    const user = await adminSetUserActive(req.params.id, req.body?.is_active, req.authUser?.id)
+    res.json({ user })
   } catch (e) {
     res.status(400).json({ error: e.message })
   }

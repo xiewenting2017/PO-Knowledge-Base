@@ -314,8 +314,19 @@ export async function signOutUser() {
 
 export async function getCurrentSession() {
   const token = getToken()
-  const user = readLocalUser()
+  let user = readLocalUser()
   if (!token || !user) return null
+  // 旧会话快照可能没有 role / is_active（用户管理上线前登录的），补全一次后回写
+  if (user.role === undefined) {
+    try {
+      const data = await apiJson('/api/auth/user', { token })
+      if (!data?.user) return null
+      user = data.user
+      setLocalAuth(token, user)
+    } catch {
+      return null
+    }
+  }
   return makeSession(user, token)
 }
 
@@ -342,6 +353,42 @@ export async function updateUserProfile({ name }) {
   } catch (e) {
     throw new Error(friendlyAuthError(e))
   }
+}
+
+// ============================================================
+// 管理员：用户管理（预置账号 + 白名单登录）
+// 仅 role=admin 可调用；非管理员后端返回 403
+// ============================================================
+export async function adminListUsers() {
+  const data = await apiJson('/api/admin/users', { token: getToken() })
+  return data.users || []
+}
+
+export async function adminCreateUser({ email, password, name, role }) {
+  const data = await apiJson('/api/admin/users', {
+    method: 'POST',
+    body: { email, password, name, role },
+    token: getToken(),
+  })
+  return data.user
+}
+
+export async function adminResetUserPassword(id, password) {
+  const data = await apiJson(`/api/admin/users/${encodeURIComponent(id)}/password`, {
+    method: 'POST',
+    body: { password },
+    token: getToken(),
+  })
+  return data.user
+}
+
+export async function adminSetUserActive(id, isActive) {
+  const data = await apiJson(`/api/admin/users/${encodeURIComponent(id)}/status`, {
+    method: 'POST',
+    body: { is_active: isActive },
+    token: getToken(),
+  })
+  return data.user
 }
 
 // ============================================================

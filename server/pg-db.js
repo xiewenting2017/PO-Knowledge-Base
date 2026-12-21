@@ -80,7 +80,6 @@ const ALLOWED_TABLES = new Set([
   'kb_entries',
   'article_attachments',
   'kb_storage_purge_queue',
-  'kb_users',
 ])
 
 function assertTable(table) {
@@ -352,6 +351,8 @@ function publicUser(row) {
     id: row.id,
     email: row.email,
     user_metadata: { name: row.name || '' },
+    role: row.role || 'user',
+    is_active: row.is_active !== false,
     created_at: row.created_at,
   }
 }
@@ -390,6 +391,8 @@ export async function authSignIn(email, password) {
   const res = await pool.query('SELECT * FROM kb_users WHERE lower(email) = $1', [e])
   const row = res.rows[0]
   if (!row || !verifyPassword(password, row.password_hash)) throw new Error('Invalid login credentials')
+  // 停用账号不允许登录（管理员在用户管理里关闭）
+  if (row.is_active === false) throw new Error('该账号已停用，请联系管理员')
   const { token, expiresAt } = await createSession(row.id)
   return {
     user: publicUser(row),
@@ -406,7 +409,7 @@ export async function authGetUser(token) {
   if (!token) return null
   const res = await pool.query(
     `SELECT u.* FROM kb_sessions s JOIN kb_users u ON u.id = s.user_id
-     WHERE s.token = $1 AND s.expires_at > now()`,
+     WHERE s.token = $1 AND s.expires_at > now() AND u.is_active = TRUE`,
     [token],
   )
   return publicUser(res.rows[0])
@@ -431,6 +434,78 @@ export async function authResetPassword(email) {
   if (res.rowCount === 0) throw new Error('User not found')
   // 本地模式无邮件服务：仅返回成功，提示用户联系管理员或重新注册
   return { ok: true, message: '本地模式不支持邮件重置，请联系管理员或使用新邮箱注册' }
+}
+
+// ============ 管理员：用户管理（仅 admin 可调用，接口层已鉴权） ============
+
+// 对外返回的用户行：绝不包含 password_hash
+function adminUserRow(row) {
+  if (!row) return null
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name || '',
+    role: row.role || 'user',
+    is_active: row.is_active !== false,
+    created_at: row.created_at,
+  }
+}
+
+function normalizeRole(role) {
+  return String(role || '').toLowerCase() === 'admin' ? 'admin' : 'user'
+}
+
+/** 用户列表（不含密码哈希） */
+export async function adminListUsers() {
+  const res = await pool.query(
+    `SELECT id, email, name, role, is_active, created_at
+     FROM kb_users ORDER BY created_at ASC`,
+  )
+  return res.rows.map(adminUserRow)
+}
+
+/** 新增预置账号 */
+export async function adminCreateUser({ email, password, name, role } = {}) {
+  const e = String(email || '').trim().toLowerCase()
+  if (!e || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) throw new Error('请输入有效的邮箱地址')
+  if (!password || String(password).length < 6) throw new Error('密码至少需要 6 位')
+  const exists = await pool.query('SELECT id FROM kb_users WHERE lower(email) = $1', [e])
+  if (exists.rowCount > 0) throw new Error('该邮箱已存在，请直接使用')
+  const newId = crypto.randomBytes(16).toString('hex')
+  const res = await pool.query(
+    `INSERT INTO kb_users (id, email, password_hash, name, role, is_active)
+     VALUES ($1, $2, $3, $4, $5, TRUE) RETURNING *`,
+    [newId, e, hashPassword(password), name || '', normalizeRole(role)],
+  )
+  return adminUserRow(res.rows[0])
+}
+
+/** 重置密码（由管理员代设初始密码，不存明文、不回传） */
+export async function adminResetPassword(userId, password) {
+  const id = String(userId || '').trim()
+  if (!id) throw new Error('缺少用户 ID')
+  if (!password || String(password).length < 6) throw new Error('密码至少需要 6 位')
+  const res = await pool.query(
+    'UPDATE kb_users SET password_hash = $1, updated_at = now() WHERE id = $2 RETURNING *',
+    [hashPassword(password), id],
+  )
+  if (res.rowCount === 0) throw new Error('用户不存在')
+  return adminUserRow(res.rows[0])
+}
+
+/** 启用 / 停用：停用时同步删除该用户全部 session，使其立即失效 */
+export async function adminSetUserActive(userId, isActive, operatorId) {
+  const id = String(userId || '').trim()
+  if (!id) throw new Error('缺少用户 ID')
+  const nextActive = Boolean(isActive)
+  if (!nextActive && id === String(operatorId || '')) throw new Error('不能停用当前登录的管理员账号')
+  const res = await pool.query(
+    'UPDATE kb_users SET is_active = $1, updated_at = now() WHERE id = $2 RETURNING *',
+    [nextActive, id],
+  )
+  if (res.rowCount === 0) throw new Error('用户不存在')
+  if (!nextActive) await pool.query('DELETE FROM kb_sessions WHERE user_id = $1', [id])
+  return adminUserRow(res.rows[0])
 }
 
 // ============ 本地文件存储（替代 Supabase Storage） ============

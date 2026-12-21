@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS kb_users (
   email         TEXT NOT NULL,
   password_hash TEXT NOT NULL,
   name          TEXT,
+  role          TEXT NOT NULL DEFAULT 'user',      -- user / admin（管理员可预置账号）
+  is_active     BOOLEAN NOT NULL DEFAULT TRUE,     -- 停用后不可登录，已有 session 失效
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );

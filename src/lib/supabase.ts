@@ -54,6 +54,13 @@ async function apiJson(url, { method = 'GET', body, token } = {}) {
   let data = null
   try { data = await resp.json() } catch {}
   if (!resp.ok) {
+    // 登录态失效：清空本地会话并通知 App 回登录页
+    if (resp.status === 401) {
+      try {
+        setLocalAuth(null, null)
+        emitAuth('SIGNED_OUT', null)
+      } catch {}
+    }
     const err = new Error(data?.error || `请求失败（${resp.status}）`)
     err.status = resp.status
     throw err
@@ -234,6 +241,10 @@ const authListeners = new Set()
 
 function getToken() {
   try { return localStorage.getItem(TOKEN_KEY) || '' } catch { return '' }
+}
+// 供组件复用：预览 <img>/<iframe>、流式接口需自行携带 token
+export function getAuthToken() {
+  return getToken()
 }
 function setLocalAuth(token, user) {
   try {
@@ -457,7 +468,7 @@ export async function deleteArticle(id) {
   try {
     const { data: atts } = await local.from('article_attachments').select('object_path').eq('article_id', id).eq('user_id', uid)
     if (atts?.length) {
-      await apiJson('/api/storage/remove', { method: 'POST', body: { paths: atts.map((a) => a.object_path) } })
+      await apiJson('/api/storage/remove', { method: 'POST', body: { paths: atts.map((a) => a.object_path) }, token: getToken() })
     }
   } catch { /* 忽略 */ }
   const { error } = await local.from('articles').delete().eq('id', id).eq('user_id', uid)
@@ -747,7 +758,8 @@ export async function fetchAllStageResources(workspaceId = null) {
   console.log('[fetchAllStageResources] 存活节点数:', aliveNodeIds.length)
   if (aliveNodeIds.length === 0) return []
   const { data, error } = await local.from('kb_stage_resources').select('*')
-    .eq('user_id', uid).eq('platform', currentPlatform).eq('is_deleted', false)
+    .eq('user_id', uid).eq('platform', currentPlatform)
+    .or('is_deleted.is.null,is_deleted.eq.false')
     .in('stage_no', aliveNodeIds).order('created_at', { ascending: false })
   if (error) return []
   console.log('[fetchAllStageResources] 结果行数:', data?.length || 0)

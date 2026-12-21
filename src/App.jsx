@@ -100,6 +100,7 @@ import {
   signInUser,
   signOutUser,
   getCurrentSession,
+  getAuthToken,
   onAuthStateChange,
   resetPasswordForEmail,
   updateUserProfile,
@@ -435,7 +436,8 @@ function previewKind(fileName, fileType) {
 function FilePreviewModal({ resource, onClose }) {
   const name = resource?.name || resource?.title || resource?.fileName || '文件'
   const kind = previewKind(resource?.fileName || '', resource?.fileType || '')
-  const src = `/api/files/${resource?.id}`
+  // <img>/<iframe> 无法携带请求头，token 走查询参数
+  const src = `/api/files/${resource?.id}?token=${encodeURIComponent(getAuthToken())}`
 
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -6826,6 +6828,23 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
       answeredExitTimerRef.current = null
     }
   }
+  // answered 兜底回 idle 的定时器：统一调度，便于按实测时长重排、并在 onEnded 后清除。
+  // 若用裸 setTimeout，第一条回答会沿用默认 4000ms（定时器在 onCanPlay 之前就已排好），
+  // 在 5s 时把仍在播放的 ai-answered.webm 元素卸载，媒体请求被取消 → 控制台报 ERR_ABORTED。
+  const answeredFallbackTimerRef = useRef(null)
+  const clearAnsweredIdleFallback = () => {
+    if (answeredFallbackTimerRef.current) {
+      clearTimeout(answeredFallbackTimerRef.current)
+      answeredFallbackTimerRef.current = null
+    }
+  }
+  const scheduleAnsweredIdleFallback = (delayMs) => {
+    clearAnsweredIdleFallback()
+    answeredFallbackTimerRef.current = setTimeout(() => {
+      answeredFallbackTimerRef.current = null
+      setRobotState((prev) => (prev === 'answered' ? 'idle' : prev))
+    }, delayMs)
+  }
   // answered 视频只有在 HEAD 探测确认存在时才启用；未确认前一律视为缺失，
   // 从源头避免向不存在的 ai-answered.webm 发起请求（不再出现 ERR_ABORTED）。
   // PERCH_VIDEO.answered 预留路径保持不变：补上文件后 mount 探测返回 200 即自动生效。
@@ -6862,8 +6881,9 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
     }
 
     if (useThinking) {
-      // thinking：检索动画循环播放；进入 thinking 时清理上一轮 answered 的过渡定时器
+      // thinking：检索动画循环播放；进入 thinking 时清理上一轮 answered 的过渡定时器（含兜底回 idle）
       clearAnsweredExitTimer()
+      clearAnsweredIdleFallback()
       setAnsweredExitPhase(null)
       idleOnceRef.current = false
       v.loop = true
@@ -7049,14 +7069,14 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
         // 首字未到即超时：直接上屏兜底
         setMessages((prev) => [...prev, { role: 'ai', content: '抱歉，小知思考超时了，你可以换个关键词再试一次。' }])
         setRobotState('answered')
-        setTimeout(() => setRobotState((prev) => (prev === 'answered' ? 'idle' : prev)), answeredDurationRef.current + 1000)
+        scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
       }
     }, RAG_CLIENT_TIMEOUT_MS)
 
     try {
       const resp = await fetch('/api/ai/rag-answer', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getAuthToken()}` },
         body: JSON.stringify({
           question: text,
           user_id,
@@ -7107,7 +7127,7 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
               patchLastAiMessage({ content: evt.content || streamedText, results: evt.sources || [] })
             }
             console.log('[AI RAG] done，总耗时ms:', Date.now() - t0, { 片段数: evt.sources?.length || 0, refused: evt.refused })
-            setTimeout(() => setRobotState((prev) => (prev === 'answered' ? 'idle' : prev)), answeredDurationRef.current + 1000)
+            scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
             done = true
           } else if (evt?.type === 'fallback') {
             // 拒答/超时/后端错误：直接展示兜底文案
@@ -7119,7 +7139,7 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
               patchLastAiMessage({ content: fbContent, results: evt.sources || [] })
             }
             setRobotState('answered')
-            setTimeout(() => setRobotState((prev) => (prev === 'answered' ? 'idle' : prev)), answeredDurationRef.current + 1000)
+            scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
             console.log('[AI RAG] fallback:', fbContent, '总耗时ms:', Date.now() - t0)
             done = true
           }
@@ -7227,7 +7247,7 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
         // RAG 流式回答（buildRetrievalAnswer）已在首字上屏并逐 token 渲染，这里跳过一次性追加
         if (answer && typeof answer === 'object' && answer.__streamed) {
           console.log('[AI状态] RAG 流式已自行上屏，等待 2.5s 后回 idle')
-          setTimeout(() => setRobotState((prev) => (prev === 'answered' ? 'idle' : prev)), answeredDurationRef.current + 1000)
+          scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
           return
         }
         const msg = typeof answer === 'string'
@@ -7236,7 +7256,7 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
         setMessages((prev) => [...prev, msg])
         setRobotState('answered')
         console.log('[AI状态] → answered', { content: answer?.content ?? answer, resultCount: answer?.results?.length ?? 0 })
-        setTimeout(() => setRobotState((prev) => (prev === 'answered' ? 'idle' : prev)), answeredDurationRef.current + 1000)
+        scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
       })
       .catch((err) => {
         // 查询异常或超时：给出兜底提示并恢复输入（回 idle，解除输入框/快捷按钮禁用）
@@ -8011,11 +8031,16 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
               onCanPlay={() => {
                 // 源真正加载成功后，清除针对该源的历史「失败」标记，让误判自愈
                 setBrokenSources((prev) => (prev.includes(perchSrc) ? prev.filter((s) => s !== perchSrc) : prev))
-                // answered 素材就绪时，把实测时长写进 ref（单位 ms），供兜底 setTimeout 使用
+                // answered 素材就绪时，把实测时长写进 ref（单位 ms），并据此重排兜底定时器：
+                // 兜底原本在 setRobotState('answered') 当刻就已排好（此时只能拿到默认 4000ms），
+                // 对 5.066s 的素材来说 5000ms 会提前卸载仍在播放的视频元素 → ERR_ABORTED。
                 if (perchSrc === PERCH_VIDEO.answered) {
                   const v = perchVideoRef.current
                   if (v && Number.isFinite(v.duration) && v.duration > 0) {
                     answeredDurationRef.current = Math.ceil(v.duration * 1000)
+                  }
+                  if (robotState === 'answered') {
+                    scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
                   }
                 }
               }}
@@ -8029,6 +8054,8 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
                 //   → 清掉 fade-in 状态，让新元素从 0 过渡到 1（200ms 淡入）
                 if (robotState === 'answered') {
                   clearAnsweredExitTimer()
+                  // 播放正常结束，后续交由过渡定时器驱动，清掉兜底避免重复切状态
+                  clearAnsweredIdleFallback()
                   setAnsweredExitPhase('hold')
                   answeredExitTimerRef.current = setTimeout(() => {
                     setAnsweredExitPhase('fade-out')

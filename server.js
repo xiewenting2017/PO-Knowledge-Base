@@ -21,14 +21,17 @@ import {
   BUCKET_DIR,
   STORAGE_ROOT,
   PROJECT_ROOT,
-  db,
-} from './server/local-db.js'
+  query,
+} from './server/pg-db.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
 const app = express()
-const PORT = 8787
+// Render 等平台通过 PORT 注入端口，本地默认 8787
+const PORT = Number(process.env.PORT) || 8787
+// 文件上传总开关：默认关闭（Render 磁盘非持久，Storage 接入后再开）
+const UPLOADS_ENABLED = String(process.env.UPLOADS_ENABLED || 'false').toLowerCase() === 'true'
 const TEMPLATES_DIR = path.join(__dirname, 'public', 'assets', 'templates')
 const IMAGES_DIR = path.join(__dirname, 'public', 'assets', 'images')
 const META_FILE = path.join(TEMPLATES_DIR, 'templates-meta.json')
@@ -112,29 +115,85 @@ function writeMeta(meta) {
   fs.writeFileSync(META_FILE, JSON.stringify(meta, null, 2), 'utf-8')
 }
 
-// 允许前端跨域（Vite dev server 跑在 5173）
+// 跨域白名单：ALLOWED_ORIGINS（逗号分隔），不再全开 *
+const ALLOWED_ORIGINS = String(process.env.ALLOWED_ORIGINS || 'http://localhost:5173,http://127.0.0.1:5173')
+  .split(',')
+  .map((s) => s.trim().replace(/\/+$/, ''))
+  .filter(Boolean)
+const ALLOW_ALL_ORIGINS = ALLOWED_ORIGINS.includes('*')
+
 app.use((req, res, next) => {
-  res.setHeader('Access-Control-Allow-Origin', '*')
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
-  if (req.method === 'OPTIONS') return res.sendStatus(204)
+  const origin = req.headers.origin
+  const matched = !!origin && (ALLOW_ALL_ORIGINS || ALLOWED_ORIGINS.includes(origin))
+  if (matched) {
+    res.setHeader('Access-Control-Allow-Origin', origin)
+    res.setHeader('Vary', 'Origin')
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+    res.setHeader('Access-Control-Max-Age', '600')
+  }
+  if (req.method === 'OPTIONS') {
+    // 预检：非白名单来源直接拒绝；无 Origin（curl / 健康检查）照常放行
+    if (origin && !matched) return res.sendStatus(403)
+    return res.sendStatus(204)
+  }
   next()
 })
 
 app.use(express.json({ limit: '20mb' }))
+
+// 健康检查（公开，供 Render 探活）
+app.get('/api/health', (req, res) => res.json({ ok: true }))
+
 app.use('/assets/templates', express.static(TEMPLATES_DIR))
 app.use('/assets/images', express.static(IMAGES_DIR))
 // 本地存储（替代 Supabase Storage）：/storage/attachments/<objectPath>
 app.use('/storage/attachments', express.static(BUCKET_DIR))
 
 // ============================================================
+// 统一鉴权：业务接口必须携带登录 token（kb_sessions），公开接口显式白名单
+// 放行：/api/health、/api/auth/{signup,signin,signout,user,reset-password}、静态资源
+// 保护：/api/db/*、/api/ai/*、/api/files/*、/api/storage/*、/api/upload*、/api/templates*、/api/auth/update
+// ============================================================
+const PROTECTED_PATHS = [
+  '/api/db',
+  '/api/ai',
+  '/api/files',
+  '/api/storage',
+  '/api/upload',
+  '/api/upload-image',
+  '/api/templates',
+  '/api/auth/update',
+]
+
+async function requireAuth(req, res, next) {
+  // <img>/<iframe> 无法设置请求头，允许 /api/files 通过 ?token= 传参
+  const token = bearerToken(req) || String(req.query?.token || '').trim()
+  if (!token) return res.status(401).json({ error: '未登录或登录已过期' })
+  try {
+    const user = await authGetUser(token)
+    if (!user) return res.status(401).json({ error: '未登录或登录已过期' })
+    req.authUser = user
+    req.authToken = token
+    next()
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+}
+
+app.use((req, res, next) => {
+  if (!PROTECTED_PATHS.some((p) => req.path === p || req.path.startsWith(`${p}/`))) return next()
+  return requireAuth(req, res, next)
+})
+
+// ============================================================
 // 本地 SQLite 数据 API（替代 Supabase PostgREST）
 // ============================================================
 
 // 通用查询：POST /api/db/:table/query
-app.post('/api/db/:table/query', (req, res) => {
+app.post('/api/db/:table/query', async (req, res) => {
   try {
-    const result = dbSelect(req.params.table, req.body || {})
+    const result = await dbSelect(req.params.table, req.body || {})
     res.json(result)
   } catch (e) {
     console.error(`[API] /api/db/${req.params.table}/query 错误:`, e.message, e.stack)
@@ -143,9 +202,9 @@ app.post('/api/db/:table/query', (req, res) => {
 })
 
 // 插入：POST /api/db/:table/insert  body: { rows: {...} | [...] }
-app.post('/api/db/:table/insert', (req, res) => {
+app.post('/api/db/:table/insert', async (req, res) => {
   try {
-    const rows = dbInsert(req.params.table, req.body?.rows ?? req.body)
+    const rows = await dbInsert(req.params.table, req.body?.rows ?? req.body)
     res.json({ rows })
   } catch (e) {
     console.error(`[API] /api/db/${req.params.table}/insert 错误:`, e.message, e.stack)
@@ -154,9 +213,9 @@ app.post('/api/db/:table/insert', (req, res) => {
 })
 
 // 更新：POST /api/db/:table/update  body: { values, filters, or }
-app.post('/api/db/:table/update', (req, res) => {
+app.post('/api/db/:table/update', async (req, res) => {
   try {
-    const rows = dbUpdate(req.params.table, req.body?.values || {}, req.body?.filters || [], req.body?.or || null)
+    const rows = await dbUpdate(req.params.table, req.body?.values || {}, req.body?.filters || [], req.body?.or || null)
     res.json({ rows })
   } catch (e) {
     console.error(`[API] /api/db/${req.params.table}/update 错误:`, e.message, e.stack)
@@ -165,9 +224,9 @@ app.post('/api/db/:table/update', (req, res) => {
 })
 
 // 删除：POST /api/db/:table/delete  body: { filters, or }
-app.post('/api/db/:table/delete', (req, res) => {
+app.post('/api/db/:table/delete', async (req, res) => {
   try {
-    const rows = dbDelete(req.params.table, req.body?.filters || [], req.body?.or || null)
+    const rows = await dbDelete(req.params.table, req.body?.filters || [], req.body?.or || null)
     res.json({ rows })
   } catch (e) {
     console.error(`[API] /api/db/${req.params.table}/delete 错误:`, e.message, e.stack)
@@ -176,9 +235,9 @@ app.post('/api/db/:table/delete', (req, res) => {
 })
 
 // upsert：POST /api/db/:table/upsert  body: { rows, onConflict }
-app.post('/api/db/:table/upsert', (req, res) => {
+app.post('/api/db/:table/upsert', async (req, res) => {
   try {
-    const rows = dbUpsert(req.params.table, req.body?.rows ?? req.body, req.body?.onConflict || 'id')
+    const rows = await dbUpsert(req.params.table, req.body?.rows ?? req.body, req.body?.onConflict || 'id')
     res.json({ rows })
   } catch (e) {
     console.error(`[API] /api/db/${req.params.table}/upsert 错误:`, e.message, e.stack)
@@ -195,51 +254,51 @@ function bearerToken(req) {
   return h.startsWith('Bearer ') ? h.slice(7).trim() : ''
 }
 
-app.post('/api/auth/signup', (req, res) => {
+app.post('/api/auth/signup', async (req, res) => {
   try {
     const { email, password, name } = req.body || {}
-    res.json(authSignUp(email, password, name))
+    res.json(await authSignUp(email, password, name))
   } catch (e) {
     res.status(400).json({ error: e.message })
   }
 })
 
-app.post('/api/auth/signin', (req, res) => {
+app.post('/api/auth/signin', async (req, res) => {
   try {
     const { email, password } = req.body || {}
-    res.json(authSignIn(email, password))
+    res.json(await authSignIn(email, password))
   } catch (e) {
     res.status(400).json({ error: e.message })
   }
 })
 
-app.post('/api/auth/signout', (req, res) => {
+app.post('/api/auth/signout', async (req, res) => {
   try {
-    res.json(authSignOut(bearerToken(req)))
+    res.json(await authSignOut(bearerToken(req)))
   } catch (e) {
     res.status(400).json({ error: e.message })
   }
 })
 
-app.get('/api/auth/user', (req, res) => {
+app.get('/api/auth/user', async (req, res) => {
   try {
-    res.json({ user: authGetUser(bearerToken(req)) })
+    res.json({ user: await authGetUser(bearerToken(req)) })
   } catch (e) {
     res.status(400).json({ error: e.message })
   }
 })
 
-app.post('/api/auth/update', (req, res) => {
+app.post('/api/auth/update', async (req, res) => {
   try {
-    res.json({ user: authUpdateUser(bearerToken(req), req.body || {}) })
+    res.json({ user: await authUpdateUser(bearerToken(req), req.body || {}) })
   } catch (e) {
     res.status(400).json({ error: e.message })
   }
 })
 
-app.post('/api/auth/reset-password', (req, res) => {
+app.post('/api/auth/reset-password', async (req, res) => {
   try {
-    res.json(authResetPassword(req.body?.email))
+    res.json(await authResetPassword(req.body?.email))
   } catch (e) {
     res.status(400).json({ error: e.message })
   }
@@ -257,6 +316,7 @@ const storageUpload = multer({
 // 上传：POST /api/storage/upload  multipart: file + objectPath
 app.post('/api/storage/upload', storageUpload.single('file'), (req, res) => {
   try {
+    if (!UPLOADS_ENABLED) return res.status(503).json({ error: '当前环境未启用文件上传' })
     if (!req.file) return res.status(400).json({ error: '未收到文件' })
     const objectPath = req.body?.objectPath || req.file.originalname
     const saved = storageSave(objectPath, req.file.buffer)
@@ -365,10 +425,11 @@ function resolveStoredFile(row) {
   return ''
 }
 
-app.get('/api/files/:id', (req, res) => {
+app.get('/api/files/:id', async (req, res) => {
   try {
     const id = String(req.params.id || '').trim()
-    const row = db.prepare('SELECT * FROM kb_stage_resources WHERE id = ?').get(id)
+    const { rows } = await query('SELECT * FROM kb_stage_resources WHERE id = $1', [id])
+    const row = rows[0]
     if (!row) return res.status(404).json({ error: '文件记录不存在' })
 
     const full = resolveStoredFile(row)
@@ -486,7 +547,7 @@ const RAG_LLM_TIMEOUT_MS = 8000  // 整体 8s 超时（含首字）
 const RAG_REFUSAL_TEXT = '知识库中未找到相关信息'
 
 // 服务端检索：kb_articles + kb_stage_resources，按 user_id+platform 过滤，返回 top 片段（含 score）
-function ragRetrieve(user_id, platform, question) {
+async function ragRetrieve(user_id, platform, question) {
   const t0 = Date.now()
   const keywords = ragExtractKeywords(question)
   const q = String(question || '').toLowerCase().trim()
@@ -496,16 +557,18 @@ function ragRetrieve(user_id, platform, question) {
     let articles = []
     let resources = []
     try {
-      articles = db.prepare(
+      articles = (await query(
         `SELECT id, title, summary, content, topic_id FROM kb_articles
-         WHERE user_id = ? AND platform = ? AND (is_deleted IS NULL OR is_deleted = 0)`
-      ).all(user_id, platform)
+         WHERE user_id = $1 AND platform = $2 AND (is_deleted IS NULL OR is_deleted = FALSE)`,
+        [user_id, platform],
+      )).rows
     } catch (e) { console.warn('[ragRetrieve articles]', e?.message) }
     try {
-      resources = db.prepare(
+      resources = (await query(
         `SELECT id, name, file_name, file_type, file_url, storage_path, category, search_text FROM kb_stage_resources
-         WHERE user_id = ? AND platform = ? AND (is_deleted IS NULL OR is_deleted = 0)`
-      ).all(user_id, platform)
+         WHERE user_id = $1 AND platform = $2 AND (is_deleted IS NULL OR is_deleted = FALSE)`,
+        [user_id, platform],
+      )).rows
     } catch (e) { console.warn('[ragRetrieve resources]', e?.message) }
 
     // 批量关联 kb_topics：article 结果需要 stage_id（跳转路由 article:{stageNo}:{topicId}:custom:{articleId}）
@@ -514,10 +577,11 @@ function ragRetrieve(user_id, platform, question) {
     let topicMap = {}
     if (topicIds.length > 0) {
       try {
-        const placeholders = topicIds.map(() => '?').join(',')
-        const topics = db.prepare(
-          `SELECT id, stage_id FROM kb_topics WHERE id IN (${placeholders})`
-        ).all(...topicIds)
+        const placeholders = topicIds.map((_, i) => `$${i + 1}`).join(',')
+        const topics = (await query(
+          `SELECT id, stage_id FROM kb_topics WHERE id IN (${placeholders})`,
+          topicIds,
+        )).rows
         ;(topics || []).forEach((t) => { topicMap[t.id] = t.stage_id })
       } catch (e) { console.warn('[ragRetrieve topics]', e?.message) }
     }
@@ -693,7 +757,8 @@ app.post('/api/ai/rag-answer', async (req, res) => {
   const tTotal0 = Date.now()
   try {
     const question = String(req?.body?.question || '').trim()
-    const user_id = String(req?.body?.user_id || '').trim()
+    // 检索范围以登录身份为准，避免用 body.user_id 越权检索他人知识库
+    const user_id = String(req?.authUser?.id || req?.body?.user_id || '').trim()
     const platform = String(req?.body?.platform || '').trim()
     const wantStream = req?.body?.stream === true
 
@@ -703,7 +768,7 @@ app.post('/api/ai/rag-answer', async (req, res) => {
     }
 
     // 1) 服务端检索（1s 内完成）
-    const { top, allCount, elapsed: retrieveMs } = ragRetrieve(user_id, platform, question)
+    const { top, allCount, elapsed: retrieveMs } = await ragRetrieve(user_id, platform, question)
     console.log('[ai/rag-answer] 检索:', {
       user_id, platform, question, 片段数: top.length, 命中总数: allCount, 检索耗时ms: retrieveMs,
     })
@@ -838,7 +903,13 @@ const upload = multer({
   },
 })
 
-app.post('/api/upload', upload.single('file'), (req, res) => {
+// 上传开关守卫：必须排在 multer 之前，否则关闭状态下文件仍会先落盘，留下孤儿文件
+function requireUploadsEnabled(req, res, next) {
+  if (!UPLOADS_ENABLED) return res.status(503).json({ error: '当前环境未启用文件上传' })
+  next()
+}
+
+app.post('/api/upload', requireUploadsEnabled, upload.single('file'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: '未收到文件' })
   const category = req.body.category || '未分类'
   // req.file.filename 已经是规范化后的正确中文名
@@ -871,7 +942,7 @@ const imageUpload = multer({
     cb(ok ? null : new Error('仅支持 .png / .jpg / .gif / .webp / .svg'), ok)
   },
 })
-app.post('/api/upload-image', imageUpload.single('image'), (req, res) => {
+app.post('/api/upload-image', requireUploadsEnabled, imageUpload.single('image'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: '未收到图片' })
   res.json({
     url: `/assets/images/${req.file.filename}`,

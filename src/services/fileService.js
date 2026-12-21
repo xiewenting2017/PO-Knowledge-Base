@@ -3,7 +3,7 @@
 // 所有组件通过此模块上传/删除文件，不直接操作 Storage
 // 未来迁移到 PostgreSQL/Supabase 时，只需替换本模块的内部实现
 
-const TOKEN_KEY = 'kb_local_token'
+const TOKEN_KEY = 'kb_local_auth_token'
 const REQUEST_TIMEOUT_MS = 8000
 
 // 获取本地登录 token

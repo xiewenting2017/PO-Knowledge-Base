@@ -99,15 +99,7 @@ export const navSections = [
     items: [
       { label: '手边表单', count: 79, icon: 'form', view: 'forms' },
       { label: 'P0 必查', count: 18, icon: 'alert', view: 'p0' },
-      { label: '待补充', count: 0, icon: 'layers', view: 'pending' },
       { label: '最近更新', count: 50, icon: 'clock', view: 'recent' },
-    ],
-  },
-  {
-    title: '知识库管理',
-    items: [
-      { label: '元信息与规范', count: 0, icon: 'layers', view: 'meta' },
-      { label: '源料归档', count: 0, icon: 'layers', view: 'archive' },
     ],
   },
 ]

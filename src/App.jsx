@@ -7039,6 +7039,9 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
   const [expandedAnswers, setExpandedAnswers] = useState({})
   // 目录列表折叠：按消息 index 记录哪些已展开（默认折叠，>6 条才显示「查看全部」按钮）
   const [expandedDirLists, setExpandedDirLists] = useState({})
+  // 来源卡片：图片「重新解析」状态（按附件 id 记录已解析 / 解析中）
+  const [retriedSourceIds, setRetriedSourceIds] = useState({})
+  const [retryingSourceIds, setRetryingSourceIds] = useState({})
   const [history, setHistory] = useState([]) // 历史询问的问题（含来源 key，便于一键重问）
   const [showHistory, setShowHistory] = useState(false) // 是否显示历史询问视图
   const [input, setInput] = useState('')
@@ -7714,6 +7717,53 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
     return { Icon: FileIcon, cls: 'text-sky-600', bg: 'bg-sky-50' }
   }
 
+  // 图片「重新解析」：取原图 → 调后端 VLM → 回写 kb_stage_resources.search_text
+  const retryDescribeImage = async (r) => {
+    if (!r?.id || retryingSourceIds[r.id]) return
+    setRetryingSourceIds((prev) => ({ ...prev, [r.id]: true }))
+    try {
+      const fileResp = await fetch(`/api/files/${r.id}?token=${encodeURIComponent(getAuthToken())}`)
+      if (!fileResp.ok) throw new Error(`读取文件失败（HTTP ${fileResp.status}）`)
+      const blob = await fileResp.blob()
+      const base64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onerror = () => reject(reader.error || new Error('读取图片失败'))
+        reader.onload = () => {
+          const s = String(reader.result || '')
+          resolve(s.includes(',') ? s.slice(s.indexOf(',') + 1) : s)
+        }
+        reader.readAsDataURL(blob)
+      })
+      const descResp = await fetch('/api/ai/describe-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getAuthToken()}` },
+        body: JSON.stringify({ base64, mimeType: blob.type || 'image/png' }),
+      })
+      const desc = await descResp.json().catch(() => null)
+      if (!desc?.ok || !desc?.text) throw new Error(desc?.error || '图片理解失败')
+      const upResp = await fetch('/api/db/kb_stage_resources/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getAuthToken()}` },
+        body: JSON.stringify({
+          values: { search_text: `[图片] ${String(desc.text).trim()}` },
+          filters: [{ op: 'eq', column: 'id', value: r.id }],
+        }),
+      })
+      if (!upResp.ok) throw new Error(`写入检索正文失败（HTTP ${upResp.status}）`)
+      setRetriedSourceIds((prev) => ({ ...prev, [r.id]: true }))
+      setAppToast?.('图片已解析，可用于检索')
+    } catch (e) {
+      console.warn('[retryDescribeImage] 失败:', e?.message || e)
+      setAppToast?.(`解析失败：${e?.message || '请稍后重试'}`)
+    } finally {
+      setRetryingSourceIds((prev) => {
+        const next = { ...prev }
+        delete next[r.id]
+        return next
+      })
+    }
+  }
+
   // 附件卡片：圆角浅色背景 + 图标/名称/文件名/分类 + 预览/下载小按钮
   const renderResourceCard = (r, j) => {
     const { Icon, cls, bg } = resourceIconMeta(r)
@@ -7754,6 +7804,25 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
                 <span className="mt-1.5 inline-block rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-blue-600">
                   {r.category || '其他分类'}
                 </span>
+                {/* 仅文件名/标题命中、没有可解析正文的附件：明确标注 + 提供单张重新解析入口 */}
+                {r.hasContent === false && !retriedSourceIds[r.id] && (
+                  <span className="ml-1 mt-1.5 inline-block rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-600">
+                    未解析正文
+                  </span>
+                )}
+                {r.hasContent === false && !retriedSourceIds[r.id] && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      retryDescribeImage(r)
+                    }}
+                    disabled={!!retryingSourceIds[r.id]}
+                    className="ml-1 mt-1.5 inline-block rounded border border-blue-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-blue-600 transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {retryingSourceIds[r.id] ? '解析中…' : '重新解析'}
+                  </button>
+                )}
               </>
             ) : (
               <span className="mt-0.5 block text-xs font-medium text-red-400">无法定位来源</span>
@@ -8067,7 +8136,9 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
                   }
                   const prev = messages[i - 1]
                   const queryText = prev && prev.role === 'user' ? prev.content : ''
-                  const results = Array.isArray(m.results) ? m.results : []
+                  // RAG 拒答（正文即固定拒答句）时：不再渲染任何来源卡片，避免无关资料造成误导
+                  const isRagNoAnswer = String(m.content || '').includes('知识库中未找到相关信息')
+                  const results = isRagNoAnswer ? [] : (Array.isArray(m.results) ? m.results : [])
                   const resourceResults = results.filter((r) => r.type === 'resource')
                   const otherResults = results.filter((r) => r.type !== 'resource')
                   // 是否为纯目录列表（仅 dir 类型，无附件）：决定用紧凑行渲染 + 隐藏底部来源标签
@@ -8075,7 +8146,10 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
                   const isNoResult = m.content === EMPTY_RESULT_MSG
                   // 仅「纯附件罗列」的快捷问题/降级列表才走附件推荐卡；RAG 真实回答即使来源全是附件，也要保留正文
                   const isListOnlyText = /^为你找到/.test(String(m.content || '').trim())
-                  const isAttachmentOnly = results.length > 0 && resourceResults.length === results.length && isListOnlyText
+                  // 后端「短关键词纯附件模式」返回「为你找到以下相关资料：」，走普通回答卡（文案 + 附件卡片），
+                  // 不复用「为你找到以下附件 共 N 个」那张推荐卡，避免返回文案被替换
+                  const isKeywordSources = /^为你找到以下相关资料/.test(String(m.content || '').trim())
+                  const isAttachmentOnly = results.length > 0 && resourceResults.length === results.length && isListOnlyText && !isKeywordSources
 
                   // 1) 无结果兜底卡：浅蓝卡片 + 小知图标 + 两个可点击建议
                   if (isNoResult) {
@@ -8137,7 +8211,6 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
 
                   // 3) 普通回答卡：白色圆角气泡 + 顶部「小知回答」 + 正文分段 + 来源标签
                   // RAG 拒答：后端返回内容里只要含拒答句，前端只展示这一句，丢弃任何延伸解释
-                  const isRagNoAnswer = String(m.content || '').includes('知识库中未找到相关信息')
                   const paragraphs = isRagNoAnswer
                     ? ['知识库中未找到相关信息。']
                     : String(m.content || '').split(/\n+/).map((s) => s.trim()).filter(Boolean)

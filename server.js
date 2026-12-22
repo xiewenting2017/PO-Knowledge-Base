@@ -558,6 +558,8 @@ app.get('/api/files/:id', async (req, res) => {
 //   4) LLM 输出若未包含任何 [n] 引用，或引用编号超出 1..N → 强制替换为拒答文案；
 //      输出中只要含拒答句，一律收敛为唯一一句「知识库中未找到相关信息。」，丢弃所有延伸解释
 //   5) 控制台打印：检索片段数、检索耗时、LLM 首字耗时、LLM 总耗时、总耗时、引用编号集合
+//   6) 短关键词 / 仅文件名 / 无明确问句的查询，若命中附件 → 直接返回「为你找到以下相关资料：」+ 附件来源，
+//      fallback: true、keywordQuery: true，不调用 LLM
 
 // ---- RAG 检索辅助（与前端 searchKnowledgeBase 同一打分口径，服务端独立实现，不依赖前端） ----
 const RAG_FILLERS = [
@@ -642,6 +644,52 @@ const RAG_NO_ANSWER_KEY = '知识库中未找到相关信息'
 // 片段是否具备可用的正文（kb_stage_resources.search_text 可能为空，此时只有标题/文件名，不能作为回答依据）
 function ragHasBody(s) {
   return String(s?.content ?? s?.textContent ?? '').trim().length > 0
+}
+
+// ---- 短关键词 / 仅文件名查询判定：命中附件时走纯检索模式，不调 LLM ----
+// 疑问词/问句标记：出现任一项即视为「明确问题」，必须走 LLM
+const RAG_QUESTION_WORDS = [
+  '怎么', '怎样', '如何', '为什么', '为啥', '什么', '哪些', '哪个', '哪几', '多少', '几个',
+  '是否', '能否', '能不能', '可不可以', '有没有', '区别', '异同', '对比', '比较', '吗', '呢', '？', '?',
+]
+// 动作词：出现任一项说明是「让我做某事」，不算纯关键词
+const RAG_ACTION_WORDS = [
+  '写', '做', '建', '创建', '新增', '生成', '整理', '列出', '补充', '修改', '删除',
+  '上传', '下载', '导出', '评审', '拆分', '设计', '绘制', '制作', '评估',
+]
+// 资源意图词：想找文件/资料，而不是问内容
+const RAG_RESOURCE_WORDS = [
+  '表格', '文件', '附件', '模板', '清单', '文档', 'excel', 'xlsx', 'xls', 'word', 'doc', 'pdf', 'sheet', '资料', '材料',
+]
+// 内容型疑问词：问的是内容本身，需要模型作答（「吗/呢/？/?」不算，只表示疑问语气）
+const RAG_CONTENT_QUESTION_WORDS = [
+  '哪些', '哪个', '什么', '怎么', '怎样', '如何', '为什么', '为啥', '是否', '能否', '能不能',
+  '可不可以', '有没有', '多少', '几个', '区别', '异同', '对比', '比较', '含义', '意思',
+]
+const RAG_FILE_EXT_RE = /\.(xlsx?|docx?|pptx?|pdf|md|txt|csv|png|jpe?g|zip)$/i
+
+// 是否带「找文件/资料」的资源意图
+function ragHasResourceIntent(raw) {
+  const q = String(raw || '').toLowerCase()
+  return RAG_RESOURCE_WORDS.some((w) => q.includes(w))
+}
+// 是否在问内容本身（需要模型作答）
+function ragAsksContent(raw) {
+  const q = String(raw || '')
+  return RAG_CONTENT_QUESTION_WORDS.some((w) => q.includes(w))
+}
+
+// 判定「短关键词 / 仅文件名 / 无明确问句」：true 表示可以只把命中的附件列给用户，不必让模型作答
+function ragIsKeywordQuery(question) {
+  const raw = String(question || '').trim()
+  if (!raw) return false
+  const noSpace = raw.replace(/\s+/g, '')
+  if (ragHasResourceIntent(raw) && !ragAsksContent(raw)) return true // 要文件、不问内容 → 纯附件
+  if (ragAsksContent(raw)) return false                             // 问内容 → 交给模型
+  if (RAG_QUESTION_WORDS.some((w) => raw.includes(w))) return false // 其余疑问语气 → 明确问题
+  if (RAG_ACTION_WORDS.some((w) => raw.includes(w))) return false   // 有动作词 → 当作任务
+  if (noSpace.length <= 8) return true                              // 短关键词：需求池 / 需求分析 / 波特五力
+  return RAG_FILE_EXT_RE.test(noSpace) && noSpace.length <= 40      // 仅文件名：需求池.xlsx
 }
 
 // 服务端检索：kb_articles + kb_stage_resources，按 user_id+platform 过滤，返回 top 片段（含 score）
@@ -855,6 +903,101 @@ async function ragCallLlm({ apiKey, llmUrl, model, systemPrompt, question, strea
   }
 }
 
+// ============ 图片视觉理解（VLM，OpenAI 兼容；与 DeepSeek RAG 主链路完全独立） ============
+// 环境变量仅后端读取：VLM_API_KEY / VLM_BASE_URL / VLM_MODEL
+const VLM_DEFAULT_MODEL = 'qwen3-vl-flash'
+const VLM_TIMEOUT_MS = 20000
+// 单张图片 base64 上限 8MB，超过直接拒绝，避免 VLM 侧超限
+const VLM_MAX_BASE64_LEN = 8 * 1024 * 1024
+const VLM_PROMPT = [
+  '描述这张图片，供知识库全文检索使用，要求：',
+  '1. 说明图片主体的内容与用途；',
+  '2. 原样抄录图片中所有可见文字，不要改写、翻译或省略；',
+  '3. 如果有表格，说明表头、行列结构以及每行的关键信息；',
+  '4. 如果有流程、箭头、层级关系，说明各节点及先后/从属关系；',
+  '5. 只描述看得见的内容，看不清或不确定的不要编造。',
+  '输出纯文本，不要 Markdown 表格、不要代码块、不要标题井号。',
+].join('\n')
+
+// 调用 VLM 描述图片；任何异常都不抛出，统一返回 { ok:false, error }
+async function vlmDescribeImage({ base64, mimeType }) {
+  const apiKey = process.env.VLM_API_KEY
+  const baseUrl = (process.env.VLM_BASE_URL || '').replace(/\/+$/, '')
+  const model = process.env.VLM_MODEL || VLM_DEFAULT_MODEL
+  if (!apiKey || !baseUrl) {
+    console.warn('[ai/describe-image] VLM 未配置，跳过图片理解（检查 .env 的 VLM_API_KEY / VLM_BASE_URL）')
+    return { ok: false, error: 'VLM_NOT_CONFIGURED' }
+  }
+  if (!base64 || typeof base64 !== 'string') return { ok: false, error: 'NO_IMAGE' }
+  if (base64.length > VLM_MAX_BASE64_LEN) return { ok: false, error: 'IMAGE_TOO_LARGE' }
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), VLM_TIMEOUT_MS)
+  const t0 = Date.now()
+  // OpenAI 兼容路径：base 已带 /v1 时不再重复拼接
+  const chatUrl = /\/v\d+$/.test(baseUrl) ? `${baseUrl}/chat/completions` : `${baseUrl}/v1/chat/completions`
+  try {
+    const resp = await fetch(chatUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({
+        model,
+        temperature: 0.1,
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'text', text: VLM_PROMPT },
+            { type: 'image_url', image_url: { url: `data:${mimeType || 'image/png'};base64,${base64}` } },
+          ],
+        }],
+      }),
+      signal: controller.signal,
+    })
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '')
+      console.warn('[ai/describe-image] VLM 非 200:', { status: resp.status, model, bodyHead: errText?.slice(0, 300) })
+      clearTimeout(timer)
+      // 模型名在该网关不可用时给出明确错误码，便于排查 .env 的 VLM_MODEL
+      if (resp.status === 404 && /model_not_found|Model not exist/i.test(errText)) {
+        return { ok: false, error: 'VLM_MODEL_NOT_FOUND', httpStatus: resp.status }
+      }
+      return { ok: false, error: 'VLM_FAILED', httpStatus: resp.status }
+    }
+    const data = await resp.json()
+    const text = String(data?.choices?.[0]?.message?.content || '').trim()
+    clearTimeout(timer)
+    if (!text) {
+      console.warn('[ai/describe-image] VLM 返回空内容:', { model, 耗时ms: Date.now() - t0 })
+      return { ok: false, error: 'EMPTY_RESULT' }
+    }
+    console.log('[ai/describe-image] VLM 成功:', { model, 字数: text.length, 耗时ms: Date.now() - t0 })
+    return { ok: true, text, model }
+  } catch (e) {
+    clearTimeout(timer)
+    const isTimeout = e?.name === 'AbortError'
+    console.warn('[ai/describe-image] VLM 调用异常:', { errName: e?.name, errMessage: e?.message, model, 耗时ms: Date.now() - t0 })
+    return { ok: false, error: isTimeout ? 'VLM_TIMEOUT' : 'VLM_FAILED' }
+  }
+}
+
+// 图片理解：POST /api/ai/describe-image  body: { base64, mimeType }
+// 失败一律返回 200 + { ok:false }，不阻断上传流程
+app.post('/api/ai/describe-image', async (req, res) => {
+  try {
+    const base64 = String(req?.body?.base64 || '').trim()
+    const mimeType = String(req?.body?.mimeType || 'image/png').trim()
+    if (!base64) return res.status(400).json({ ok: false, error: 'MISSING_BASE64' })
+    if (base64.length > VLM_MAX_BASE64_LEN) {
+      return res.status(413).json({ ok: false, error: 'IMAGE_TOO_LARGE' })
+    }
+    const r = await vlmDescribeImage({ base64, mimeType })
+    return res.json(r.ok ? { ok: true, text: r.text, model: r.model } : { ok: false, error: r.error })
+  } catch (e) {
+    console.error('[ai/describe-image] 异常:', e?.message || e)
+    return res.json({ ok: false, error: 'VLM_FAILED' })
+  }
+})
+
 app.post('/api/ai/rag-answer', async (req, res) => {
   const tTotal0 = Date.now()
   try {
@@ -875,7 +1018,29 @@ app.post('/api/ai/rag-answer', async (req, res) => {
       user_id, platform, question, 片段数: top.length, 命中总数: allCount, 检索耗时ms: retrieveMs,
     })
 
-    // 2) 硬拦截：无命中 / 低相关 / 所有片段都没有有效正文 → 不调 LLM，直接返回未找到
+    // 2) 纯附件检索模式：不调 LLM，直接返回命中的附件卡片
+    //    触发条件（任一）：① 短关键词 / 仅文件名 / 资源意图询问（如「你有需求池的表格吗」）
+    //                    ② 命中里没有任何有效正文、只剩附件（标题/文件名命中）
+    //    用 top 而不是 usable：正文为空的附件也应能作为卡片展示
+    const resourceHits = top.filter((s) => s.type === 'resource')
+    const hasUsableBody = top.some(ragHasBody)
+    const attachmentOnlyHits = resourceHits.length > 0 && !hasUsableBody
+    if (resourceHits.length > 0 && (ragIsKeywordQuery(question) || attachmentOnlyHits)) {
+      console.log('[ai/rag-answer] 纯附件检索模式', {
+        question, 附件命中: resourceHits.length, 仅附件命中: attachmentOnlyHits,
+      })
+      const sources = resourceHits.map((s) => ({ ...s, sourceType: 'attachment', hasContent: ragHasBody(s) }))
+      const payload = { content: '为你找到以下相关资料：', sources, fallback: true, keywordQuery: true }
+      if (wantStream) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+        res.setHeader('Cache-Control', 'no-cache')
+        res.write(`data: ${JSON.stringify({ type: 'done', ...payload })}\n\n`)
+        return res.end()
+      }
+      return res.json(payload)
+    }
+
+    // 3) 硬拦截：无命中 / 低相关 / 所有片段都没有有效正文 → 不调 LLM，直接返回未找到
     //    附件（kb_stage_resources）的 search_text 可能为空，只有标题/文件名时不得作为回答依据
     //    sources 为空，或 sources 的 content / search_text 全部为空 → 一律只返回固定文案，不做任何延伸
     const usable = top.filter(ragHasBody)

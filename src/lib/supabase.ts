@@ -854,13 +854,65 @@ export async function insertStageResource(payload) {
   return data
 }
 
+// 图片扩展名（走 VLM 视觉理解，其余格式走本地解析）
+const VLM_IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg']
+const VLM_MIME_BY_EXT: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  bmp: 'image/bmp',
+  svg: 'image/svg+xml',
+}
+
+// File → 纯 base64（不含 data: 前缀），供后端 /api/ai/describe-image 使用
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(reader.error || new Error('读取图片失败'))
+    reader.onload = () => {
+      const s = String(reader.result || '')
+      resolve(s.includes(',') ? s.slice(s.indexOf(',') + 1) : s)
+    }
+    reader.readAsDataURL(file)
+  })
+}
+
+// 图片走 VLM 生成检索用描述；失败/未配置一律返回 ''（不阻断上传）
+async function describeImageViaVlm(file: File, ext: string): Promise<string> {
+  try {
+    const base64 = await fileToBase64(file)
+    const resp = await fetch('/api/ai/describe-image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getAuthToken()}` },
+      body: JSON.stringify({ base64, mimeType: VLM_MIME_BY_EXT[ext] || 'image/png' }),
+    })
+    if (!resp.ok) {
+      console.warn('[extractResourceText] 图片理解接口返回异常，仅按文件名检索：', resp.status)
+      return ''
+    }
+    const data = await resp.json()
+    if (!data?.ok || !data?.text) {
+      console.warn('[extractResourceText] 图片理解失败，仅按文件名检索：', data?.error || 'EMPTY_RESULT')
+      return ''
+    }
+    return `[图片] ${String(data.text).trim()}`
+  } catch (e: any) {
+    console.warn('[extractResourceText] 图片理解调用失败，仅按文件名检索：', e?.message || e)
+    return ''
+  }
+}
+
 // 抽取上传文件的正文/表格/纯文本，写入 kb_stage_resources.search_text，
-// 让 AI 助手能按内容（而非仅文件名）检索到 docx/xlsx/md/txt 附件。
+// 让 AI 助手能按内容（而非仅文件名）检索到 docx/xlsx/md/txt/图片 附件。
 export async function extractResourceText(file) {
   try {
     const name = file?.name || ''
     const ext = (name.split('.').pop() || '').toLowerCase()
     if (ext === 'md' || ext === 'txt') return await file.text()
+    // 仅图片走 VLM（qwen3-vl-flash），文档仍走 mammoth / xlsx 本地解析
+    if (VLM_IMAGE_EXTS.includes(ext)) return await describeImageViaVlm(file, ext)
     if (ext === 'docx') {
       const mod = await import('mammoth')
       const mammoth = mod && (mod.extractRawText ? mod : mod.default || mod)

@@ -44,6 +44,24 @@ export async function uploadFile(objectPath, file) {
   return { url: data.url, path: data.path || objectPath }
 }
 
+// 按当前登录用户获取短期访问地址；本地模式由后端返回原逻辑 URL。
+export async function getSignedFileUrl(path) {
+  if (!path) throw new Error('缺少 storage path')
+  const token = getToken()
+  const headers = { 'Content-Type': 'application/json' }
+  if (token) headers.Authorization = `Bearer ${token}`
+  const resp = await fetchWithTimeout('/api/storage/sign', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ path }),
+  })
+  let data = null
+  try { data = await resp.json() } catch {}
+  if (!resp.ok) throw new Error(friendlyError(data?.error ? new Error(data.error) : null, '获取文件访问地址失败'))
+  if (!data?.url) throw new Error('获取文件访问地址失败：未返回文件地址')
+  return data.url
+}
+
 // 删除存储层文件
 // 参数：path — 存储相对路径
 // 返回：{ ok, error }

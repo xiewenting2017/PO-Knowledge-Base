@@ -19,13 +19,19 @@ import {
   adminCreateUser,
   adminResetPassword,
   adminSetUserActive,
-  storageSave,
-  storageRemove,
   BUCKET_DIR,
   STORAGE_ROOT,
   PROJECT_ROOT,
   query,
 } from './server/pg-db.js'
+import {
+  STORAGE_DRIVER,
+  isSupabaseStorage,
+  normalizeStoragePath,
+  storageSave,
+  storageRemove,
+  createSignedFileUrl,
+} from './server/storage-adapter.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -150,8 +156,8 @@ app.get('/api/health', (req, res) => res.json({ ok: true }))
 
 app.use('/assets/templates', express.static(TEMPLATES_DIR))
 app.use('/assets/images', express.static(IMAGES_DIR))
-// 本地存储（替代 Supabase Storage）：/storage/attachments/<objectPath>
-app.use('/storage/attachments', express.static(BUCKET_DIR))
+// 本地模式保留静态附件访问；Supabase 私有 bucket 统一走鉴权后的 signed URL。
+if (!isSupabaseStorage()) app.use('/storage/attachments', express.static(BUCKET_DIR))
 
 // ============================================================
 // 统一鉴权：业务接口必须携带登录 token（kb_sessions），公开接口显式白名单
@@ -364,12 +370,12 @@ const storageUpload = multer({
 })
 
 // 上传：POST /api/storage/upload  multipart: file + objectPath
-app.post('/api/storage/upload', storageUpload.single('file'), (req, res) => {
+app.post('/api/storage/upload', storageUpload.single('file'), async (req, res) => {
   try {
     if (!UPLOADS_ENABLED) return res.status(503).json({ error: '当前环境未启用文件上传' })
     if (!req.file) return res.status(400).json({ error: '未收到文件' })
     const objectPath = req.body?.objectPath || req.file.originalname
-    const saved = storageSave(objectPath, req.file.buffer)
+    const saved = await storageSave(objectPath, req.file.buffer, req.file.mimetype)
     res.json(saved)
   } catch (e) {
     res.status(400).json({ error: e.message })
@@ -377,11 +383,33 @@ app.post('/api/storage/upload', storageUpload.single('file'), (req, res) => {
 })
 
 // 删除：POST /api/storage/remove  body: { paths: [...] }
-app.post('/api/storage/remove', (req, res) => {
+app.post('/api/storage/remove', async (req, res) => {
   try {
     const paths = Array.isArray(req.body?.paths) ? req.body.paths : [req.body?.path].filter(Boolean)
-    const results = paths.map((p) => ({ path: p, ...storageRemove(p) }))
+    const results = []
+    for (const p of paths) results.push({ path: p, ...await storageRemove(p) })
     res.json({ ok: results.every((r) => r.ok), results })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// 获取短期访问地址：按当前登录用户校验附件归属，signed URL 不写入数据库。
+app.post('/api/storage/sign', async (req, res) => {
+  try {
+    const storagePath = normalizeStoragePath(req.body?.path)
+    const userId = String(req.authUser?.id || '')
+    const { rows } = await query(
+      `SELECT 1 FROM kb_stage_resources WHERE user_id = $1 AND storage_path = $2
+       UNION ALL
+       SELECT 1 FROM kb_articles WHERE user_id = $1 AND attachment_path = $2
+       UNION ALL
+       SELECT 1 FROM article_attachments WHERE user_id = $1 AND object_path = $2
+       LIMIT 1`,
+      [userId, storagePath],
+    )
+    if (!rows.length) return res.status(404).json({ error: '文件记录不存在或无权访问' })
+    res.json(await createSignedFileUrl(storagePath))
   } catch (e) {
     res.status(400).json({ error: e.message })
   }
@@ -478,9 +506,20 @@ function resolveStoredFile(row) {
 app.get('/api/files/:id', async (req, res) => {
   try {
     const id = String(req.params.id || '').trim()
-    const { rows } = await query('SELECT * FROM kb_stage_resources WHERE id = $1', [id])
+    const supabaseMode = isSupabaseStorage()
+    const { rows } = await query(
+      supabaseMode
+        ? 'SELECT * FROM kb_stage_resources WHERE id = $1 AND user_id = $2'
+        : 'SELECT * FROM kb_stage_resources WHERE id = $1',
+      supabaseMode ? [id, String(req.authUser?.id || '')] : [id],
+    )
     const row = rows[0]
-    if (!row) return res.status(404).json({ error: '文件记录不存在' })
+    if (!row) return res.status(404).json({ error: '文件记录不存在或无权访问' })
+
+    if (supabaseMode) {
+      const signed = await createSignedFileUrl(row.storage_path || row.file_url)
+      return res.redirect(302, signed.url)
+    }
 
     const full = resolveStoredFile(row)
     if (!full) {
@@ -594,7 +633,13 @@ function ragHtmlToPlain(html) {
 const RAG_TOP_K = 5
 const RAG_MIN_TOP_SCORE = 3      // top 片段得分低于此值 → 判为低相关，拒答（单关键词命中正文即可过）
 const RAG_LLM_TIMEOUT_MS = 8000  // 整体 8s 超时（含首字）
-const RAG_REFUSAL_TEXT = '知识库中未找到相关信息'
+// 硬拦截文案：检索片段为空 / 全部片段无有效正文时原样返回该句，且不调用 LLM
+const RAG_NO_ANSWER_TEXT = '知识库中未找到相关信息。'
+
+// 片段是否具备可用的正文（kb_stage_resources.search_text 可能为空，此时只有标题/文件名，不能作为回答依据）
+function ragHasBody(s) {
+  return String(s?.content ?? s?.textContent ?? '').trim().length > 0
+}
 
 // 服务端检索：kb_articles + kb_stage_resources，按 user_id+platform 过滤，返回 top 片段（含 score）
 async function ragRetrieve(user_id, platform, question) {
@@ -696,28 +741,28 @@ function ragValidateCitations(content, sourceCount) {
 }
 
 // 把片段拼成 system prompt（[1]..[N] 编号，强制引用）
+// 参考资料只取片段正文，不再用 summary/title 兜底，避免「只有标题」被当成答案依据
 function ragBuildSystemPrompt(top, question) {
   const contextText = top.map((s, i) => {
     const idx = i + 1
     const title = String(s?.title || '').trim()
-    const summary = String(s?.summary || '').trim()
-    const content = String(s?.content || '').trim()
-    const body = content || summary || title
+    const body = String(s?.content ?? s?.textContent ?? '').trim()
     return `[${idx}] ${title}\n${body}`
   }).join('\n\n')
   return [
     '你是产品知识库的问答助手。严格遵守以下规则：',
     '【内容规则】',
-    '1. 只能依据下方「参考资料」回答，不得编造资料以外的事实或数字。',
-    '2. 每条关键结论后面必须标注对应来源编号 [1] [2] 等，编号必须来自下方参考资料的序号；即使只有一段参考资料，也必须在至少一个结论后标注 [1]。',
-    '3. 禁止过度保守：只要「参考资料」里出现过该问题涉及的概念、对比或描述，哪怕只有一两句，也必须基于它回答并标注引用，不得仅因你觉得解释不够完整、不够系统就回复拒答。',
-    '4. 只有当「参考资料」完全不包含该问题相关的任何概念时，才直接且只回复：知识库中未找到相关信息。',
+    '1. 只能依据下方「参考资料」回答，不允许使用参考资料以外的知识、常识或推测补充内容。',
+    '2. 禁止推测、补全、编造，禁止把「看起来相关」的概念拼成答案。',
+    '3. 每条关键结论后面必须标注对应来源编号 [1] [2] 等，编号必须来自下方参考资料的序号；即使只有一段参考资料，也必须在至少一个结论后标注 [1]。',
+    '4. 若参考资料包含该问题相关的条目、但不足以回答具体做法：先如实说明资料里有什么（最多 3 条，每条带 [n] 引用），再用一句话说明资料未覆盖该问题的具体做法，不要凭空给出做法。',
+    '5. 只有当参考资料完全不包含该问题的任何相关内容时，才直接且只回复：知识库中未找到相关信息。',
     '【排版规则】',
-    '5. 先用 1-2 句话给出结论/总览（一段正文，不用列表）。',
-    '6. 再用短列表分点，每点格式必须为「- **小标题**：简短说明」，每条不超过 40 字。',
-    '7. 最多 5 个要点；信息多时归类合并，不要超过 5 条。',
-    '8. 只在关键结论或段落末尾标一次引用 [编号]，不要每个词后面都标。',
-    '9. 不要输出 Markdown 表格、代码块、标题井号；除了 **加粗** 与 - 列表外，不要用其他 Markdown 语法。',
+    '6. 先用 1-2 句话给出结论/总览（一段正文，不用列表）。',
+    '7. 再用短列表分点，每点格式必须为「- **小标题**：简短说明」，每条不超过 40 字。',
+    '8. 最多 5 个要点；信息多时归类合并，不要超过 5 条。',
+    '9. 只在关键结论或段落末尾标一次引用 [编号]，不要每个词后面都标。',
+    '10. 不要输出 Markdown 表格、代码块、标题井号；除了 **加粗** 与 - 列表外，不要用其他 Markdown 语法。',
     '',
     '【参考资料】',
     contextText,
@@ -823,14 +868,18 @@ app.post('/api/ai/rag-answer', async (req, res) => {
       user_id, platform, question, 片段数: top.length, 命中总数: allCount, 检索耗时ms: retrieveMs,
     })
 
-    // 2) 无命中 或 top 得分低于阈值 → 不调 LLM，直接拒答
-    if (top.length === 0 || top[0].score < RAG_MIN_TOP_SCORE) {
-      console.log('[ai/rag-answer] 低相关/无命中 → 拒答', { topScore: top[0]?.score || 0 })
-      const payload = { content: RAG_REFUSAL_TEXT, sources: top, fallback: true, refused: true }
+    // 2) 硬拦截：无命中 / 低相关 / 所有片段都没有有效正文 → 不调 LLM，直接返回未找到
+    //    附件（kb_stage_resources）的 search_text 可能为空，只有标题/文件名时不得作为回答依据
+    const usable = top.filter(ragHasBody)
+    if (top.length === 0 || top[0].score < RAG_MIN_TOP_SCORE || usable.length === 0) {
+      console.log('[ai/rag-answer] 无有效正文/低相关 → 直接未找到', {
+        topScore: top[0]?.score || 0, 片段数: top.length, 有正文片段数: usable.length,
+      })
+      const payload = { content: RAG_NO_ANSWER_TEXT, sources: [], fallback: false, refused: true }
       if (wantStream) {
         res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
         res.setHeader('Cache-Control', 'no-cache')
-        res.write(`data: ${JSON.stringify({ type: 'fallback', ...payload })}\n\n`)
+        res.write(`data: ${JSON.stringify({ type: 'done', ...payload })}\n\n`)
         return res.end()
       }
       return res.json(payload)
@@ -843,7 +892,7 @@ app.post('/api/ai/rag-answer', async (req, res) => {
 
     if (!apiKey) {
       console.error('[ai/rag-answer] LLM_API_KEY 未加载，请检查 .env 是否配置且后端已重启')
-      const payload = { content: 'LLM 未配置（后端缺少 LLM_API_KEY）', sources: top, fallback: true, errorCode: 'LLM_KEY_MISSING' }
+      const payload = { content: 'LLM 未配置（后端缺少 LLM_API_KEY）', sources: usable, fallback: true, errorCode: 'LLM_KEY_MISSING' }
       if (wantStream) {
         res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
         res.write(`data: ${JSON.stringify({ type: 'fallback', ...payload })}\n\n`)
@@ -852,7 +901,7 @@ app.post('/api/ai/rag-answer', async (req, res) => {
       return res.json(payload)
     }
 
-    const systemPrompt = ragBuildSystemPrompt(top, question)
+    const systemPrompt = ragBuildSystemPrompt(usable, question)
 
     // SSE 响应头（流式分支）
     if (wantStream) {
@@ -880,7 +929,7 @@ app.post('/api/ai/rag-answer', async (req, res) => {
         ? '抱歉，小知思考超时了，你可以换个关键词再试一次。'
         : '抱歉，小知暂时无法回答，请稍后再试。'
       console.log('[ai/rag-answer] LLM 失败 → 兜底', { reason: r.reason, llmMs })
-      const payload = { content: friendly, sources: top, fallback: true, errorCode: r.reason }
+      const payload = { content: friendly, sources: usable, fallback: true, errorCode: r.reason }
       if (wantStream) {
         res.write(`data: ${JSON.stringify({ type: 'fallback', ...payload })}\n\n`)
         return res.end()
@@ -889,18 +938,20 @@ app.post('/api/ai/rag-answer', async (req, res) => {
     }
 
     // 3) 引用校验：无引用或超出范围 → 强制拒答
-    const valid = ragValidateCitations(r.content, top.length)
+    //    拒答时仍返回命中片段作为来源卡片，用户可自行查看相关资料里有什么
+    const valid = ragValidateCitations(r.content, usable.length)
     let finalContent = r.content
     let refused = false
     if (!valid.ok) {
-      finalContent = RAG_REFUSAL_TEXT
+      finalContent = RAG_NO_ANSWER_TEXT
       refused = true
-      console.warn('[ai/rag-answer] 引用校验未通过 → 强制拒答', { 引用编号: valid.nums, 片段数: top.length })
+      console.warn('[ai/rag-answer] 引用校验未通过 → 强制拒答', { 引用编号: valid.nums, 片段数: usable.length })
     }
+    const finalSources = usable
 
     const totalMs = Date.now() - tTotal0
     console.log('[ai/rag-answer] 完成:', {
-      片段数: top.length,
+      片段数: usable.length,
       检索耗时ms: retrieveMs,
       首字耗时ms: firstTokenAt ? firstTokenAt - llmT0 : null,
       LLM总耗时ms: llmMs,
@@ -910,10 +961,10 @@ app.post('/api/ai/rag-answer', async (req, res) => {
     })
 
     if (wantStream) {
-      res.write(`data: ${JSON.stringify({ type: 'done', content: finalContent, sources: top, fallback: false, refused })}\n\n`)
+      res.write(`data: ${JSON.stringify({ type: 'done', content: finalContent, sources: finalSources, fallback: false, refused })}\n\n`)
       return res.end()
     }
-    return res.json({ content: finalContent, sources: top, fallback: false, refused })
+    return res.json({ content: finalContent, sources: finalSources, fallback: false, refused })
   } catch (e) {
     console.error('[ai/rag-answer] 异常:', e)
     return res.status(500).json({ error: e?.message || 'rag-answer failed' })
@@ -955,7 +1006,8 @@ const upload = multer({
 
 // 上传开关守卫：必须排在 multer 之前，否则关闭状态下文件仍会先落盘，留下孤儿文件
 function requireUploadsEnabled(req, res, next) {
-  if (!UPLOADS_ENABLED) return res.status(503).json({ error: '当前环境未启用文件上传' })
+  // 旧模板 / 旧图片接口仅保留本地模式；Supabase 阶段不写入 Render 临时磁盘。
+  if (!UPLOADS_ENABLED || isSupabaseStorage()) return res.status(503).json({ error: '当前环境未启用文件上传' })
   next()
 }
 
@@ -1019,5 +1071,6 @@ repairMojibakeFiles()
 
 app.listen(PORT, () => {
   console.log(`[server] 上传服务已启动: http://localhost:${PORT}`)
+  console.log(`[server] 文件存储后端: ${STORAGE_DRIVER}`)
   console.log(`[server] 模板目录: ${TEMPLATES_DIR}`)
 })

@@ -380,10 +380,47 @@ function withTimeout(promise, ms = 8000, label = '请求') {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
+// 仅 Storage 管理的附件需要 signed URL；静态模板和外部链接继续直接访问。
+function entryStoragePath(entry, url) {
+  const explicitPath = entry.storagePath || entry.objectPath || entry.attachmentPath || ''
+  if (explicitPath) return explicitPath
+  const isStorageUrl = url.startsWith('/storage/attachments/')
+    || /^https?:\/\/[^/]+\/storage\/attachments\//.test(url)
+    || /^(stage-resources|attachments)\//.test(url)
+  return isStorageUrl ? url : ''
+}
+
+async function resolveFileAccessUrl(entry, url) {
+  const storagePath = entryStoragePath(entry, url)
+  if (!storagePath) return url
+  const { getSignedFileUrl } = await import('./services/fileService')
+  return getSignedFileUrl(storagePath)
+}
+
+async function openFileInNewTab(entry) {
+  const originalUrl = entry.fileUrl || entry.filePath || ''
+  if (!originalUrl) return
+  const popup = window.open('about:blank', '_blank')
+  try {
+    const url = await resolveFileAccessUrl(entry, originalUrl)
+    if (popup) {
+      popup.opener = null
+      popup.location.href = url
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer')
+    }
+  } catch (err) {
+    popup?.close()
+    console.error('[openFileInNewTab]', err)
+    window.open(originalUrl, '_blank', 'noopener,noreferrer')
+  }
+}
+
 // 下载条目绑定的文件：先 fetch 成 blob 再触发下载，确保 download 属性生效（跨域时浏览器会忽略 download 属性）
 async function downloadFile(entry) {
-  const url = entry.fileUrl || entry.filePath || ''
-  if (!url) return
+  const originalUrl = entry.fileUrl || entry.filePath || ''
+  if (!originalUrl) return
+  let url = originalUrl
 
   // 确保文件名带后缀：优先用 fileName（已带后缀），否则用 name + fileType 拼接
   let fileName = entry.fileName || entry.title || entry.name || 'download'
@@ -394,7 +431,8 @@ async function downloadFile(entry) {
   }
 
   try {
-    // 第一步：fetch 下载为 blob（跨域请求）
+    // 第一步：按需换取 signed URL，再 fetch 下载为 blob（跨域请求）
+    url = await resolveFileAccessUrl(entry, originalUrl)
     const resp = await fetch(url)
     if (!resp.ok) throw new Error(`下载失败：${resp.status}`)
     const blob = await resp.blob()
@@ -413,7 +451,7 @@ async function downloadFile(entry) {
   } catch (err) {
     console.error('[downloadFile]', err)
     // 降级方案：直接打开 URL
-    window.open(url, '_blank')
+    window.open(url, '_blank', 'noopener,noreferrer')
   }
 }
 
@@ -1737,14 +1775,13 @@ function ArticleEditor({ article, stageNo, topicNo, onSave, onCancel, notify }) 
                     <FileIcon className="h-3.5 w-3.5 text-gray-400" />
                     <span className="min-w-0 flex-1 truncate">{att.file_name}</span>
                     {att.file_url && (
-                      <a
-                        href={att.file_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
+                      <button
+                        type="button"
+                        onClick={() => openFileInNewTab({ fileUrl: att.file_url, objectPath: att.object_path })}
                         className="text-blue-600 hover:underline"
                       >
                         预览
-                      </a>
+                      </button>
                     )}
                     <button
                       onClick={() => handleRemoveAtt(idx)}
@@ -2669,15 +2706,13 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
                 <FileIcon className="mt-0.5 h-4 w-4 shrink-0 text-gray-400" />
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-xs font-medium text-gray-800">{attachmentName}</div>
-                  <a
-                    href={attachmentUrl || '#'}
-                    target="_blank"
-                    rel="noreferrer"
+                  <button
+                    type="button"
+                    onClick={() => downloadFile({ fileUrl: attachmentUrl, attachmentPath, fileName: attachmentName })}
                     className="mt-1 inline-block text-[11px] text-blue-600 hover:underline"
-                    download
                   >
                     点击下载 ↓
-                  </a>
+                  </button>
                 </div>
                 {isEditing && (
                   <button
@@ -4453,14 +4488,13 @@ function P0ChecklistView({ onOverview, onNavigate, notify }) {
                                   </button>
                                 )}
                                 {item.fileUrl && item.type === 'resource' && (
-                                  <a
-                                    href={item.fileUrl}
-                                    target="_blank"
-                                    rel="noreferrer"
+                                  <button
+                                    type="button"
+                                    onClick={() => openFileInNewTab({ fileUrl: item.fileUrl })}
                                     className="shrink-0 text-xs font-medium text-blue-600 transition hover:text-blue-800"
                                   >
                                     打开文件 ↗
-                                  </a>
+                                  </button>
                                 )}
                                 <button
                                   onClick={() => handleUnassign(item.key)}
@@ -6517,9 +6551,11 @@ function AdminUsersView({ user, notify, onNavigate }) {
   const [submitting, setSubmitting] = useState(false)
   const [showForm, setShowForm] = useState(false)
   const [form, setForm] = useState({ email: '', name: '', password: '', role: 'user' })
-  // 正在重置密码的用户 ID（内联展开输入框，避免使用 window.prompt）
+  // 正在重置密码的用户（独立弹窗处理，避免内联密码框被浏览器当成登录表单自动填充到全局搜索框）
   const [pwdTarget, setPwdTarget] = useState(null)
   const [pwdValue, setPwdValue] = useState('')
+  const [pwdConfirm, setPwdConfirm] = useState('')
+  const [pwdErr, setPwdErr] = useState('')
 
   const load = async () => {
     setLoading(true)
@@ -6565,17 +6601,36 @@ function AdminUsersView({ user, notify, onNavigate }) {
     }
   }
 
-  const handleResetPassword = async (target) => {
+  const openPasswordDialog = (target) => {
+    setPwdTarget(target)
+    setPwdValue('')
+    setPwdConfirm('')
+    setPwdErr('')
+  }
+
+  const closePasswordDialog = () => {
     if (submitting) return
-    if (!pwdValue || pwdValue.length < 6) return notify?.('新密码至少需要 6 位')
+    setPwdTarget(null)
+    setPwdValue('')
+    setPwdConfirm('')
+    setPwdErr('')
+  }
+
+  const handleResetPassword = async () => {
+    if (submitting || !pwdTarget) return
+    if (!pwdValue) return setPwdErr('请输入新密码')
+    if (pwdValue.length < 6) return setPwdErr('新密码至少需要 6 位')
+    if (pwdConfirm !== pwdValue) return setPwdErr('两次输入的密码不一致')
+    setPwdErr('')
     setSubmitting(true)
     try {
-      await adminResetUserPassword(target.id, pwdValue)
-      notify?.(`已重置 ${target.email} 的密码`)
+      await adminResetUserPassword(pwdTarget.id, pwdValue)
+      notify?.(`已重置 ${pwdTarget.email} 的密码`)
       setPwdTarget(null)
       setPwdValue('')
+      setPwdConfirm('')
     } catch (e) {
-      notify?.(`重置失败：${e.message}`)
+      setPwdErr(`重置失败：${e.message}`)
     } finally {
       setSubmitting(false)
     }
@@ -6735,7 +6790,12 @@ function AdminUsersView({ user, notify, onNavigate }) {
                   <td className="px-4 py-3">
                     <div className="flex items-center justify-end gap-2">
                       <button
-                        onClick={() => { setPwdTarget(pwdTarget === u.id ? null : u.id); setPwdValue('') }}
+                        type="button"
+                        onClick={(e) => {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          openPasswordDialog(u)
+                        }}
                         className="rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
                       >
                         重置密码
@@ -6748,24 +6808,6 @@ function AdminUsersView({ user, notify, onNavigate }) {
                         {u.is_active ? '停用' : '启用'}
                       </button>
                     </div>
-                    {pwdTarget === u.id && (
-                      <div className="mt-2 flex items-center justify-end gap-2">
-                        <input
-                          type="password"
-                          value={pwdValue}
-                          onChange={(e) => setPwdValue(e.target.value)}
-                          placeholder="新密码（至少 6 位）"
-                          className="w-40 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs outline-none transition placeholder:text-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
-                        />
-                        <button
-                          onClick={() => handleResetPassword(u)}
-                          disabled={submitting}
-                          className="rounded-lg bg-blue-600 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          保存
-                        </button>
-                      </div>
-                    )}
                   </td>
                 </tr>
               ))}
@@ -6773,6 +6815,62 @@ function AdminUsersView({ user, notify, onNavigate }) {
           </table>
         )}
       </div>
+
+      {/* ===== 重置密码弹窗（独立弹窗，不写全局搜索框、不跳搜索结果页） ===== */}
+      {pwdTarget && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/30"
+          onClick={closePasswordDialog}
+        >
+          <div className="w-[420px] rounded-xl bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-base font-semibold text-gray-900">重置密码</h3>
+            <p className="mt-1 text-sm text-gray-500">为「{pwdTarget.email}」设置新密码。</p>
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="text-sm font-medium text-gray-700">新密码</label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={pwdValue}
+                  onChange={(e) => setPwdValue(e.target.value)}
+                  placeholder="至少 6 位"
+                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                />
+              </div>
+              <div>
+                <label className="text-sm font-medium text-gray-700">确认密码</label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={pwdConfirm}
+                  onChange={(e) => setPwdConfirm(e.target.value)}
+                  placeholder="再次输入新密码"
+                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                />
+              </div>
+            </div>
+            {pwdErr && <p className="mt-3 text-xs text-red-500">{pwdErr}</p>}
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={closePasswordDialog}
+                disabled={submitting}
+                className="rounded-lg border border-gray-200 px-3.5 py-2 text-sm text-gray-600 transition hover:bg-gray-50 disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleResetPassword}
+                disabled={submitting}
+                className="rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {submitting ? '重置中…' : '确认重置'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   )
 }
@@ -7264,24 +7362,28 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
           } else if (evt?.type === 'done') {
             // done：用最终 content 覆盖（后端可能强制拒答），并挂来源卡片
             clearTimeout(timer)
+            const finalContent = evt.content || streamedText
+            // 未找到时只显示该提示 + 命中的来源卡片，不追加其他回答
+            const finalResults = evt.sources || []
             if (aiMsgIndex < 0) {
               // 无 token（如直接拒答）：直接上屏
-              setMessages((prev) => [...prev, { role: 'ai', content: evt.content || '', results: evt.sources || [] }])
+              setMessages((prev) => [...prev, { role: 'ai', content: finalContent, results: finalResults }])
               setRobotState('answered')
             } else {
-              patchLastAiMessage({ content: evt.content || streamedText, results: evt.sources || [] })
+              patchLastAiMessage({ content: finalContent, results: finalResults })
             }
-            console.log('[AI RAG] done，总耗时ms:', Date.now() - t0, { 片段数: evt.sources?.length || 0, refused: evt.refused })
+            console.log('[AI RAG] done，总耗时ms:', Date.now() - t0, { 片段数: finalResults.length, refused: evt.refused })
             scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
             done = true
           } else if (evt?.type === 'fallback') {
             // 拒答/超时/后端错误：直接展示兜底文案
             clearTimeout(timer)
-            const fbContent = evt.content || '知识库中未找到相关信息'
+            const fbContent = evt.content || '知识库中未找到相关信息。'
+            const fbResults = evt.sources || []
             if (aiMsgIndex < 0) {
-              setMessages((prev) => [...prev, { role: 'ai', content: fbContent, results: evt.sources || [] }])
+              setMessages((prev) => [...prev, { role: 'ai', content: fbContent, results: fbResults }])
             } else {
-              patchLastAiMessage({ content: fbContent, results: evt.sources || [] })
+              patchLastAiMessage({ content: fbContent, results: fbResults })
             }
             setRobotState('answered')
             scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
@@ -7971,7 +8073,9 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
                   // 是否为纯目录列表（仅 dir 类型，无附件）：决定用紧凑行渲染 + 隐藏底部来源标签
                   const dirOnly = otherResults.length > 0 && otherResults.every((r) => r.type === 'dir') && resourceResults.length === 0
                   const isNoResult = m.content === EMPTY_RESULT_MSG
-                  const isAttachmentOnly = results.length > 0 && resourceResults.length === results.length
+                  // 仅「纯附件罗列」的快捷问题/降级列表才走附件推荐卡；RAG 真实回答即使来源全是附件，也要保留正文
+                  const isListOnlyText = /^为你找到/.test(String(m.content || '').trim())
+                  const isAttachmentOnly = results.length > 0 && resourceResults.length === results.length && isListOnlyText
 
                   // 1) 无结果兜底卡：浅蓝卡片 + 小知图标 + 两个可点击建议
                   if (isNoResult) {
@@ -8049,15 +8153,15 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
                         <div className="mt-1.5 space-y-1.5">
                           {(paragraphs.length ? paragraphs : ['']).map((p, k) => (
                             <p key={k} className={`whitespace-pre-wrap text-sm leading-relaxed text-gray-700 ${
-                              !expandedAnswers[i] && k > 2 ? 'hidden' : ''
+                              !expandedAnswers[i] && k > 5 ? 'hidden' : ''
                             }`}>{renderInlineMarkdown(p)}</p>
                           ))}
-                          {paragraphs.length > 3 && (
+                          {paragraphs.length > 6 && (
                             <button
                               onClick={() => setExpandedAnswers((prev) => ({ ...prev, [i]: !prev[i] }))}
                               className="mt-1 text-xs font-medium text-blue-600 hover:text-blue-700"
                             >
-                              {expandedAnswers[i] ? '收起' : `展开全文（${paragraphs.length - 3} 段）`}
+                              {expandedAnswers[i] ? '收起' : `展开全文（${paragraphs.length - 6} 段）`}
                             </button>
                           )}
                         </div>

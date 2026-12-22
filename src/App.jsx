@@ -8136,7 +8136,11 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
                   }
 
                   // 3) 普通回答卡：白色圆角气泡 + 顶部「小知回答」 + 正文分段 + 来源标签
-                  const paragraphs = String(m.content || '').split(/\n+/).map((s) => s.trim()).filter(Boolean)
+                  // RAG 拒答：后端返回内容里只要含拒答句，前端只展示这一句，丢弃任何延伸解释
+                  const isRagNoAnswer = String(m.content || '').includes('知识库中未找到相关信息')
+                  const paragraphs = isRagNoAnswer
+                    ? ['知识库中未找到相关信息。']
+                    : String(m.content || '').split(/\n+/).map((s) => s.trim()).filter(Boolean)
                   const sourceCounts = {}
                   results.forEach((r) => {
                     const label = SOURCE_LABELS[r.type]

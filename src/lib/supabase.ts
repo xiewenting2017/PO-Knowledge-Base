@@ -26,7 +26,10 @@ export function abortAllRequests() {
   activeRequests.clear()
 }
 
-function fetchWithTimeout(input, init = {}) {
+// 写操作超时：insert/update/upsert/delete 提交后不能像查询一样被 8s 超时误杀
+const WRITE_TIMEOUT_MS = 30000
+
+function fetchWithTimeout(input, init = {}, { timeoutMs = REQUEST_TIMEOUT_MS, skipGlobalAbort = false } = {}) {
   const controller = new AbortController()
   const upstream = init.signal
   const onUpstreamAbort = () => controller.abort()
@@ -34,8 +37,9 @@ function fetchWithTimeout(input, init = {}) {
     if (upstream.aborted) controller.abort()
     else upstream.addEventListener('abort', onUpstreamAbort, { once: true })
   }
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
-  activeRequests.add(controller)
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  // 写操作不登记进 activeRequests：切后台的 abortAllRequests() 不应该取消已提交的写入
+  if (!skipGlobalAbort) activeRequests.add(controller)
   return fetch(input, { ...init, signal: controller.signal }).finally(() => {
     clearTimeout(timer)
     activeRequests.delete(controller)
@@ -43,14 +47,14 @@ function fetchWithTimeout(input, init = {}) {
   })
 }
 
-async function apiJson(url, { method = 'GET', body, token } = {}) {
+async function apiJson(url, { method = 'GET', body, token, timeoutMs, skipGlobalAbort = false } = {}) {
   const headers = { 'Content-Type': 'application/json' }
   if (token) headers.Authorization = `Bearer ${token}`
   const resp = await fetchWithTimeout(url, {
     method,
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
-  })
+  }, { timeoutMs, skipGlobalAbort })
   let data = null
   try { data = await resp.json() } catch {}
   if (!resp.ok) {
@@ -97,6 +101,14 @@ function friendlyError(err, fallback = '操作失败') {
     return '本地服务请求失败：请确认已启动后端 npm run server（http://localhost:8787）'
   }
   return `${fallback}：${msg || '未知错误'}`
+}
+
+// 页面跳转 / HMR 热更新 / 切后台会主动中止在途请求（AbortError 或 net::ERR_ABORTED），
+// 属于正常现象：识别出来后可跳过「接口错误」级别的日志，避免控制台被误导性 TypeError 刷屏。
+export function isAbortedRequestError(err) {
+  if (!err) return false
+  const msg = String(err?.message || err?.error_description || '')
+  return err?.name === 'AbortError' || /failed to fetch|networkerror|network error|aborted|abort/i.test(msg)
 }
 
 // ============ 极简本地「查询构造器」 ============
@@ -189,24 +201,24 @@ class LocalQuery {
       }
 
       if (this.mode === 'insert') {
-        const res = await apiJson(`/api/db/${this.table}/insert`, { method: 'POST', body: { rows: this.payload }, token })
+        const res = await apiJson(`/api/db/${this.table}/insert`, { method: 'POST', body: { rows: this.payload }, token, skipGlobalAbort: true, timeoutMs: WRITE_TIMEOUT_MS })
         return this._wrapMutation(res.rows || [])
       }
       if (this.mode === 'update') {
         const res = await apiJson(`/api/db/${this.table}/update`, {
-          method: 'POST', body: { values: this.payload, filters: this.filters, or: this.orExpr }, token,
+          method: 'POST', body: { values: this.payload, filters: this.filters, or: this.orExpr }, token, skipGlobalAbort: true, timeoutMs: WRITE_TIMEOUT_MS,
         })
         return this._wrapMutation(res.rows || [])
       }
       if (this.mode === 'upsert') {
         const res = await apiJson(`/api/db/${this.table}/upsert`, {
-          method: 'POST', body: { rows: this.payload, onConflict: this.onConflict }, token,
+          method: 'POST', body: { rows: this.payload, onConflict: this.onConflict }, token, skipGlobalAbort: true, timeoutMs: WRITE_TIMEOUT_MS,
         })
         return this._wrapMutation(res.rows || [])
       }
       if (this.mode === 'delete') {
         const res = await apiJson(`/api/db/${this.table}/delete`, {
-          method: 'POST', body: { filters: this.filters, or: this.orExpr }, token,
+          method: 'POST', body: { filters: this.filters, or: this.orExpr }, token, skipGlobalAbort: true, timeoutMs: WRITE_TIMEOUT_MS,
         })
         return this._wrapMutation(res.rows || [])
       }
@@ -598,6 +610,8 @@ export async function fetchTreeNodes(platform = currentPlatform, workspaceId = n
     .eq('user_id', uid).eq('platform', platform).eq('is_deleted', false)
     .order('sort_order', { ascending: true }).order('created_at', { ascending: true })
   if (error) {
+    // 页面重载 / HMR 热更新 / 切后台导致的中断属正常现象，不打印成接口错误
+    if (isAbortedRequestError(error)) return []
     console.error('[fetchTreeNodes]', error)
     return []
   }
@@ -826,9 +840,10 @@ export async function fetchDeletedStageResources() {
 export async function insertStageResource(payload) {
   const uid = await getCurrentUserId()
   if (!uid) throw new Error('登录已过期，请重新登录')
+  const platform = payload.platform || currentPlatform
   const searchText = payload.searchText != null ? String(payload.searchText) : null
   console.log('[insertStageResource] 写入 kb_stage_resources:', {
-    platform: currentPlatform,
+    platform,
     user_id: uid,
     name: payload.name,
     file_name: payload.fileName,
@@ -837,7 +852,7 @@ export async function insertStageResource(payload) {
     search_text_长度: searchText ? searchText.length : 0,
   })
   const { data, error } = await local.from('kb_stage_resources').insert({
-    platform: currentPlatform,
+    platform,
     user_id: uid,
     stage_no: payload.nodeId,
     name: payload.name,
@@ -851,6 +866,33 @@ export async function insertStageResource(payload) {
     tags: payload.tags || null,
   }).select().single()
   if (error) throw new Error(friendlyError(error, '上传资源失败'))
+  return data
+}
+
+// 更新已入库资源：只改正文 / 名称 / 分类 / 目录 / P0 标记，不动文件本身
+export async function updateStageResource(id: string, payload: {
+  name?: string
+  category?: string
+  nodeId?: string
+  searchText?: string | null
+  tags?: string | null
+}) {
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
+  const update: Record<string, unknown> = {}
+  if (payload.name != null) update.name = payload.name
+  if (payload.category != null) update.category = payload.category
+  if (payload.nodeId != null) update.stage_no = payload.nodeId
+  if (payload.searchText !== undefined) update.search_text = payload.searchText == null ? null : String(payload.searchText)
+  if (payload.tags !== undefined) update.tags = payload.tags || null
+  const { data, error } = await local
+    .from('kb_stage_resources')
+    .update(update)
+    .eq('id', id)
+    .eq('user_id', uid)
+    .select()
+    .single()
+  if (error) throw new Error(friendlyError(error, '更新资源失败'))
   return data
 }
 
@@ -1440,7 +1482,7 @@ export async function fetchWorkspaces() {
   let { data, error } = await run()
   // 页面跳转 / HMR 热更新 / 切后台会主动中断在途请求（AbortError 或 net::ERR_ABORTED），
   // 属瞬时可恢复失败：静默重试一次尽量拿回数据，再失败才按「加载失败」兜底。
-  if (error && (error?.name === 'AbortError' || /failed to fetch|networkerror/i.test(error?.message || ''))) {
+  if (error && isAbortedRequestError(error)) {
     await new Promise((resolve) => setTimeout(resolve, 120))
     const retry = await run()
     data = retry.data
@@ -1449,7 +1491,7 @@ export async function fetchWorkspaces() {
   if (error) {
     if (isColumnNotExistError(error)) return []
     // 重试后仍被中断：不再打印误导性的“Failed to fetch”，但继续抛错，让上层按“加载失败”兜底并保留缓存工作空间。
-    if (error?.name === 'AbortError' || /failed to fetch|networkerror/i.test(error?.message || '')) {
+    if (isAbortedRequestError(error)) {
       throw new Error('请求已中断，稍后自动重试')
     }
     console.error('[fetchWorkspaces]', error)
@@ -1594,7 +1636,7 @@ export async function fetchP0Articles() {
   const uid = await getCurrentUserId()
   if (!uid) return []
   const { data, error } = await local.from('kb_articles')
-    .select('id, title, topic_id, tags, updated_at')
+    .select('id, title, topic_id, tags, updated_at, attachment_url, attachment_name')
     .eq('user_id', uid).eq('platform', currentPlatform).eq('tags', 'P0')
     .or('is_deleted.is.null,is_deleted.eq.false')
   if (error) {
@@ -1631,6 +1673,8 @@ export async function fetchP0Articles() {
       topicId: a.topic_id,
       view: topic?.stage_id && a.topic_id ? `article:${topic.stage_id}:${a.topic_id}:custom:${a.id}` : null,
       updatedAt: a.updated_at,
+      fileName: a.attachment_name || null,
+      fileUrl: a.attachment_url || null,
     }
   })
 }
@@ -1665,9 +1709,63 @@ export async function fetchP0StageResources() {
     category: r.category || nodeMap[r.stage_no] || '未分类',
     stageId: r.stage_no,
     fileUrl: r.file_url,
+    fileName: r.file_name || null,
     fileType: r.file_type,
     updatedAt: r.created_at,
   }))
+}
+
+// ============ P0 自动汇入统一列表（文章 + 资源，同源合并） ============
+// 类型按真实文件来源判定：图片 / 表格 / 附件 / 文章
+const P0_IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'heic', 'avif']
+const P0_SHEET_EXTS = ['xlsx', 'xls', 'csv']
+
+function p0FileBase(filePath) {
+  const clean = String(filePath || '').split('?')[0]
+  return clean.split('/').pop() || ''
+}
+
+function p0FileExt(fileName) {
+  const base = p0FileBase(fileName)
+  const i = base.lastIndexOf('.')
+  return i >= 0 ? base.slice(i + 1).toLowerCase() : ''
+}
+
+export function p0KindOf(fileName, fileUrl) {
+  const ext = p0FileExt(fileName) || p0FileExt(fileUrl)
+  if (P0_IMAGE_EXTS.includes(ext)) return 'image'
+  if (P0_SHEET_EXTS.includes(ext)) return 'sheet'
+  if (ext) return 'attachment'
+  return fileUrl ? 'attachment' : 'article'
+}
+
+// 图片识别入库且选了专题时，会同时写一条资源（图片）和一篇专题笔记（文章），
+// 两者附件地址相同，这里按附件文件名合并成一条，避免同一份内容在 P0 清单里出现两次。
+export async function fetchP0Items() {
+  const [articles, resources] = await Promise.all([fetchP0Articles(), fetchP0StageResources()])
+  const items = articles.map((a) => ({
+    ...a,
+    key: `auto:${a.id}`,
+    aliasKeys: [],
+    kind: p0KindOf(a.fileName, a.fileUrl),
+  }))
+  resources.forEach((r) => {
+    const twin = items.find(
+      (it) => it.fileUrl && r.fileUrl && p0FileBase(it.fileUrl) === p0FileBase(r.fileUrl),
+    )
+    if (twin) {
+      twin.aliasKeys.push(`auto:${r.id}`)
+      if (!twin.fileName) twin.fileName = r.fileName || null
+      return
+    }
+    items.push({
+      ...r,
+      key: `auto:${r.id}`,
+      aliasKeys: [],
+      kind: p0KindOf(r.fileName, r.fileUrl),
+    })
+  })
+  return items
 }
 
 export async function fetchUserPreference() {

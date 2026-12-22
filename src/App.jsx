@@ -65,6 +65,7 @@ import {
   fetchStageResources,
   fetchAllStageResources,
   insertStageResource,
+  updateStageResource,
   extractResourceText,
   softDeleteStageResource,
   restoreStageResource,
@@ -111,13 +112,22 @@ import {
   saveActiveWorkspace,
   abortAllRequests,
   runQueuedStorageCleanup,
-  fetchP0Articles,
-  fetchP0StageResources,
+  fetchP0Items,
+  isAbortedRequestError,
 } from './lib/supabase'
 import { PLATFORMS, PLATFORM_STATS, platformMeta } from './lib/platformData'
 import { useTreeStore } from './store/treeStore'
 import { useConfirm } from './store/confirmStore'
 import { loadUserPreferences, saveUserPreferences } from './lib/userPreferences'
+import {
+  HISTORY_LIMIT,
+  readChatHistory,
+  writeChatHistory,
+  makeThumbnail,
+  serializeMessages,
+  hydrateMessages,
+  buildSavedSummary,
+} from './lib/aiChatHistory'
 import {
   loadP0Checklist,
   saveP0Checklist,
@@ -129,7 +139,6 @@ import {
   renameGroup,
   deleteGroup,
   assignItem,
-  unassignItem,
 } from './lib/p0Checklist'
 
 // ============ 多端知识库平台全局状态（B端 / C端 / 小程序端） ============
@@ -476,9 +485,11 @@ function previewKind(fileName, fileType) {
 // 用 createPortal 挂到 body，避免被带 transform（hover 上浮）的卡片祖先改变 fixed 定位基准。
 function FilePreviewModal({ resource, onClose }) {
   const name = resource?.name || resource?.title || resource?.fileName || '文件'
-  const kind = previewKind(resource?.fileName || '', resource?.fileType || '')
+  // 临时图片（尚未入库）直接用本地 data URL 预览，不请求 /api/files/:id
+  const directPreviewUrl = resource?.previewUrl || ''
+  const kind = directPreviewUrl ? 'image' : previewKind(resource?.fileName || '', resource?.fileType || '')
   // <img>/<iframe> 无法携带请求头，token 走查询参数
-  const src = `/api/files/${resource?.id}?token=${encodeURIComponent(getAuthToken())}`
+  const src = directPreviewUrl || `/api/files/${resource?.id}?token=${encodeURIComponent(getAuthToken())}`
 
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -494,7 +505,7 @@ function FilePreviewModal({ resource, onClose }) {
     setRows(null)
     setText('')
 
-    if (!resource?.id) {
+    if (!resource?.id && !directPreviewUrl) {
       setLoading(false)
       setError('缺少文件信息，无法预览')
       return () => {}
@@ -630,13 +641,15 @@ function FilePreviewModal({ resource, onClose }) {
             <div className="text-xs text-gray-400">在线预览 · 关闭后回到原页面</div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            <button
-              onClick={() => downloadFile(resource)}
-              className="flex items-center gap-1 rounded-lg border border-gray-200 px-3 py-1.5 text-sm font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
-            >
-              <DownloadIcon className="h-4 w-4" />
-              下载
-            </button>
+            {resource?.id && (
+              <button
+                onClick={() => downloadFile(resource)}
+                className="flex items-center gap-1 rounded-lg border border-gray-200 px-3 py-1.5 text-sm font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
+              >
+                <DownloadIcon className="h-4 w-4" />
+                下载
+              </button>
+            )}
             <button
               onClick={onClose}
               className="rounded-lg border border-gray-200 px-3 py-1.5 text-sm font-medium text-gray-600 transition hover:bg-gray-50"
@@ -1912,6 +1925,8 @@ function TopicView({
   // 合并：Supabase 真实正文排前面，mock 排后面
   const customArticles = articles.map((a) => ({
     ...a,
+    // kb_articles 没有 subtitle 字段，编辑时用 summary 回填，避免保存时把摘要清空
+    subtitle: a.subtitle || a.summary || '',
     category: '正文',
     group: `${stage.title} / ${topic.title}`,
     view: `article:${stageNo}:${topicNo}:custom:${a.id}`,
@@ -1931,13 +1946,21 @@ function TopicView({
   }
   const handleSave = async (data) => {
     try {
+      // 专题页列表读的是 kb_articles，写入也必须落到 kb_articles（旧 articles 表没有 user_id）
+      const firstAtt = (data.attachments || [])[0]
+      const kbPayload = {
+        title: data.title,
+        summary: data.subtitle || '',
+        content: data.content,
+        wordCount: htmlToPlainText(data.content || '').length,
+      }
+      if (firstAtt) {
+        kbPayload.attachmentPath = firstAtt.object_path || null
+        kbPayload.attachmentUrl = firstAtt.file_url || null
+        kbPayload.attachmentName = firstAtt.file_name || null
+      }
       if (editingArticle) {
-        const updated = await updateArticle(editingArticle.rawId, {
-          title: data.title,
-          subtitle: data.subtitle,
-          content: data.content,
-          image_url: data.imageUrl,
-        })
+        await updateKbArticle(editingArticle.rawId, kbPayload)
         // 处理新增/移除的附件
         const existingAtts = editingArticle.attachments || []
         const keptIds = new Set(data.attachments.map((a) => a.id).filter(Boolean))
@@ -1961,14 +1984,9 @@ function TopicView({
         }
         notify?.(`已更新正文：${data.title}`)
       } else {
-        const created = await insertArticle({
-          title: data.title,
-          subtitle: data.subtitle,
-          content: data.content,
-          image_url: data.imageUrl,
-          stage_no: stageNo,
-          topic_no: topicNo,
-        })
+        const topicId = topicMeta?.id || (isNodeMode ? topicNo : '')
+        if (!topicId) throw new Error('当前专题尚未同步到数据库，请先在知识库中创建该专题')
+        const created = await insertKbArticle({ ...kbPayload, topicId })
         // 为新增的附件落库
         for (const att of data.attachments) {
           if (!att.id) {
@@ -1992,7 +2010,14 @@ function TopicView({
   }
   const handleDelete = async (article) => {
     try {
-      await deleteArticle(article.rawId)
+      // 专题页列表读的是 kb_articles，删除也必须走 kb_articles（旧 articles 表没有 user_id，会报错）
+      const detail = await fetchKbArticleById(article.rawId).catch(() => null)
+      await deleteKbArticle(article.rawId)
+      if (detail?.attachment_path) {
+        try { await removeFile(detail.attachment_path) } catch (fileErr) {
+          console.warn('[专题] 正文已删除，但附件清理失败:', fileErr)
+        }
+      }
       notify?.(`已删除正文：${article.title}`)
       reload()
     } catch (err) {
@@ -2924,7 +2949,7 @@ const NODE_TOPICS_MOCK = [
   { id: 't4', title: '北极星指标体系', count: 2, status: '待补充' },
 ]
 
-function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUploaded, onResourceDeleted, onResourceCategoriesChanged, onTopicsChanged, onNodeMetaLoaded }) {
+function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUploaded, onResourceDeleted, onResourceCategoriesChanged, onTopicsChanged, onNodeMetaLoaded, refreshSignal }) {
   const { currentPlatform, currentWorkspace } = usePlatform()
   const confirm = useConfirm()
   // 从 fetchTreeNodes 中找到当前节点，提取 title / no / desc
@@ -3261,7 +3286,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
     return () => {
       cancelled = true
     }
-  }, [nodeId])
+  }, [nodeId, refreshSignal])
 
   // 点击专题目录卡片 → 跳转到专题详情页（TopicView）
   const handleTopicClick = (topic) => {
@@ -3987,7 +4012,25 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
 }
 
 // ============ P0 必查自查清单（混合视图：自动汇入 + 模块归类 + 自定义项） ============
-function P0ChecklistView({ onOverview, onNavigate, notify }) {
+// 来源类型标签：按真实文件来源显示 文章 / 图片 / 表格 / 附件
+const P0_KIND_META = {
+  article: { label: '文章', className: 'bg-blue-50 text-blue-600' },
+  image: { label: '图片', className: 'bg-purple-50 text-purple-600' },
+  sheet: { label: '表格', className: 'bg-emerald-50 text-emerald-600' },
+  attachment: { label: '附件', className: 'bg-amber-50 text-amber-600' },
+}
+
+function P0KindBadge({ kind, className = '' }) {
+  const meta = P0_KIND_META[kind]
+  if (!meta) return null
+  return (
+    <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${meta.className} ${className}`}>
+      {meta.label}
+    </span>
+  )
+}
+
+function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
   const { currentPlatform } = usePlatform()
   const [userId, setUserId] = useState(null)
   const [autoItems, setAutoItems] = useState([])
@@ -4014,20 +4057,20 @@ function P0ChecklistView({ onOverview, onNavigate, notify }) {
     getCurrentUserId().then((uid) => setUserId(uid)).catch(() => setUserId(null))
   }, [])
 
-  // 加载自动汇入区（tags='P0' 的文章 + 资源）
+  // 加载自动汇入区（tags='P0' 的文章 + 资源，已在数据层按同源附件合并）
   useEffect(() => {
     if (!userId) return
     let cancelled = false
     setAutoLoading(true)
-    Promise.all([fetchP0Articles(), fetchP0StageResources()])
-      .then(([arts, res]) => {
+    fetchP0Items()
+      .then((items) => {
         if (cancelled) return
-        setAutoItems([...arts, ...res])
+        setAutoItems(items)
       })
       .catch(() => { if (!cancelled) setAutoItems([]) })
       .finally(() => { if (!cancelled) setAutoLoading(false) })
     return () => { cancelled = true }
-  }, [userId, currentPlatform])
+  }, [userId, currentPlatform, refreshSignal])
 
   // 加载自定义区（localStorage）
   useEffect(() => {
@@ -4105,11 +4148,15 @@ function P0ChecklistView({ onOverview, onNavigate, notify }) {
     notify?.('已归入模块')
   }
 
-  // 取消归类（自动项回到自动汇入区）
-  const handleUnassign = async (itemKey) => {
+  // 放回自动汇入（同源别名 key 一并取消归类，保证计数同步）
+  const handleUnassign = (item) => {
     if (!userId) return
-    setChecklist(unassignItem(userId, currentPlatform, itemKey))
-    notify?.('已取消归入')
+    const keys = [item.key, ...(item.aliasKeys || [])]
+    const data = loadP0Checklist(userId, currentPlatform)
+    keys.forEach((k) => { if (data.assignments[k]) delete data.assignments[k] })
+    saveP0Checklist(userId, currentPlatform, data)
+    setChecklist(data)
+    notify?.('已放回自动汇入')
   }
 
   // 新增/重命名模块
@@ -4150,31 +4197,48 @@ function P0ChecklistView({ onOverview, onNavigate, notify }) {
     notify?.('已删除模块')
   }
 
-  // ===== 派生数据 =====
-  // 自动项统一加 key
-  const autoWithKey = autoItems.map((a) => ({ ...a, key: `auto:${a.id}` }))
+  // ===== 统一数据源：自动项（已同源合并）+ 自定义项 =====
+  // 自动项由数据层统一返回 key / aliasKeys / kind
+  const autoWithKey = autoItems.map((a) => ({
+    ...a,
+    key: a.key || `auto:${a.id}`,
+    aliasKeys: a.aliasKeys || [],
+  }))
+  // 同源别名 key（图片识别入库产生的文章 + 资源）任一命中即视为已归入该模块
+  const assignedGroupOf = (item) => {
+    const keys = [item.key, ...(item.aliasKeys || [])]
+    for (const k of keys) {
+      if (checklist.assignments[k]) return checklist.assignments[k]
+    }
+    return null
+  }
   // 未归类的自动项（留在自动汇入区）
-  const unassignedAuto = autoWithKey.filter((a) => !checklist.assignments[a.key])
+  const unassignedAuto = autoWithKey.filter((a) => !assignedGroupOf(a))
   // 已归类的自动项（按模块分组）
   const assignedAutoByGroup = {}
-  Object.keys(checklist.assignments).forEach((key) => {
-    const gk = checklist.assignments[key]
-    const item = autoWithKey.find((a) => a.key === key)
-    if (item) {
-      if (!assignedAutoByGroup[gk]) assignedAutoByGroup[gk] = []
-      assignedAutoByGroup[gk].push(item)
-    }
+  autoWithKey.forEach((item) => {
+    const gk = assignedGroupOf(item)
+    if (!gk) return
+    if (!assignedAutoByGroup[gk]) assignedAutoByGroup[gk] = []
+    assignedAutoByGroup[gk].push(item)
   })
+  // 自定义检查项统一成同一形状
+  const customItems = checklist.customItems.map((c) => ({
+    ...c,
+    key: `custom:${c.id}`,
+    kind: 'custom',
+    desc: c.desc || '',
+  }))
 
-  // ===== 计算进度（总数 = 所有自动项 + 所有自定义项，无论是否归类） =====
-  const autoKeys = autoWithKey.map((a) => a.key)
-  const customKeys = checklist.customItems.map((c) => `custom:${c.id}`)
-  const allKeys = [...autoKeys, ...customKeys]
-  const totalCount = allKeys.length
-  const checkedCount = allKeys.filter((k) => checklist.checked[k]).length
+  // ===== 计算进度（顶部统计 / 筛选 tab / 模块计数 / 自动汇入 全部基于这一份列表） =====
+  const allItems = [...autoWithKey, ...customItems]
+  const totalCount = allItems.length
+  const checkedCount = allItems.filter((i) => checklist.checked[i.key]).length
   const progress = totalCount > 0 ? Math.round((checkedCount / totalCount) * 100) : 0
+  const pendingCount = totalCount - checkedCount
+  const doneCount = checkedCount
 
-  // ===== 筛选 + 搜索 =====
+  // ===== 筛选 + 搜索（同时作用于模块项与自动汇入项，不影响顶部计数） =====
   const kw = search.trim().toLowerCase()
   const matchFilter = (item) => {
     const isChecked = !!checklist.checked[item.key]
@@ -4189,27 +4253,19 @@ function P0ChecklistView({ onOverview, onNavigate, notify }) {
 
   const filteredUnassignedAuto = unassignedAuto.filter(matchFilter).filter(matchSearch)
 
-  // 按模块构建渲染数据：归入的自动项 + 自定义项合并
+  // 按模块构建渲染数据：归入的自动项 + 自定义项合并（计数用全量，列表按筛选）
   const groupsRender = checklist.groups.map((g) => {
-    // 归入的自动项
-    const assignedItems = (assignedAutoByGroup[g.key] || [])
-      .filter(matchFilter)
-      .filter(matchSearch)
-    // 自定义项
-    const customList = checklist.customItems
+    const allAssigned = assignedAutoByGroup[g.key] || []
+    const allCustom = customItems
       .filter((c) => c.group === g.key)
       .sort((a, b) => (a.sort || 0) - (b.sort || 0))
-      .map((c) => ({ ...c, key: `custom:${c.id}`, desc: c.desc || '' }))
-      .filter(matchFilter)
-      .filter(matchSearch)
-    const allGroupItems = [...assignedItems, ...customList]
-    const groupChecked = allGroupItems.filter((i) => checklist.checked[i.key]).length
-    return { ...g, assignedItems, customList, allGroupItems, groupChecked }
+    const assignedItems = allAssigned.filter(matchFilter).filter(matchSearch)
+    const customList = allCustom.filter(matchFilter).filter(matchSearch)
+    const groupItems = [...assignedItems, ...customList]
+    const groupTotal = allAssigned.length + allCustom.length
+    const groupChecked = [...allAssigned, ...allCustom].filter((i) => checklist.checked[i.key]).length
+    return { ...g, assignedItems, customList, groupItems, groupTotal, groupChecked }
   })
-
-  // 待自查 / 已自查计数
-  const pendingCount = allKeys.length - checkedCount
-  const doneCount = checkedCount
 
   // 模块折叠切换
   const toggleCollapse = (groupKey) => {
@@ -4386,7 +4442,7 @@ function P0ChecklistView({ onOverview, onNavigate, notify }) {
                       {group.desc && <p className="mt-0.5 text-xs text-gray-400">{group.desc}</p>}
                     </div>
                     <span className="shrink-0 rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-medium text-blue-600 tabular-nums">
-                      {group.groupChecked} / {group.allGroupItems.length}
+                      {group.groupChecked} / {group.groupTotal}
                     </span>
                     <button
                       onClick={(e) => {
@@ -4439,7 +4495,7 @@ function P0ChecklistView({ onOverview, onNavigate, notify }) {
                   {/* 模块内容（折叠时隐藏） */}
                   {!isCollapsed && (
                     <div className="border-t border-gray-100 px-3 py-2">
-                      {group.allGroupItems.length === 0 ? (
+                      {group.groupTotal === 0 ? (
                         <div className="flex items-center justify-between px-3 py-4">
                           <p className="text-xs text-gray-400">此模块还没有检查项。</p>
                           <button
@@ -4452,6 +4508,8 @@ function P0ChecklistView({ onOverview, onNavigate, notify }) {
                             + 添加第一项
                           </button>
                         </div>
+                      ) : group.groupItems.length === 0 ? (
+                        <p className="px-3 py-4 text-xs text-gray-400">当前筛选下没有匹配的检查项。</p>
                       ) : (
                         <div className="divide-y divide-gray-50">
                           {/* 归入的自动项 */}
@@ -4470,16 +4528,14 @@ function P0ChecklistView({ onOverview, onNavigate, notify }) {
                                     <span className={`text-sm font-medium ${isChecked ? 'text-gray-400 line-through' : 'text-gray-800'}`}>
                                       {item.title}
                                     </span>
-                                    <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-600">
-                                      {item.type === 'article' ? '文章' : '资源'}
-                                    </span>
+                                    <P0KindBadge kind={item.kind} />
                                   </div>
                                   <p className="mt-0.5 truncate text-xs text-gray-400">{item.category || '未分类'}</p>
                                 </div>
                                 {isChecked && (
                                   <span className="shrink-0 rounded bg-green-50 px-2 py-0.5 text-xs text-green-600">✓ 已自查</span>
                                 )}
-                                {item.view && item.type === 'article' && (
+                                {item.view && (
                                   <button
                                     onClick={() => onNavigate(item.view)}
                                     className="shrink-0 text-xs font-medium text-blue-600 transition hover:text-blue-800"
@@ -4487,7 +4543,7 @@ function P0ChecklistView({ onOverview, onNavigate, notify }) {
                                     查看原文 ↗
                                   </button>
                                 )}
-                                {item.fileUrl && item.type === 'resource' && (
+                                {item.fileUrl && (
                                   <button
                                     type="button"
                                     onClick={() => openFileInNewTab({ fileUrl: item.fileUrl })}
@@ -4497,7 +4553,7 @@ function P0ChecklistView({ onOverview, onNavigate, notify }) {
                                   </button>
                                 )}
                                 <button
-                                  onClick={() => handleUnassign(item.key)}
+                                  onClick={() => handleUnassign(item)}
                                   className="shrink-0 rounded-lg border border-gray-200 px-2 py-1 text-xs text-gray-500 transition hover:border-gray-300 hover:bg-gray-50 hover:text-gray-700"
                                   title="放回自动汇入"
                                 >
@@ -4587,7 +4643,7 @@ function P0ChecklistView({ onOverview, onNavigate, notify }) {
                 <span className="text-sm font-semibold text-gray-900">自动汇入</span>
               </div>
               <span className="rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-medium text-blue-600 tabular-nums">
-                {filteredUnassignedAuto.length} 项待归类
+                {unassignedAuto.length} 项待归类
               </span>
             </div>
             <p className="mt-3 text-xs leading-relaxed text-gray-500">
@@ -4599,7 +4655,9 @@ function P0ChecklistView({ onOverview, onNavigate, notify }) {
               ) : filteredUnassignedAuto.length === 0 ? (
                 <div className="flex items-center gap-2 rounded-lg border border-dashed border-blue-200 bg-blue-50/30 px-3 py-3">
                   <CheckCircleIcon className="h-4 w-4 shrink-0 text-blue-400" />
-                  <span className="text-xs text-gray-500">所有 P0 条目已归入模块</span>
+                  <span className="text-xs text-gray-500">
+                    {unassignedAuto.length === 0 ? '所有 P0 条目已归入模块' : '当前筛选下没有匹配的条目'}
+                  </span>
                 </div>
               ) : (
                 filteredUnassignedAuto.map((item) => {
@@ -4616,10 +4674,11 @@ function P0ChecklistView({ onOverview, onNavigate, notify }) {
                         <span className={`min-w-0 flex-1 truncate text-xs font-medium ${isChecked ? 'text-gray-400 line-through' : 'text-gray-700'}`}>
                           {item.title}
                         </span>
+                        <P0KindBadge kind={item.kind} />
                       </div>
                       <p className="mt-1 truncate text-[10px] text-gray-400">{item.category || '未分类'}</p>
                       <div className="mt-2 flex items-center gap-2">
-                        {item.view && item.type === 'article' && (
+                        {item.view && (
                           <button
                             onClick={() => onNavigate(item.view)}
                             className="rounded border border-blue-100 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 transition hover:bg-blue-50"
@@ -4655,18 +4714,18 @@ function P0ChecklistView({ onOverview, onNavigate, notify }) {
                                   className="flex w-full items-center justify-between px-3 py-2 text-left text-xs text-gray-700 transition hover:bg-blue-50 hover:text-blue-600"
                                 >
                                   <span className="truncate">{g.title}</span>
-                                  {checklist.assignments[item.key] === g.key && (
+                                  {assignedGroupOf(item) === g.key && (
                                     <span className="shrink-0 text-blue-600">✓</span>
                                   )}
                                 </button>
                               ))}
                               {/* 已归入某模块时，显示「放回自动汇入」选项 */}
-                              {checklist.assignments[item.key] && (
+                              {assignedGroupOf(item) && (
                                 <>
                                   <div className="border-t border-gray-100" />
                                   <button
                                     onClick={() => {
-                                      handleUnassign(item.key)
+                                      handleUnassign(item)
                                       setAssignMenuOpen(null)
                                     }}
                                     className="flex w-full items-center justify-between px-3 py-2 text-left text-xs text-gray-500 transition hover:bg-gray-50 hover:text-gray-700"
@@ -6987,7 +7046,389 @@ function XiaozhiSpark({ className = 'h-3.5 w-3.5' }) {
   )
 }
 
-function AIChatWidget({ onNavigate, activeView, userId }) {
+// ============ AI 助手子组件（从 AIChatWidget 拆出，保持在同文件内复用现有导入） ============
+
+// Tab 胶囊切换：[知识问答] [图片识别]（固定在输入框上方左侧，选中蓝底蓝边、未选白底灰边）
+function AIChatTabs({ activeTab, onChange }) {
+  const tabs = [
+    {
+      key: 'qa',
+      label: '知识问答',
+      icon: <XiaozhiSpark className="h-3.5 w-3.5 shrink-0" />,
+    },
+    {
+      key: 'image',
+      label: '图片识别',
+      icon: (
+        <svg className="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="3" width="18" height="18" rx="2.5" ry="2.5" />
+          <circle cx="8.5" cy="8.5" r="1.5" />
+          <polyline points="21 15 16 10 5 21" />
+        </svg>
+      ),
+    },
+  ]
+  return (
+    <div className="flex items-center gap-2">
+      {tabs.map((t) => {
+        const active = activeTab === t.key
+        return (
+          <button
+            key={t.key}
+            type="button"
+            onClick={() => onChange(t.key)}
+            className={`flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition ${
+              active
+                ? 'border-blue-400 bg-blue-50 font-medium text-blue-600'
+                : 'border-gray-200 bg-white text-gray-500 hover:border-gray-300 hover:text-gray-600'
+            }`}
+          >
+            {t.icon}
+            {t.label}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+// 知识问答初始态：欢迎语 + 三个建议问题
+function QaWelcomePanel({ questions, onAsk, disabled }) {
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="rounded-2xl border border-blue-100 bg-[#eef4ff] p-4">
+        <div className="flex items-center gap-1.5">
+          <XiaozhiSpark className="h-4 w-4" />
+          <span className="text-xs font-medium text-blue-600">知识库向导</span>
+        </div>
+        <h2 className="mt-3 text-xl font-bold text-gray-900">你好，我是小知</h2>
+        <p className="mt-1.5 text-sm leading-relaxed text-gray-500">
+          不知道从哪开始？我可以帮你查看知识库目录，或找到下一步操作。
+        </p>
+      </div>
+
+      {questions.map((q) => (
+        <button
+          key={q.key}
+          onClick={(e) => onAsk(q.key, q.text, e)}
+          disabled={disabled}
+          className="group flex w-full items-center gap-3 rounded-xl border border-gray-100 bg-white px-3.5 py-3 text-left shadow-sm transition hover:border-blue-200 hover:shadow disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {q.icon}
+          <span className="min-w-0 flex-1 truncate text-sm font-medium text-gray-700">{q.text}</span>
+          <ArrowRightIcon className="h-4 w-4 shrink-0 text-gray-300 transition group-hover:text-blue-500" />
+        </button>
+      ))}
+    </div>
+  )
+}
+
+// 图片识别初始态：居中的上传卡片（点击 / 拖拽 / 粘贴）
+function ImageTabWelcome({ onPick, disabled, hint }) {
+  return (
+    <div className="flex h-full flex-col items-center justify-center gap-3">
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => { if (!disabled) onPick() }}
+        onKeyDown={(e) => { if (!disabled && (e.key === 'Enter' || e.key === ' ')) onPick() }}
+        className={`w-full rounded-2xl border border-dashed bg-white px-5 py-8 text-center transition ${
+          disabled
+            ? 'cursor-not-allowed border-gray-200 opacity-60'
+            : 'cursor-pointer border-blue-300 hover:border-blue-400 hover:bg-blue-50/30'
+        }`}
+      >
+        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[#eef4ff] text-blue-500">
+          <svg className="h-6 w-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2.5" ry="2.5" />
+            <circle cx="8.5" cy="8.5" r="1.5" />
+            <polyline points="21 15 16 10 5 21" />
+          </svg>
+        </div>
+        <div className="mt-3 text-sm font-semibold text-gray-800">上传一张图片，开始识别</div>
+        <div className="mt-1 text-xs text-gray-400">点击上传或拖拽至此 · JPG、PNG、WebP，最大 10 MB</div>
+        <button
+          type="button"
+          onClick={(e) => { e.stopPropagation(); if (!disabled) onPick() }}
+          disabled={disabled}
+          className="mt-3 rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          选择图片
+        </button>
+      </div>
+      {!!hint && <p className="text-xs text-red-500">{hint}</p>}
+    </div>
+  )
+}
+
+// 分析态占位：知识问答「检索中」/ 图片追问「思考中」
+function AiTypingPlaceholder({ text }) {
+  return (
+    <div className="flex justify-start">
+      <div className="flex items-center gap-2 rounded-2xl rounded-bl-sm border border-gray-100 bg-white px-3.5 py-3 text-sm text-gray-500 shadow-sm">
+        <span className="flex items-center gap-1">
+          <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-gray-400" />
+          <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-gray-400" style={{ animationDelay: '0.15s' }} />
+          <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-gray-400" style={{ animationDelay: '0.3s' }} />
+        </span>
+        {text}
+      </div>
+    </div>
+  )
+}
+
+// 图片识别的推荐追问（前端固定候选，不依赖后端）
+const IMAGE_FOLLOW_UPS = ['图里的关键结论有哪些？', '帮我整理成可执行的步骤', '这页信息有哪些风险点？']
+
+// ===== 存入知识库：可保存片段 =====
+// 默认：图片 + 概览 + 核心分析 + 最新问答；完整识别全文默认不勾
+const DEFAULT_SAVE_SEGMENTS = { image: true, overview: true, analysis: true, latest: true, full: false }
+const SAVE_SEGMENT_ITEMS = [
+  { key: 'image', label: '图片原图', hint: '识别所用的原始图片，必存' },
+  { key: 'overview', label: 'AI 图片概览', hint: '一句话主题' },
+  { key: 'analysis', label: '核心分析（要点 / 痛点 / 优化机会）', hint: '概览中的分点结论' },
+  { key: 'latest', label: '最新问答内容', hint: '在这张图之后的最新一轮追问与回答' },
+  { key: 'full', label: '完整识别全文', hint: 'VLM 逐区域长描述，默认不写入' },
+]
+
+// 把 VLM 精简概览拆成「主题句 + 分析要点」两部分
+function splitImageSummary(summary) {
+  const lines = String(summary || '').split(/\n+/).map((s) => s.trim()).filter(Boolean)
+  if (lines.length === 0) return { theme: '', analysis: '' }
+  if (lines.length === 1) {
+    // 单段概览：取首句为主题，其余作为分析（没有则留空）
+    const one = lines[0]
+    const idx = one.search(/[。！？!?]/)
+    if (idx >= 0 && idx < one.length - 1) {
+      return { theme: one.slice(0, idx + 1), analysis: one.slice(idx + 1).trim() }
+    }
+    return { theme: one, analysis: '' }
+  }
+  return { theme: lines[0], analysis: lines.slice(1).join('\n') }
+}
+
+// 按勾选的片段拼 search_text（未勾选内容不写库）
+function buildImageSearchText(segments, parts) {
+  const blocks = []
+  if (segments.overview && parts.theme) blocks.push(`【图片概览】${parts.theme}`)
+  if (segments.analysis && parts.analysis) blocks.push(`【核心分析】\n${parts.analysis}`)
+  if (segments.latest && parts.qa?.answer) {
+    const q = parts.qa.question ? `Q: ${parts.qa.question}\n` : ''
+    blocks.push(`【最新问答】\n${q}A: ${parts.qa.answer}`)
+  }
+  if (segments.full && parts.full) blocks.push(`【完整识别】\n${parts.full}`)
+  return blocks.join('\n\n')
+}
+
+// 图片「存入知识库」弹窗（工作区只读；保存内容可按片段勾选；支持新建 / 更新 / 另存）
+function ImageSaveModal({
+  open, onClose, form, onFormChange, options, optionsLoading, error, errorCancelled, saving, onConfirm, canConfirm,
+  segments, onSegmentToggle, onSegmentQuick, hasLatestQa, workspaceLabel, mode = 'create',
+}) {
+  if (!open) return null
+  const MODE_TEXT = {
+    create: { title: '存入知识库', desc: '确认保存位置后，才会上传图片并写入知识库', confirm: '确认存入' },
+    update: { title: '更新已存入内容', desc: '只更新这一条资源的正文与分析，不新增记录', confirm: '确认更新' },
+    copy: { title: '另存为新条目', desc: '复用同一份图片文件，在知识库中新增一条资源', confirm: '确认另存' },
+  }
+  const modeText = MODE_TEXT[mode] || MODE_TEXT.create
+  return createPortal(
+    <div
+      data-image-save-modal
+      className="fixed inset-0 z-[130] flex items-center justify-center bg-black/40 p-4"
+      onClick={() => { if (!saving) onClose() }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="image-save-title"
+        className="scrollbar-thin max-h-[90vh] w-full max-w-md overflow-y-auto rounded-xl bg-white p-5 shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h3 id="image-save-title" className="text-base font-semibold text-gray-900">{modeText.title}</h3>
+            <p className="mt-1 text-xs text-gray-400">{modeText.desc}</p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={saving}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-gray-400 transition hover:bg-gray-100 hover:text-gray-600 disabled:cursor-not-allowed disabled:opacity-50"
+            title="关闭"
+          >
+            <XIcon className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="mt-4">
+          <label className="text-xs font-medium text-gray-600">知识库 / 工作区</label>
+          <div className="mt-1.5 flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-700">
+            <span className="min-w-0 flex-1 truncate">{workspaceLabel || '未选择工作空间'}</span>
+            <span className="shrink-0 text-[11px] text-gray-400">默认当前工作区</span>
+          </div>
+        </div>
+
+        <div className="mt-4">
+          <label className="text-xs font-medium text-gray-600">阶段目录 <span className="text-red-500">*</span></label>
+          <select
+            value={form.nodeId}
+            onChange={(e) => onFormChange({ nodeId: e.target.value, topicId: '' })}
+            disabled={saving || optionsLoading}
+            className="mt-1.5 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:bg-gray-50"
+          >
+            {optionsLoading && <option value="">目录加载中…</option>}
+            {!optionsLoading && options.nodes.length === 0 && <option value="">暂无可用目录</option>}
+            {options.nodes.map((n) => {
+              const parent = options.nodes.find((p) => p.id === n.parent_id)
+              return <option key={n.id} value={n.id}>{parent ? `${parent.name} / ${n.name}` : n.name}</option>
+            })}
+          </select>
+        </div>
+
+        {/* 所属专题目录（可选）：选中后把勾选的分析文字写成该专题下的一篇笔记 */}
+        <div className="mt-4">
+          <label className="text-xs font-medium text-gray-600">
+            所属专题目录 <span className="font-normal text-gray-400">（可选）</span>
+          </label>
+          <select
+            value={form.topicId || ''}
+            onChange={(e) => onFormChange({ topicId: e.target.value })}
+            disabled={saving || optionsLoading || !form.nodeId || options.topics.length === 0}
+            className="mt-1.5 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:bg-gray-50"
+          >
+            <option value="">不归入专题（仅存为手边表单）</option>
+            {options.topics.map((t) => (
+              <option key={t.id} value={t.id}>{t.title}</option>
+            ))}
+          </select>
+          <p className="mt-1 text-[11px] text-gray-400">
+            {options.topics.length === 0
+              ? '该阶段目录下暂无专题，可先在知识库中创建专题'
+              : '选中后会把勾选的分析文字写成该专题下的一篇笔记，图片作为附件'}
+          </p>
+        </div>
+
+        <div className="mt-4">
+          <label className="text-xs font-medium text-gray-600">业务场景分类</label>
+          <select
+            value={form.category}
+            onChange={(e) => onFormChange({ category: e.target.value })}
+            disabled={saving || optionsLoading}
+            className="mt-1.5 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:bg-gray-50"
+          >
+            {options.categories.map((c) => (
+              <option key={c.id || c.name} value={c.name}>{c.name}</option>
+            ))}
+            {!options.categories.some((c) => c.name === '其他分类') && (
+              <option value="其他分类">其他分类</option>
+            )}
+          </select>
+        </div>
+
+        <div className="mt-4">
+          <label className="text-xs font-medium text-gray-600">资源名称 <span className="text-red-500">*</span></label>
+          <input
+            type="text"
+            value={form.name}
+            onChange={(e) => onFormChange({ name: e.target.value })}
+            disabled={saving}
+            placeholder="请输入资源名称"
+            className="mt-1.5 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:bg-gray-50"
+          />
+        </div>
+
+        <label className="mt-4 inline-flex cursor-pointer select-none items-center gap-2">
+          <input
+            type="checkbox"
+            checked={form.isP0}
+            onChange={(e) => onFormChange({ isP0: e.target.checked })}
+            disabled={saving}
+            className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+          />
+          <span className="text-sm font-medium text-gray-700">P0 必查</span>
+          <span className="text-xs text-gray-400">勾选后自动汇入 P0 自查清单</span>
+        </label>
+
+        {/* 保存内容：按片段勾选，未勾选的片段不写入 search_text */}
+        <div className="mt-4">
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-xs font-medium text-gray-600">保存内容</label>
+            <div className="flex items-center gap-2 text-[11px] font-medium text-blue-600">
+              <button type="button" onClick={() => onSegmentQuick('all')} disabled={saving} className="transition hover:text-blue-700 disabled:opacity-50">全选</button>
+              <span className="text-gray-200">|</span>
+              <button type="button" onClick={() => onSegmentQuick('key')} disabled={saving} className="transition hover:text-blue-700 disabled:opacity-50">仅保留要点</button>
+              <span className="text-gray-200">|</span>
+              <button type="button" onClick={() => onSegmentQuick('clear')} disabled={saving} className="transition hover:text-blue-700 disabled:opacity-50">清空</button>
+            </div>
+          </div>
+          <div className="mt-1.5 space-y-1.5 rounded-lg border border-gray-200 p-2.5">
+            {SAVE_SEGMENT_ITEMS.map((item) => {
+              if (item.key === 'latest' && !hasLatestQa) return null
+              const checked = item.key === 'image' ? true : !!segments[item.key]
+              return (
+                <label
+                  key={item.key}
+                  className={`flex items-start gap-2 ${item.key === 'image' ? 'cursor-default' : 'cursor-pointer'}`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => onSegmentToggle(item.key, e.target.checked)}
+                    disabled={saving || item.key === 'image'}
+                    className="mt-0.5 h-3.5 w-3.5 rounded border-gray-300 text-blue-600 focus:ring-blue-500 disabled:opacity-60"
+                  />
+                  <span className="min-w-0">
+                    <span className="block text-xs font-medium text-gray-700">{item.label}</span>
+                    <span className="block text-[11px] text-gray-400">{item.hint}</span>
+                  </span>
+                </label>
+              )
+            })}
+          </div>
+          {!segments.overview && !segments.analysis && !(segments.latest && hasLatestQa) && !segments.full && (
+            <p className="mt-1.5 text-[11px] text-red-500">至少保留一个文本片段，否则该图片无法被检索。</p>
+          )}
+        </div>
+
+        {!!error && (
+          errorCancelled ? (
+            <div className="mt-4 rounded-lg bg-gray-50 px-3 py-2 text-xs leading-5 text-gray-500">
+              <p>{error}</p>
+            </div>
+          ) : (
+            <div className="mt-4 rounded-lg bg-red-50 px-3 py-2 text-xs leading-5 text-red-600">
+              <p>{error}</p>
+              <p className="mt-0.5 text-red-400">图片、AI 概览和表单已保留，可重试或取消后继续提问。</p>
+            </div>
+          )
+        )}
+
+        <div className="mt-5 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={saving}
+            className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            disabled={!canConfirm}
+            className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {saving ? '保存中…' : modeText.confirm}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body
+  )
+}
+
+function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) {
   const { currentPlatform, currentWorkspace, workspaces } = usePlatform()
   const [open, setOpen] = useState(false)
   // 「显示 AI 知识助手」偏好：从本地 userPreferences 读取，控制右下角悬浮入口显隐。
@@ -7015,6 +7456,7 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
   }, [userId])
   const panelRef = useRef(null)
   const inputRef = useRef(null)
+  const imageInputRef = useRef(null)
   // 对话内附件卡片点击「预览」时打开的预览弹窗
   const [previewResource, setPreviewResource] = useState(null)
   // 点击其他功能点（activeView 变化）时自动收起 AI 对话面板
@@ -7027,24 +7469,62 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
   useEffect(() => {
     if (!open) return
     const onPointerDown = (e) => {
-      // 预览弹窗（portal 到 body）内的点击不算「点击其他功能」
-      if (e.target?.closest?.('[data-file-preview]')) return
+      // 预览与图片入库弹窗（portal 到 body）内的点击不算「点击其他功能」
+      if (e.target?.closest?.('[data-file-preview], [data-image-save-modal]')) return
       if (panelRef.current && !panelRef.current.contains(e.target)) setOpen(false)
     }
     document.addEventListener('pointerdown', onPointerDown, true)
     return () => document.removeEventListener('pointerdown', onPointerDown, true)
   }, [open])
-  const [messages, setMessages] = useState([])
-  // 长回答折叠：按消息 index 记录哪些已展开（默认折叠，>6 段才显示「展开全文」按钮）
+  // 两个 Tab 各自独立会话：切换 Tab 不清空，上下文不互串
+  const [activeTab, setActiveTab] = useState('qa') // 'qa' 知识问答 / 'image' 图片识别
+  const [qaMessages, setQaMessages] = useState([])
+  const [imageMessages, setImageMessages] = useState([])
+  const [qaInput, setQaInput] = useState('')
+  const [imageInput, setImageInput] = useState('')
+  // 当前 Tab 的消息列表与输入（别名，既有逻辑按当前 Tab 读写，互不干扰）
+  const messages = activeTab === 'qa' ? qaMessages : imageMessages
+  const setMessages = activeTab === 'qa' ? setQaMessages : setImageMessages
+  const input = activeTab === 'qa' ? qaInput : imageInput
+  const setInput = activeTab === 'qa' ? setQaInput : setImageInput
+  // 统一分析态：知识问答检索 / 图片识别 / 追问回答期间为 true，结束后恢复
+  const [isAnalyzing, setIsAnalyzing] = useState(false)
+  // 长回答折叠：按「Tab:index」记录哪些已展开（默认折叠，>6 段才显示「展开全文」按钮）
   const [expandedAnswers, setExpandedAnswers] = useState({})
-  // 目录列表折叠：按消息 index 记录哪些已展开（默认折叠，>6 条才显示「查看全部」按钮）
+  // 目录列表折叠：按「Tab:index」记录哪些已展开（默认折叠，>8 条才显示「查看全部」按钮）
   const [expandedDirLists, setExpandedDirLists] = useState({})
+  // 图片消息：完整识别内容展开状态（按消息 id 记录，默认收起，只展示精简概览）
+  const [expandedImageFull, setExpandedImageFull] = useState({})
   // 来源卡片：图片「重新解析」状态（按附件 id 记录已解析 / 解析中）
   const [retriedSourceIds, setRetriedSourceIds] = useState({})
   const [retryingSourceIds, setRetryingSourceIds] = useState({})
-  const [history, setHistory] = useState([]) // 历史询问的问题（含来源 key，便于一键重问）
-  const [showHistory, setShowHistory] = useState(false) // 是否显示历史询问视图
-  const [input, setInput] = useState('')
+  const [history, setHistory] = useState([]) // 历史询问（含完整会话快照，便于点击后直接回放）
+  const [showHistory, setShowHistory] = useState(false) // 是否显示历史询问视图（仅知识问答 Tab）
+  // 当前对话对应的历史条目：ts + tab，用于把完整消息快照同步进 localStorage
+  const activeHistoryTsRef = useRef(0)
+  const activeHistoryTabRef = useRef('qa')
+  // 当前图片会话的压缩缩略图（原图 base64 太大，只持久化缩略图）
+  const sessionThumbRef = useRef('')
+  // recordHistory 后触发一次快照同步（消息 state 更新不会自动触发该 effect）
+  const [historySyncTick, setHistorySyncTick] = useState(0)
+  // 图片识别 Tab 的会话上下文：本地预览 + VLM 精简概览 / 完整识别；确认入库前不落盘、不写知识库
+  const [imageContext, setImageContext] = useState(null)
+  // 入库弹窗模式：create 首次存入 / update 更新同一条 / copy 另存为新条目
+  const [imageSaveMode, setImageSaveMode] = useState('create')
+  // 图片上传前的格式/大小提示（不合规时不进入对话流）
+  const [imageUploadHint, setImageUploadHint] = useState('')
+  // 图片识别完成后的入库弹窗：目录与分类按选中的工作空间单独加载，避免串用当前端数据
+  const [saveModalOpen, setSaveModalOpen] = useState(false)
+  // 入库目标：对话区里被点击「存入知识库」的那条图片消息 id
+  const [imageSaveTargetId, setImageSaveTargetId] = useState('')
+  const [imageSaveForm, setImageSaveForm] = useState({ workspaceId: '', nodeId: '', topicId: '', category: '其他分类', name: '', isP0: false, segments: { ...DEFAULT_SAVE_SEGMENTS } })
+  const [imageSaveOptions, setImageSaveOptions] = useState({ nodes: [], categories: [] })
+  const [imageSaveOptionsLoading, setImageSaveOptionsLoading] = useState(false)
+  const [imageSaveError, setImageSaveError] = useState('')
+  // 取消（AbortError）与真实失败分开展示：取消用中性提示，不渲染成系统错误
+  const [imageSaveCancelled, setImageSaveCancelled] = useState(false)
+  const [imageSaving, setImageSaving] = useState(false)
+  const imageSavingRef = useRef(false)
   const [robotState, setRobotState] = useState('idle') // 'idle' 待机 / 'thinking' 思考 / 'answered' 回复完成
   // 趴框视频：按 robotState 切换动画；thinking/answered 素材若尚未加载成功，自动回退，避免机器人消失或黑屏
   const PERCH_VIDEO = {
@@ -7091,6 +7571,24 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
       setRobotState((prev) => (prev === 'answered' ? 'idle' : prev))
     }, delayMs)
   }
+  // 统一分析态入口：知识问答检索、图片识别与图片追问都只经这里驱动机器人动画
+  const startAnalyzing = () => {
+    setIsAnalyzing(true)
+    setRobotState('thinking')
+  }
+  // 分析结束且需要「回答完成」动画（沿用既有 answered 尾帧 + 兜底回 idle）
+  const finishAnalyzing = () => {
+    setIsAnalyzing(false)
+    setRobotState('answered')
+    scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
+  }
+  // 分析结束、无需回答动画（图片识别完成 / 失败 / 异常兜底）：直接恢复待机
+  const settleAnalyzing = () => {
+    setIsAnalyzing(false)
+    clearAnsweredExitTimer()
+    clearAnsweredIdleFallback()
+    setRobotState('idle')
+  }
   // answered 视频只有在 HEAD 探测确认存在时才启用；未确认前一律视为缺失，
   // 从源头避免向不存在的 ai-answered.webm 发起请求（不再出现 ERR_ABORTED）。
   // PERCH_VIDEO.answered 预留路径保持不变：补上文件后 mount 探测返回 200 即自动生效。
@@ -7104,6 +7602,17 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
   const shouldFreeze = answeredFallback
   // 检索中（thinking / answered 有素材时）循环播放；待机默认停在首帧，hover 一次触发单次播放
   const perchShouldPlay = useThinking || useAnswered
+
+  // 预热机器人动画素材：先把三个 webm 完整下载进浏览器缓存，
+  // 避免状态快速切换（answered → thinking/idle）时 video 元素被卸载，导致未完成的媒体请求被取消
+  // 而在控制台报 net::ERR_ABORTED /assets/images/ai-*.webm
+  useEffect(() => {
+    Object.values(PERCH_VIDEO).forEach((url) => {
+      fetch(url, { cache: 'force-cache' })
+        .then((r) => (r.ok ? r.arrayBuffer() : null))
+        .catch(() => {})
+    })
+  }, [])
 
   useEffect(() => {
     const v = perchVideoRef.current
@@ -7292,7 +7801,30 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
   //   4) 整体 8s 兜底超时；fetch 异常时降级为纯检索卡片模式（不影响展示）
   //   5) 返回 { __streamed: true }，runThinkingFlow 检测到后不再重复追加消息
   const RAG_CLIENT_TIMEOUT_MS = 8000
-  const buildRetrievalAnswer = async (text) => {
+  const RAG_HISTORY_LIMIT = 10 // 每次请求携带最近 10 条历史（约 5 轮）
+  // ctx 仅在「图片识别」Tab 追问时传入；知识问答 Tab 一律传 null，保证两个 Tab 上下文不互串
+  // targetTab：历史重问时显式指定写入哪个消息列表，避免切 Tab 期间写错列表
+  const buildRetrievalAnswer = async (text, ctx = null, targetTab = activeTab) => {
+    const applyMessages = targetTab === 'qa' ? setQaMessages : setImageMessages
+    const targetMessages = targetTab === 'qa' ? qaMessages : imageMessages
+    // 图片上下文：本轮带图用本轮描述，图片 Tab 的后续追问沿用当前 imageContext
+    const sessionImageContext = ctx?.description ? ctx : null
+    // 历史消息（不含本轮提问）：只保留 role/content，assistant 与后端 history 口径对齐
+    const requestHistory = targetMessages
+      .filter((m) => (m.role === 'user' || m.role === 'ai') && String(m.content || '').trim())
+      .slice(-RAG_HISTORY_LIMIT)
+      .map((m) => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.content }))
+
+    const attachTemporaryImagePreview = (results) => {
+      const previewUrl = ctx?.previewUrl
+      if (!previewUrl) return results || []
+      return (results || []).map((r) => (
+        r?.temporary && r.sourceType === 'temporary-image' && !r.previewUrl
+          ? { ...r, previewUrl }
+          : r
+      ))
+    }
+
     let user_id = ''
     try { user_id = (await getCurrentUserId()) || '' } catch { user_id = '' }
 
@@ -7301,7 +7833,7 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
     let streamedText = ''
 
     const patchLastAiMessage = (patch) => {
-      setMessages((prev) => {
+      applyMessages((prev) => {
         if (aiMsgIndex < 0 || aiMsgIndex >= prev.length) return prev
         const next = prev.slice()
         next[aiMsgIndex] = { ...next[aiMsgIndex], ...patch }
@@ -7313,7 +7845,8 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
     const timer = setTimeout(() => {
       if (aiMsgIndex < 0) {
         // 首字未到即超时：直接上屏兜底
-        setMessages((prev) => [...prev, { role: 'ai', content: '抱歉，小知思考超时了，你可以换个关键词再试一次。' }])
+        applyMessages((prev) => [...prev, { role: 'ai', content: '抱歉，小知思考超时了，你可以换个关键词再试一次。' }])
+        setIsAnalyzing(false)
         setRobotState('answered')
         scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
       }
@@ -7328,6 +7861,11 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
           user_id,
           platform: currentPlatform,
           stream: true,
+          ...(requestHistory.length ? { history: requestHistory } : {}),
+          ...(sessionImageContext?.description
+            ? { imageContext: { fileName: sessionImageContext.fileName || '', description: sessionImageContext.description } }
+            : {}),
+          ...(ctx?.source ? { sources: [ctx.source] } : {}),
         }),
       })
       if (!resp.ok || !resp.body) throw new Error(`rag-answer ${resp.status}`)
@@ -7336,10 +7874,14 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
       const decoder = new TextDecoder('utf-8')
       let buffer = ''
       let done = false
+      // 收到 done/fallback 后不再处理后续事件，但继续把响应体读完：
+      // 直接 break 会让浏览器取消未读完的响应流，控制台报 net::ERR_ABORTED /api/ai/rag-answer
+      let settled = false
       while (!done) {
         const { done: rd, value } = await reader.read()
         if (rd) break
         buffer += decoder.decode(value, { stream: true })
+        if (settled) continue
         let idx
         while ((idx = buffer.indexOf('\n')) >= 0) {
           const line = buffer.slice(0, idx).replace(/\r$/, '')
@@ -7353,10 +7895,11 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
           if (evt?.type === 'token' && evt.text) {
             // 首字到达：上屏空 AI 消息并切 answered
             if (aiMsgIndex < 0) {
-              setMessages((prev) => {
+              applyMessages((prev) => {
                 aiMsgIndex = prev.length
                 return [...prev, { role: 'ai', content: '' }]
               })
+              setIsAnalyzing(false)
               setRobotState('answered')
               console.log('[AI RAG] 首字到达，耗时ms:', Date.now() - t0)
             }
@@ -7367,31 +7910,33 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
             clearTimeout(timer)
             const finalContent = evt.content || streamedText
             // 未找到时只显示该提示 + 命中的来源卡片，不追加其他回答
-            const finalResults = evt.sources || []
+            const finalResults = attachTemporaryImagePreview(evt.sources || [])
             if (aiMsgIndex < 0) {
               // 无 token（如直接拒答）：直接上屏
-              setMessages((prev) => [...prev, { role: 'ai', content: finalContent, results: finalResults }])
+              applyMessages((prev) => [...prev, { role: 'ai', content: finalContent, results: finalResults }])
+              setIsAnalyzing(false)
               setRobotState('answered')
             } else {
               patchLastAiMessage({ content: finalContent, results: finalResults })
             }
             console.log('[AI RAG] done，总耗时ms:', Date.now() - t0, { 片段数: finalResults.length, refused: evt.refused })
             scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
-            done = true
+            settled = true
           } else if (evt?.type === 'fallback') {
             // 拒答/超时/后端错误：直接展示兜底文案
             clearTimeout(timer)
             const fbContent = evt.content || '知识库中未找到相关信息。'
-            const fbResults = evt.sources || []
+            const fbResults = attachTemporaryImagePreview(evt.sources || [])
             if (aiMsgIndex < 0) {
-              setMessages((prev) => [...prev, { role: 'ai', content: fbContent, results: fbResults }])
+              applyMessages((prev) => [...prev, { role: 'ai', content: fbContent, results: fbResults }])
             } else {
               patchLastAiMessage({ content: fbContent, results: fbResults })
             }
+            setIsAnalyzing(false)
             setRobotState('answered')
             scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
             console.log('[AI RAG] fallback:', fbContent, '总耗时ms:', Date.now() - t0)
-            done = true
+            settled = true
           }
         }
       }
@@ -7415,61 +7960,189 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
     }
   }
 
-  // 新建对话：清空聊天记录，回到欢迎卡片 / 快捷问题状态
+  // 新建对话：只清空当前 Tab 的会话，另一个 Tab 的会话保持不变
   const clearChat = () => {
-    setMessages([])
-    setInput('')
-    setRobotState('idle')
-    // 从历史询问视图点「新建对话」时，切回空白对话视图，避免停留在历史页造成按钮失效的错觉
     setShowHistory(false)
+    // 断开与历史条目的同步，避免把空会话写回已保存的记录
+    activeHistoryTsRef.current = 0
+    sessionThumbRef.current = ''
+    if (activeTab === 'image') {
+      setImageMessages([])
+      setImageInput('')
+      setImageContext(null)
+      setImageUploadHint('')
+      setSaveModalOpen(false)
+      setImageSaveTargetId('')
+      setImageSaveError('')
+    } else {
+      setQaMessages([])
+      setQaInput('')
+    }
+    setIsAnalyzing(false)
+    setRobotState('idle')
+  }
+
+  // 切换 Tab：各自会话保留；历史询问两个 Tab 共用，按标签区分来源
+  const switchTab = (tab) => {
+    if (tab === activeTab) return
+    setActiveTab(tab)
   }
 
   const historyKey = `kb_ai_history_${currentPlatform}`
-  // 读取当前平台下的历史询问（localStorage 持久化，跨会话保留，最多 30 条）
+  // 读取当前平台下的历史询问（localStorage 持久化，含完整会话快照，最多 30 条）
   useEffect(() => {
     setShowHistory(false)
-    try {
-      const raw = localStorage.getItem(historyKey)
-      setHistory(raw ? JSON.parse(raw) : [])
-    } catch {
-      setHistory([])
-    }
+    setHistory(readChatHistory(historyKey))
+    activeHistoryTsRef.current = 0
+    activeHistoryTabRef.current = 'qa'
+    sessionThumbRef.current = ''
   }, [historyKey])
 
-  const recordHistory = (text, key) => {
+  // tab：记录来源（qa 知识问答 / image 图片识别）；kind：图片识别里区分「上传识别」与「追问」
+  // extra：条目级快照信息（缩略图、图片上下文、标题等）；返回该条目的 ts，供后续同步使用
+  const recordHistory = (text, key, tab = 'qa', kind = '', extra = {}) => {
+    const normalized = String(text || '').trim()
+    if (!normalized) return 0
+    const ts = Date.now()
     setHistory((prev) => {
-      const next = [{ text, key, ts: Date.now() }, ...prev.filter((h) => h.text !== text)].slice(0, 30)
-      try { localStorage.setItem(historyKey, JSON.stringify(next)) } catch {}
-      return next
+      const next = [
+        {
+          text: normalized,
+          key,
+          tab,
+          kind,
+          ts,
+          title: extra.title || normalized,
+          messages: [],
+          ...extra,
+        },
+        ...prev.filter((h) => !(h.text === normalized && (h.tab || 'qa') === tab)),
+      ].slice(0, HISTORY_LIMIT)
+      return writeChatHistory(historyKey, next)
     })
+    activeHistoryTsRef.current = ts
+    activeHistoryTabRef.current = tab
+    setHistorySyncTick((v) => v + 1)
+    return ts
   }
+
+  // 把当前 Tab 的完整对话同步进「当前历史条目」：刷新 / 重开后点击历史即可完整回放
+  useEffect(() => {
+    const ts = activeHistoryTsRef.current
+    if (!ts || activeHistoryTabRef.current !== activeTab) return
+    const msgs = activeTab === 'qa' ? qaMessages : imageMessages
+    if (!msgs.length) return
+    // 流式回答会高频更新消息，防抖后再落库，避免频繁写 localStorage
+    const timer = setTimeout(() => {
+      setHistory((prev) => {
+        const idx = prev.findIndex((h) => h.ts === ts)
+        if (idx < 0) return prev
+        const item = prev[idx]
+        const snapshot = { messages: serializeMessages(msgs) }
+        if (activeTab === 'image') {
+          snapshot.thumbnail = sessionThumbRef.current || item.thumbnail || ''
+          if (imageContext) {
+            snapshot.imageName = imageContext.fileName || item.imageName || ''
+            snapshot.imageType = imageContext.fileType || item.imageType || ''
+            snapshot.vlm = {
+              summary: imageContext.summary || '',
+              description: imageContext.description || '',
+              contextText: imageContext.contextText || '',
+              messageId: imageContext.messageId || '',
+            }
+          }
+          const savedInfo = buildSavedSummary(msgs)
+          snapshot.saved = savedInfo.saved
+          if (savedInfo.saved) {
+            snapshot.savedLabel = savedInfo.label || item.savedLabel || ''
+            snapshot.imageUrl = savedInfo.imageUrl || item.imageUrl || ''
+          }
+        }
+        const next = [...prev]
+        next[idx] = { ...item, ...snapshot }
+        return writeChatHistory(historyKey, next)
+      })
+    }, 600)
+    return () => clearTimeout(timer)
+  }, [qaMessages, imageMessages, imageContext, activeTab, historyKey, historySyncTick])
 
   // 删除单条历史询问
   const removeHistory = (ts) => {
-    setHistory((prev) => {
-      const next = prev.filter((h) => h.ts !== ts)
-      try { localStorage.setItem(historyKey, JSON.stringify(next)) } catch {}
-      return next
-    })
+    setHistory((prev) => writeChatHistory(historyKey, prev.filter((h) => h.ts !== ts)))
   }
 
   // 清空全部历史询问
   const clearHistory = () => {
     setHistory([])
+    activeHistoryTsRef.current = 0
     try { localStorage.removeItem(historyKey) } catch {}
   }
 
-  // 点击历史项 → 一键重问同一条问题（按来源 key 走对应查询，自由输入走整体检索）
+  // 历史列表时间：当天只显示 HH:mm，跨天显示 MM-DD HH:mm
+  const formatHistoryTime = (ts) => {
+    if (!ts) return ''
+    const d = new Date(ts)
+    if (Number.isNaN(d.getTime())) return ''
+    const hh = String(d.getHours()).padStart(2, '0')
+    const mm = String(d.getMinutes()).padStart(2, '0')
+    const sameDay = d.toDateString() === new Date().toDateString()
+    return sameDay ? `${hh}:${mm}` : `${d.getMonth() + 1}-${d.getDate()} ${hh}:${mm}`
+  }
+
+  // 点击历史项：优先直接回放已保存的完整会话；旧版本条目（无快照）才退回重问兜底
   const askFromHistory = (item) => {
-    if (robotState === 'thinking') return
+    if (isAnalyzing) return
     setShowHistory(false)
-    setMessages((prev) => [...prev, { role: 'user', content: item.text }])
-    recordHistory(item.text, item.key)
-    let builder = () => buildRetrievalAnswer(item.text)
+    const itemTab = item.tab === 'image' ? 'image' : 'qa'
+    setActiveTab(itemTab)
+    activeHistoryTsRef.current = item.ts
+    activeHistoryTabRef.current = itemTab
+
+    if (Array.isArray(item.messages) && item.messages.length) {
+      if (itemTab === 'qa') {
+        setQaMessages(hydrateMessages(item.messages, item))
+        setQaInput('')
+        return
+      }
+      setImageMessages(hydrateMessages(item.messages, item))
+      setImageInput('')
+      sessionThumbRef.current = item.thumbnail || ''
+      if (item.vlm?.description) {
+        // 恢复图片上下文：后续追问直接用概览 + 完整识别，无需重传原图
+        setImageContext({
+          fileName: item.imageName || item.title || '历史图片',
+          fileType: item.imageType || 'image/png',
+          previewUrl: item.imageUrl || item.thumbnail || '',
+          file: null,
+          summary: item.vlm.summary || '',
+          description: item.vlm.description || '',
+          contextText: item.vlm.contextText || '',
+          messageId: item.vlm.messageId || '',
+        })
+      } else {
+        setImageContext(null)
+      }
+      return
+    }
+
+    if (itemTab === 'image') {
+      // 旧版本条目没有快照：不把它当作当前会话同步目标，避免用提示消息覆盖原记录
+      activeHistoryTsRef.current = 0
+      sessionThumbRef.current = ''
+      setImageMessages((prev) => [...prev, {
+        role: 'ai', kind: 'image-hint',
+        content: '该记录来自旧版本，仅保留了提问文字；可直接上传图片继续识别，或重新提问。', results: [],
+      }])
+      return
+    }
+
+    setQaMessages((prev) => [...prev, { role: 'user', content: item.text }])
+    recordHistory(item.text, item.key, 'qa')
+    let builder = () => buildRetrievalAnswer(item.text, null, 'qa')
     if (item.key === 'tree') builder = buildDirectoryAnswer
     else if (item.key === 'forms') builder = buildFormsAnswer
     else if (item.key === 'next') builder = buildNextStepAnswer
-    runThinkingFlow(builder)
+    runThinkingFlow(builder, 'qa')
   }
 
   // 思考态由「实际请求 + 最低展示时长」共同决定：thinking 视频是循环素材，不写死素材时长
@@ -7481,8 +8154,11 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
   // 「思考 → 回答」状态机：
   // 1) 先进入 thinking 并渲染加载占位；2) 并行等待「查询结果（带 15s 超时）+ 最短展示时长」；
   // 3) 只有两者都完成后才切 answered；4) 约 2.5s 后回 idle；超时/异常则给出兜底并恢复输入。
-  const runThinkingFlow = (buildAnswer) => {
-    setRobotState('thinking')
+  // targetTab：回答写入哪个 Tab 的消息列表。默认当前 Tab；从历史重问时显式传 'qa'，
+  // 避免 setActiveTab 异步生效前拿到旧 Tab 的 setter，导致答案写进另一个列表（表现为助手回答空白）。
+  const runThinkingFlow = (buildAnswer, targetTab = activeTab) => {
+    const applyMessages = targetTab === 'qa' ? setQaMessages : setImageMessages
+    startAnalyzing()
     console.log('[AI状态] → thinking')
     const queryPromise = new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('AI 检索超时')), AI_REQUEST_TIMEOUT_MS)
@@ -7494,25 +8170,25 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
     const minDelay = new Promise((resolve) => setTimeout(resolve, MIN_THINKING_MS))
     Promise.all([queryPromise, minDelay])
       .then(([answer]) => {
-        // RAG 流式回答（buildRetrievalAnswer）已在首字上屏并逐 token 渲染，这里跳过一次性追加
+        // RAG 流式回答（buildRetrievalAnswer）已在首字上屏并逐 token 渲染，这里只收口分析态
         if (answer && typeof answer === 'object' && answer.__streamed) {
           console.log('[AI状态] RAG 流式已自行上屏，等待 2.5s 后回 idle')
+          setIsAnalyzing(false)
           scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
           return
         }
         const msg = typeof answer === 'string'
           ? { role: 'ai', content: answer }
           : { role: 'ai', content: answer?.content, results: answer?.results || [] }
-        setMessages((prev) => [...prev, msg])
-        setRobotState('answered')
+        applyMessages((prev) => [...prev, msg])
+        finishAnalyzing()
         console.log('[AI状态] → answered', { content: answer?.content ?? answer, resultCount: answer?.results?.length ?? 0 })
-        scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
       })
       .catch((err) => {
         // 查询异常或超时：给出兜底提示并恢复输入（回 idle，解除输入框/快捷按钮禁用）
         console.warn('[AI状态] 查询异常/超时 → idle', err?.message || err)
-        setMessages((prev) => [...prev, { role: 'ai', content: '抱歉，检索暂时不可用或超时，请稍后再试。' }])
-        setRobotState('idle')
+        applyMessages((prev) => [...prev, { role: 'ai', content: '抱歉，检索暂时不可用或超时，请稍后再试。' }])
+        settleAnalyzing()
       })
   }
 
@@ -7585,8 +8261,8 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
 
   const handleQuickQuestion = (key, text, e) => {
     e?.stopPropagation()
-    console.log('[AI快捷·点击]', { key, text, robotState })
-    if (robotState === 'thinking') {
+    console.log('[AI快捷·点击]', { key, text, isAnalyzing })
+    if (isAnalyzing) {
       console.warn('[AI快捷·点击] 正在思考中，忽略本次点击')
       return
     }
@@ -7600,13 +8276,733 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
     runThinkingFlow(builder)
   }
 
+  // 按消息 id 就地更新图片消息（理解中 → 概览 / 失败 / 已入库），避免用数组下标定位
+  const patchImageMessage = (id, patch) => {
+    setImageMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)))
+  }
+
+  // 图片格式 / 大小校验：仅 JPG / PNG / WebP，且不超过 10MB
+  const MAX_IMAGE_MB = 10
+  const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp']
+  const validateImageFile = (file) => {
+    const type = String(file?.type || '').toLowerCase()
+    if (!ALLOWED_IMAGE_TYPES.includes(type)) return '仅支持 JPG / PNG / WebP 格式的图片'
+    if (file.size > MAX_IMAGE_MB * 1024 * 1024) return `图片不能超过 ${MAX_IMAGE_MB}MB，请压缩后重试`
+    return ''
+  }
+
+  const readFileAsDataUrl = (file) => new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(reader.error || new Error('读取图片失败，请重试'))
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.readAsDataURL(file)
+  })
+
+  // 调 VLM 识别图片；失败抛错，由调用方决定在对话区怎么呈现
+  const requestImageDescription = async (file, dataUrl) => {
+    const base64 = dataUrl.includes(',') ? dataUrl.slice(dataUrl.indexOf(',') + 1) : dataUrl
+    const resp = await fetch('/api/ai/describe-image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getAuthToken()}` },
+      body: JSON.stringify({ base64, mimeType: file.type || 'image/png' }),
+    })
+    const data = await resp.json().catch(() => null)
+    if (!resp.ok || !data?.ok || !data?.text) {
+      const errorMessages = {
+        IMAGE_TOO_LARGE: '图片过大，请压缩后重试',
+        VLM_TIMEOUT: '图片理解超时，请重试',
+        VLM_NOT_CONFIGURED: '图片理解服务未配置',
+        VLM_MODEL_NOT_FOUND: '图片理解模型不可用',
+      }
+      throw new Error(errorMessages[data?.error] || '图片理解失败，请重试')
+    }
+    // description 为完整识别内容（入库 search_text / 检索召回不变），summary 为对话区默认展示的精简概览
+    const description = String(data.text).trim()
+    const summary = String(data.summary || '').trim() || description
+    return { description, summary }
+  }
+
+  // 图片对话上下文 = 精简概览 + 完整识别：概览给模型「重点/步骤」这类问题，全文兜底细节；入库仍只用完整描述
+  const buildImageContextText = (summary, description) => {
+    const s = String(summary || '').trim()
+    const d = String(description || '').trim()
+    if (s && d && s !== d) return `${s}\n\n【完整识别】\n${d}`
+    return s || d
+  }
+
+  // 选图即发起一次图片提问：用户气泡 + 助手「图片理解中」占位都直接进入对话流，输入区不再有独立卡片
+  // 选图即发起一次识别：用户气泡 + 助手「理解中」占位都直接进入对话流，输入区不再有独立图片卡片
+  const handleImageFile = async (file) => {
+    if (!file) return
+    if (isAnalyzing) {
+      setImageUploadHint('小知正在处理上一条内容，请稍后再试')
+      return
+    }
+    const invalid = validateImageFile(file)
+    if (invalid) {
+      setImageUploadHint(invalid)
+      // 已有对话时上传卡片不在，用 Toast 兜底提示格式/大小不合法
+      notify?.(invalid)
+      return
+    }
+    setImageUploadHint('')
+    const id = `temp-image-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const fileName = file.name || '上传图片'
+    const fileType = file.type || 'image/png'
+    startAnalyzing()
+    try {
+      const dataUrl = await readFileAsDataUrl(file)
+      // 用户气泡（缩略图 + 文件名）与助手占位消息立即上屏
+      setImageMessages((prev) => [...prev,
+        {
+          role: 'user', id: `${id}-user`, kind: 'image-question', content: '',
+          imageThumbnail: dataUrl, imageUrl: dataUrl, fileName, fileType,
+        },
+        {
+          role: 'ai', id, kind: 'image-chat', imageStatus: 'describing', file,
+          imageThumbnail: dataUrl, imageUrl: dataUrl, fileName, fileType,
+          content: '小知正在理解图片…', results: [],
+        },
+      ])
+
+      const { description, summary } = await requestImageDescription(file, dataUrl)
+      const contextText = buildImageContextText(summary, description)
+      // 压缩缩略图仅用于历史回放：原图 base64 过大，不写入 localStorage
+      const thumbnail = await makeThumbnail(dataUrl)
+      sessionThumbRef.current = thumbnail
+      // 图片会话上下文：概览 + 完整识别（后续追问与入库都用它，不再把整张图塞进每轮文本请求）
+      setImageContext({ fileName, fileType, previewUrl: dataUrl, file, summary, description, contextText, messageId: id })
+      // 对话区默认只展示精简概览，完整识别内容放进折叠区（入库仍用完整 description）
+      patchImageMessage(id, { imageStatus: 'ready', description, summary, content: summary, fullDescription: description })
+      // 图片识别成功记入历史：缩略图 + VLM 概览/完整识别一起落库，点击历史可直接回放并继续追问
+      recordHistory(fileName, 'image-upload', 'image', 'image-upload', {
+        title: fileName,
+        thumbnail,
+        imageName: fileName,
+        imageType: fileType,
+        vlm: { summary, description, contextText, messageId: id },
+      })
+    } catch (err) {
+      console.warn('[AI图片识别] 图片理解失败:', err?.message || err)
+      const message = err?.message || '图片理解失败，请重试'
+      setImageMessages((prev) => (prev.some((m) => m.id === id)
+        ? prev.map((m) => (m.id === id ? { ...m, imageStatus: 'error', content: message } : m))
+        : [...prev, { role: 'ai', id, kind: 'image-chat', imageStatus: 'error', fileName, fileType, content: message, results: [] }]))
+    } finally {
+      settleAnalyzing()
+    }
+  }
+
+  const handleImageSelect = async (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (file) await handleImageFile(file)
+  }
+
+  // 识别失败后重试：复用同一条消息与同一份图片数据
+  const retryImageUnderstanding = async (msgId) => {
+    const target = imageMessages.find((m) => m.id === msgId)
+    if (!target?.file || !target?.imageUrl || isAnalyzing) return
+    startAnalyzing()
+    patchImageMessage(msgId, { imageStatus: 'describing', content: '小知正在理解图片…' })
+    try {
+      const { description, summary } = await requestImageDescription(target.file, target.imageUrl)
+      const contextText = buildImageContextText(summary, description)
+      setImageContext({
+        fileName: target.fileName, fileType: target.fileType, previewUrl: target.imageUrl,
+        file: target.file, summary, description, contextText, messageId: msgId,
+      })
+      patchImageMessage(msgId, {
+        imageStatus: 'ready',
+        description,
+        summary,
+        content: summary,
+        fullDescription: description,
+      })
+    } catch (err) {
+      console.warn('[AI图片识别] 重新识别失败:', err?.message || err)
+      patchImageMessage(msgId, { imageStatus: 'error', content: err?.message || '图片理解失败，请重试' })
+    } finally {
+      settleAnalyzing()
+    }
+  }
+
+  // 图片识别中：占位文案与输入禁用都用它
+  const imageProcessing = imageMessages.some((m) => m.kind === 'image-chat' && m.imageStatus === 'describing')
+
+  // 该图片之后最近一轮「追问 + 模型回答」，用于「最新问答内容」片段
+  const collectLatestImageQa = (imgId) => {
+    const startIdx = imageMessages.findIndex((m) => m.id === imgId)
+    if (startIdx < 0) return null
+    let question = ''
+    let answer = ''
+    for (let i = startIdx + 1; i < imageMessages.length; i += 1) {
+      const m = imageMessages[i]
+      if (m.role === 'user' && String(m.content || '').trim()) question = String(m.content).trim()
+      else if (m.role === 'ai' && !m.kind && String(m.content || '').trim()) answer = String(m.content).trim()
+    }
+    return answer ? { question, answer } : null
+  }
+
+  // 最近一次入库使用的阶段目录（仅前端记忆，用于默认推荐）
+  const recentSaveNodeKey = (workspaceId) => `kb_ai_image_save_node_${workspaceId || 'default'}`
+
+  // 「存入知识库」弹窗：create 首次存入 / update 更新同一条 / copy 另存为新条目
+  // 数据取自该条图片消息，避免多张图片时串用最新一张
+  const openImageSave = (msg, mode = 'create') => {
+    if (!msg?.description) return
+    // 从历史恢复的会话只有概览/文字，原图已过期时无法重新入库，给出明确提示而不是无反应
+    if (!msg?.file) {
+      notify?.('原图已过期，请重新上传图片后再存入知识库')
+      return
+    }
+    if (mode === 'create' && msg.saved) return
+    if (mode !== 'create' && !msg.saved) return
+    const saved = msg.saved || null
+    // 默认保存到当前所在工作区；更新模式锁定该资源原本所在工作区
+    const workspace = mode === 'update'
+      ? workspaces.find((w) => w.id === saved?.workspaceId) || currentWorkspace || null
+      : currentWorkspace || null
+    const currentNodeId = activeView.startsWith('node:') ? activeView.split(':').slice(1).join(':') : ''
+    setImageSaveMode(mode)
+    setImageSaveTargetId(msg.id)
+    setImageSaveForm({
+      workspaceId: workspace?.id || '',
+      nodeId: mode === 'create' ? currentNodeId : (saved?.nodeId || ''),
+      // 专题目录：新建默认不归入专题，更新/另存回填上次选择
+      topicId: mode === 'create' ? '' : (saved?.topicId || ''),
+      category: mode === 'create' ? '其他分类' : (saved?.category || '其他分类'),
+      // 资源名称默认取图片名（去掉扩展名）；更新/另存默认沿用原名称
+      name: mode === 'create'
+        ? (String(msg.fileName || '').replace(/\.[^.]+$/, '') || msg.fileName || '图片资料')
+        : (saved?.name || String(msg.fileName || '').replace(/\.[^.]+$/, '') || '图片资料'),
+      isP0: mode === 'create' ? false : !!saved?.isP0,
+      segments: mode === 'create' ? { ...DEFAULT_SAVE_SEGMENTS } : { ...(saved?.segments || DEFAULT_SAVE_SEGMENTS) },
+    })
+    setImageSaveOptions({ nodes: [], categories: [], topics: [] })
+    setImageSaveError('')
+    setImageSaveCancelled(false)
+    setSaveModalOpen(true)
+  }
+
+  // 按「上次保存的片段选择 + 当前最新问答」重算正文，用于判断是否有未保存的新分析
+  const buildCurrentSavedText = (msg) => {
+    const saved = msg?.saved
+    if (!saved) return ''
+    const seg = saved.segments || DEFAULT_SAVE_SEGMENTS
+    const qa = collectLatestImageQa(msg.id)
+    const { theme, analysis } = splitImageSummary(msg.summary || msg.content)
+    return buildImageSearchText(
+      { ...seg, latest: !!seg.latest && !!qa },
+      { theme, analysis, full: msg.description, qa },
+    )
+  }
+
+  const hasNewSavedContent = (msg) => {
+    if (!msg?.saved) return false
+    return buildCurrentSavedText(msg) !== (msg.saved.searchText || '')
+  }
+
+  // 已存入 · 查看：优先跳到生成的专题笔记，其次跳到资源所在阶段目录
+  const handleViewSavedImage = (msg) => {
+    const { nodeId, topicId, articleId } = msg?.saved || {}
+    if (nodeId && topicId && articleId) {
+      onNavigate?.(`article:${nodeId}:${topicId}:custom:${articleId}`)
+      return
+    }
+    if (!nodeId) {
+      notify?.('无法定位已存入的目录')
+      return
+    }
+    onNavigate?.(`node:${nodeId}`)
+  }
+
+  // 更新已存入内容：没有新分析时只提示，不重复写库
+  const handleUpdateSavedImage = (msg) => {
+    if (!msg?.saved) {
+      openImageSave(msg, 'create')
+      return
+    }
+    if (!hasNewSavedContent(msg)) {
+      notify?.('当前内容已存入，无新增内容')
+      return
+    }
+    openImageSave(msg, 'update')
+  }
+
+  // 「存入知识库」操作意图：短句命中保存/归档类说法时走入库弹窗，不走 RAG 检索
+  const SAVE_INTENT_RE = /(存入|保存|归档|放入|放进|存到|添加到)/
+
+  const isSaveIntent = (text) => {
+    const t = String(text || '').trim()
+    if (!t || t.length > 30) return false
+    return SAVE_INTENT_RE.test(t)
+  }
+
+  // 工作空间切换后重新拉取对应目录和分类；晚返回的旧请求不会覆盖新选择
+  useEffect(() => {
+    if (!saveModalOpen) return
+    const workspaceId = imageSaveForm.workspaceId
+    const workspace = workspaces.find((w) => w.id === workspaceId)
+    if (!workspace) {
+      setImageSaveOptions({ nodes: [], categories: [], topics: [] })
+      setImageSaveOptionsLoading(false)
+      return
+    }
+    let cancelled = false
+    setImageSaveOptionsLoading(true)
+    setImageSaveError('')
+    Promise.all([
+      fetchTreeNodes(workspace.platform, workspace.id),
+      fetchCategories(workspace.id, workspace.platform),
+    ])
+      .then(([nodes, categories]) => {
+        if (cancelled) return
+        const activeCategories = (categories || []).filter((c) => c.is_active)
+        setImageSaveOptions({ nodes: nodes || [], categories: activeCategories, topics: [] })
+        setImageSaveForm((prev) => {
+          if (prev.workspaceId !== workspaceId) return prev
+          const currentNodeId = workspace.id === currentWorkspace?.id && activeView.startsWith('node:')
+            ? activeView.split(':').slice(1).join(':')
+            : ''
+          let recentNodeId = ''
+          try { recentNodeId = localStorage.getItem(recentSaveNodeKey(workspace.id)) || '' } catch {}
+          // 默认推荐顺序：当前所在目录 → 上次入库用的目录 → 第一个目录（扁平列表，不展开整树）
+          const nodeId = [prev.nodeId, currentNodeId, recentNodeId].find((id) => id && (nodes || []).some((n) => n.id === id))
+            || nodes?.[0]?.id
+            || ''
+          const category = prev.category === '其他分类' || activeCategories.some((c) => c.name === prev.category)
+            ? prev.category
+            : activeCategories[0]?.name || '其他分类'
+          return { ...prev, nodeId, category }
+        })
+      })
+      .catch((err) => {
+        if (!cancelled) setImageSaveError(`目录或分类加载失败：${err?.message || '请稍后重试'}`)
+      })
+      .finally(() => {
+        if (!cancelled) setImageSaveOptionsLoading(false)
+      })
+    return () => { cancelled = true }
+  }, [saveModalOpen, imageSaveForm.workspaceId, workspaces, activeView, currentWorkspace?.id])
+
+  // 阶段目录变化后拉取该目录下的专题（「所属专题目录」可选，不展开整棵树）
+  useEffect(() => {
+    if (!saveModalOpen) return
+    const nodeId = imageSaveForm.nodeId
+    const workspace = workspaces.find((w) => w.id === imageSaveForm.workspaceId)
+    if (!nodeId || !workspace || workspace.platform !== currentPlatform) {
+      setImageSaveOptions((prev) => ({ ...prev, topics: [] }))
+      return
+    }
+    let cancelled = false
+    fetchTopicsByStage(nodeId)
+      .then((rows) => {
+        if (cancelled) return
+        setImageSaveOptions((prev) => ({ ...prev, topics: rows || [] }))
+        setImageSaveForm((prev) => {
+          if (prev.nodeId !== nodeId || !prev.topicId) return prev
+          // 已选专题不在当前目录下时清空，避免把笔记写到错的专题
+          const exists = (rows || []).some((t) => t.id === prev.topicId)
+          return exists ? prev : { ...prev, topicId: '' }
+        })
+      })
+      .catch(() => {
+        if (!cancelled) setImageSaveOptions((prev) => ({ ...prev, topics: [] }))
+      })
+    return () => { cancelled = true }
+  }, [saveModalOpen, imageSaveForm.nodeId, imageSaveForm.workspaceId, workspaces, currentPlatform])
+
+  const handleImageSave = async () => {
+    if (imageSavingRef.current) return
+    const image = imageMessages.find((m) => m.id === imageSaveTargetId)
+    const workspace = workspaces.find((w) => w.id === imageSaveForm.workspaceId)
+    const node = imageSaveOptions.nodes.find((n) => n.id === imageSaveForm.nodeId)
+    const resourceName = imageSaveForm.name.trim()
+    if (!image || image.imageStatus !== 'ready' || !image.file || !image.description) {
+      setImageSaveError('图片识别结果不可用，请重新选择图片')
+      return
+    }
+    if (imageSaveMode === 'create' && image.saved) return
+    if (imageSaveMode !== 'create' && !image.saved) {
+      setImageSaveError('该图片尚未存入知识库，请先执行「存入知识库」')
+      return
+    }
+    if (!workspace) {
+      setImageSaveError('请选择知识库 / 工作区')
+      return
+    }
+    if (!node) {
+      setImageSaveError('请选择有效的阶段目录')
+      return
+    }
+    if (!resourceName) {
+      setImageSaveError('请输入资源名称')
+      return
+    }
+
+    // 按勾选片段拼检索正文：未勾选的内容不写库
+    const segments = imageSaveForm.segments || DEFAULT_SAVE_SEGMENTS
+    const latestQa = collectLatestImageQa(image.id)
+    const { theme, analysis } = splitImageSummary(image.summary || image.content)
+    const searchText = buildImageSearchText(
+      { ...segments, latest: !!segments.latest && !!latestQa },
+      { theme, analysis, full: image.description, qa: latestQa },
+    )
+    if (!String(searchText || '').trim()) {
+      setImageSaveError('至少保留一个文本片段，否则该图片无法被检索')
+      return
+    }
+
+    imageSavingRef.current = true
+    setImageSaving(true)
+    setImageSaveError('')
+    setImageSaveCancelled(false)
+    const selectedTopic = imageSaveOptions.topics.find((t) => t.id === imageSaveForm.topicId) || null
+    const baseLabel = `${workspace.name || workspace.platform} / ${node.name} / ${imageSaveForm.category || '其他分类'}`
+    const savedLabel = selectedTopic ? `${baseLabel} / 专题：${selectedTopic.title}` : baseLabel
+    // 专题笔记：选中专题时，把勾选的分析文字同步写成一篇文章（图片作为附件）
+    const syncTopicArticle = async ({ fileUrl, path, existingArticleId }) => {
+      if (!selectedTopic) return existingArticleId || ''
+      const payload = {
+        topicId: selectedTopic.id,
+        title: resourceName,
+        content: searchText,
+        summary: theme || String(searchText).slice(0, 120),
+        tags: imageSaveForm.isP0 ? 'P0' : null,
+        wordCount: String(searchText).length,
+        attachmentPath: path,
+        attachmentUrl: fileUrl,
+        attachmentName: image.file.name,
+      }
+      if (existingArticleId) {
+        await updateKbArticle(existingArticleId, payload)
+        return existingArticleId
+      }
+      const created = await insertKbArticle(payload)
+      return created?.id || ''
+    }
+    try {
+      // 更新：只改这一条资源的正文与元信息，不重传文件、不新增记录
+      if (imageSaveMode === 'update') {
+        const updated = await updateStageResource(image.saved.resourceId, {
+          name: resourceName,
+          category: imageSaveForm.category || '其他分类',
+          nodeId: node.id,
+          searchText,
+          tags: imageSaveForm.isP0 ? 'P0' : null,
+        })
+        // 已选专题：有旧笔记就更新，没有就补建一篇
+        let articleId = image.saved.articleId || ''
+        let articleError = ''
+        try {
+          articleId = await syncTopicArticle({
+            fileUrl: image.saved.fileUrl,
+            path: image.saved.storagePath,
+            existingArticleId: articleId,
+          })
+        } catch (articleErr) {
+          articleError = articleErr?.message || '专题笔记写入失败'
+          console.error('[AI图片入库] 专题笔记更新失败:', articleErr)
+        }
+        patchImageMessage(image.id, {
+          saved: {
+            ...image.saved,
+            nodeId: node.id,
+            workspaceId: workspace.id,
+            platform: workspace.platform,
+            name: updated?.name || resourceName,
+            category: updated?.category || imageSaveForm.category || '其他分类',
+            isP0: !!imageSaveForm.isP0,
+            topicId: selectedTopic?.id || image.saved.topicId || '',
+            articleId,
+            segments: { ...segments },
+            searchText,
+            label: savedLabel,
+          },
+          saveError: '',
+        })
+        setImageMessages((prev) => [...prev, {
+          role: 'ai',
+          id: `image-updated-${Date.now()}`,
+          kind: 'image-hint',
+          content: `已更新：${savedLabel}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`,
+          results: [],
+        }])
+        setImageSaveTargetId('')
+        setSaveModalOpen(false)
+        try {
+          onImageSaved?.({
+            entry: {
+              id: image.saved.resourceId,
+              nodeId: node.id,
+              title: resourceName,
+              category: imageSaveForm.category || '其他分类',
+              updated: formatDate(updated?.created_at || new Date().toISOString()),
+              type: '上传',
+              fileType: image.saved.fileType || 'png',
+              fileName: image.saved.fileName || image.fileName,
+              fileUrl: image.saved.fileUrl,
+              objectPath: image.saved.storagePath,
+              view: 'forms',
+              downloadable: true,
+              source: 'kb_stage_resources',
+            },
+            platform: workspace.platform,
+            workspaceId: workspace.id,
+            nodeId: node.id,
+            mode: 'update',
+          })
+        } catch (refreshErr) {
+          console.warn('[AI图片入库] 更新成功，但局部刷新失败:', refreshErr)
+        }
+        return
+      }
+
+      // 新建 / 另存：另存复用已上传的文件，不重复占存储
+      let fileUrl = imageSaveMode === 'copy' ? (image.saved?.fileUrl || '') : ''
+      let path = imageSaveMode === 'copy' ? (image.saved?.storagePath || '') : ''
+      let ext = imageSaveMode === 'copy' ? (image.saved?.fileType || 'png') : ''
+      let uploadedByThisSave = false
+      if (!fileUrl || !path) {
+        ext = (image.file.name.split('.').pop() || 'png').toLowerCase()
+        const rand = Math.random().toString(36).slice(2, 8)
+        const objectPath = `stage-resources/${Date.now()}-${rand}.${ext}`
+        const uploaded = await uploadFile(objectPath, image.file)
+        fileUrl = uploaded.url
+        path = uploaded.path
+        uploadedByThisSave = true
+      }
+
+      let saved
+      try {
+        saved = await insertStageResource({
+          platform: workspace.platform,
+          nodeId: node.id,
+          name: resourceName,
+          fileName: image.file.name,
+          fileType: ext,
+          size: `${(image.file.size / 1024).toFixed(1)} KB`,
+          fileUrl,
+          storagePath: path,
+          category: imageSaveForm.category || '其他分类',
+          searchText,
+          tags: imageSaveForm.isP0 ? 'P0' : null,
+        })
+      } catch (dbErr) {
+        if (uploadedByThisSave) {
+          try { await removeFile(path) } catch (rollbackErr) {
+            console.warn('[AI图片入库] 数据库写入失败后，存储文件回滚失败:', rollbackErr)
+          }
+        }
+        throw dbErr
+      }
+
+      // 记住本次入库目录，下次默认推荐
+      try { localStorage.setItem(recentSaveNodeKey(workspace.id), node.id) } catch {}
+
+      // 选中专题时同步生成该专题下的一篇笔记（图片作为附件）
+      let articleId = ''
+      let articleError = ''
+      try {
+        articleId = await syncTopicArticle({
+          fileUrl: saved.file_url || fileUrl,
+          path: saved.storage_path || path,
+          existingArticleId: '',
+        })
+      } catch (articleErr) {
+        articleError = articleErr?.message || '专题笔记写入失败'
+        console.error('[AI图片入库] 专题笔记写入失败:', articleErr)
+      }
+
+      const entry = {
+        id: saved.id,
+        nodeId: node.id,
+        title: saved.name || resourceName,
+        category: saved.category || '其他分类',
+        updated: formatDate(saved.created_at),
+        type: '上传',
+        fileType: saved.file_type || ext,
+        fileName: saved.file_name || image.file.name,
+        fileUrl: saved.file_url || fileUrl,
+        objectPath: saved.storage_path || path,
+        view: 'forms',
+        downloadable: true,
+        source: 'kb_stage_resources',
+      }
+      if (imageSaveMode === 'copy') {
+        // 另存只新增记录，不改变原资源的「已存入」指向
+        patchImageMessage(image.id, { saveError: '' })
+        setImageMessages((prev) => [...prev, {
+          role: 'ai',
+          id: `image-copied-${saved.id}`,
+          kind: 'image-hint',
+          content: `已另存为：${savedLabel}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`,
+          results: [],
+        }])
+      } else {
+        // 入库结果写回该条图片消息（含内容签名，用于判断后续是否有新分析）
+        patchImageMessage(image.id, {
+          saved: {
+            resourceId: saved.id,
+            nodeId: node.id,
+            workspaceId: workspace.id,
+            platform: workspace.platform,
+            name: saved.name || resourceName,
+            category: saved.category || imageSaveForm.category || '其他分类',
+            isP0: !!imageSaveForm.isP0,
+            topicId: selectedTopic?.id || '',
+            articleId,
+            fileType: saved.file_type || ext,
+            fileName: saved.file_name || image.file.name,
+            fileUrl: saved.file_url || fileUrl,
+            storagePath: saved.storage_path || path,
+            segments: { ...segments },
+            searchText,
+            label: savedLabel,
+          },
+          saveError: '',
+        })
+        setImageMessages((prev) => [...prev, {
+          role: 'ai',
+          id: `image-saved-${saved.id}`,
+          kind: 'image-hint',
+          content: `已存入：${savedLabel}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`,
+          results: [],
+        }])
+      }
+      setImageSaveTargetId('')
+      setSaveModalOpen(false)
+      try {
+        onImageSaved?.({ entry, platform: workspace.platform, workspaceId: workspace.id, nodeId: node.id })
+      } catch (refreshErr) {
+        console.warn('[AI图片入库] 保存成功，但局部刷新失败:', refreshErr)
+      }
+    } catch (err) {
+      // 主动取消（AbortError）不算入库失败：不写红色系统错误，也不把消息标记为保存失败
+      if (err?.name === 'AbortError') {
+        console.warn('[AI图片入库] 保存已取消:', err)
+        setImageSaveCancelled(true)
+        setImageSaveError('操作已取消，图片和表单已保留，可再次点击「确认存入」')
+      } else {
+        console.error('[AI图片入库] 保存失败:', err)
+        const failMsg = err?.message || '存入失败，请重试'
+        setImageSaveCancelled(false)
+        setImageSaveError(failMsg)
+        // 失败原因也回到对话区，并保留该图片消息供重试（存储文件已回滚，不会写半条数据）
+        if (image?.id) patchImageMessage(image.id, { saveError: failMsg })
+      }
+    } finally {
+      imageSavingRef.current = false
+      setImageSaving(false)
+    }
+  }
+
   const sendMessage = () => {
     const text = input.trim()
-    if (!text || robotState === 'thinking') return
-    setMessages((prev) => [...prev, { role: 'user', content: text }])
-    setInput('')
+    if (!text || isAnalyzing || imageProcessing) return
+
+    // 图片识别 Tab：统一走图片追问（含「存入知识库」操作意图识别，命中后不调 RAG）
+    if (activeTab === 'image') {
+      sendImageFollowUp(text)
+      return
+    }
+
+    // 知识问答 Tab：只带文字历史，不带任何图片上下文
+    setQaMessages((prev) => [...prev, { role: 'user', content: text }])
+    setQaInput('')
     recordHistory(text, 'free')
-    runThinkingFlow(() => buildRetrievalAnswer(text))
+    runThinkingFlow(() => buildRetrievalAnswer(text, null))
+  }
+
+  // 图片识别 Tab 的追问 / 存入意图
+  const sendImageFollowUp = (rawText) => {
+    const text = String(rawText || '').trim()
+    if (!text || isAnalyzing) return
+
+    // 1) 操作意图：存入知识库 / 保存 / 归档 → 不发检索请求，直接打开入库弹窗
+    if (isSaveIntent(text)) {
+      setImageMessages((prev) => [...prev, { role: 'user', content: text }])
+      setImageInput('')
+      const target = [...imageMessages].reverse().find((m) => m.kind === 'image-chat' && m.imageStatus === 'ready')
+      if (!target?.description) {
+        setImageMessages((prev) => [...prev, {
+          role: 'ai', kind: 'image-hint', content: '请先上传一张图片并完成识别，再存入知识库。', results: [],
+        }])
+        return
+      }
+      if (target.saved) {
+        // 已存入：有新增分析走更新，没有则只提示，不重复写库
+        if (!hasNewSavedContent(target)) {
+          notify?.('当前内容已存入，无新增内容')
+          setImageMessages((prev) => [...prev, {
+            role: 'ai', kind: 'image-hint', content: '当前内容已存入，无新增内容；如需沉淀新结论，请先在对话中继续追问。', results: [],
+          }])
+          return
+        }
+        openImageSave(target, 'update')
+        setImageMessages((prev) => [...prev, {
+          role: 'ai', kind: 'image-hint', content: '已为你打开更新设置，可把最新分析合并进已存入的资源。', results: [],
+        }])
+        return
+      }
+      openImageSave(target, 'create')
+      setImageMessages((prev) => [...prev, {
+        role: 'ai', kind: 'image-hint', content: '已为你打开入库设置，确认保存位置后即可存入知识库。', results: [],
+      }])
+      return
+    }
+
+    // 2) 尚无图片上下文：提示先上传，不发起检索
+    if (!imageContext?.description) {
+      setImageMessages((prev) => [...prev,
+        { role: 'user', content: text },
+        { role: 'ai', kind: 'image-hint', content: '请先在上方上传图片，我会基于图片内容回答你的追问。', results: [] },
+      ])
+      setImageInput('')
+      return
+    }
+
+    // 3) 正常追问：携带当前图片上下文 + 本 Tab 最近历史
+    setImageMessages((prev) => [...prev, { role: 'user', content: text }])
+    setImageInput('')
+    recordHistory(text, 'free', 'image')
+    runThinkingFlow(() => buildRetrievalAnswer(text, {
+      previewUrl: imageContext.previewUrl,
+      source: {
+        type: 'resource',
+        sourceType: 'temporary-image',
+        temporary: true,
+        id: imageContext.messageId || 'temp-image-session',
+        title: imageContext.fileName,
+        fileName: imageContext.fileName,
+        fileType: imageContext.fileType,
+        category: '临时图片',
+        content: imageContext.contextText,
+      },
+    }))
+  }
+
+  // 上传区 / 拖拽 / 粘贴统一入口（仅图片识别 Tab）
+  useEffect(() => {
+    if (!open || activeTab !== 'image') return
+    const onPaste = (e) => {
+      const files = Array.from(e.clipboardData?.files || [])
+      const file = files.find((f) => String(f.type || '').startsWith('image/'))
+      if (!file) return
+      e.preventDefault()
+      handleImageFile(file)
+    }
+    document.addEventListener('paste', onPaste)
+    return () => document.removeEventListener('paste', onPaste)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, activeTab, isAnalyzing])
+
+  const handleDrop = (e) => {
+    if (activeTab !== 'image') return
+    e.preventDefault()
+    const file = Array.from(e.dataTransfer?.files || []).find((f) => String(f.type || '').startsWith('image/'))
+    if (file) handleImageFile(file)
   }
 
   const handleKeyDown = (e) => {
@@ -7751,10 +9147,10 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
       })
       if (!upResp.ok) throw new Error(`写入检索正文失败（HTTP ${upResp.status}）`)
       setRetriedSourceIds((prev) => ({ ...prev, [r.id]: true }))
-      setAppToast?.('图片已解析，可用于检索')
+      notify?.('图片已解析，可用于检索')
     } catch (e) {
       console.warn('[retryDescribeImage] 失败:', e?.message || e)
-      setAppToast?.(`解析失败：${e?.message || '请稍后重试'}`)
+      notify?.(`解析失败：${e?.message || '请稍后重试'}`)
     } finally {
       setRetryingSourceIds((prev) => {
         const next = { ...prev }
@@ -7766,20 +9162,42 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
 
   // 附件卡片：圆角浅色背景 + 图标/名称/文件名/分类 + 预览/下载小按钮
   const renderResourceCard = (r, j) => {
+    if (r.sourceType === 'temporary-image' && r.temporary) {
+      return (
+        <div key={r.id || j} className="rounded-xl border border-blue-100/80 bg-blue-50/60 p-3">
+          <div className="flex items-start gap-2.5">
+            {r.previewUrl ? (
+              <img src={r.previewUrl} alt={r.fileName || r.title} className="h-12 w-12 shrink-0 rounded-lg border border-blue-100 object-cover" />
+            ) : (
+              <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg bg-white text-sky-600">
+                <FileIcon className="h-5 w-5" />
+              </span>
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-sm font-medium text-gray-800">{r.title || r.fileName}</div>
+              <div className="mt-0.5 truncate text-xs text-gray-400">{r.fileName}</div>
+              <span className="mt-1.5 inline-block rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-blue-600">临时图片</span>
+            </div>
+          </div>
+          {r.content && <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-gray-500">{r.content}</p>}
+        </div>
+      )
+    }
+
     const { Icon, cls, bg } = resourceIconMeta(r)
     // 判断预览所需字段是否齐全
     const canPreview = !!(r.id && (r.fileUrl || r.fileName))
     const handleCardClick = () => {
       if (!canPreview) {
         console.warn('[RAG source] 附件缺少预览字段，无法定位来源:', r)
-        setAppToast?.('无法定位来源，缺少文件 ID 或下载地址')
+        notify?.('无法定位来源，缺少文件 ID 或下载地址')
         return
       }
       try {
         setPreviewResource({ id: r.id, fileName: r.fileName || r.title, name: r.title, fileUrl: r.fileUrl || '' })
       } catch (err) {
         console.warn('[RAG source] 打开预览失败:', err)
-        setAppToast?.('打开文件预览失败')
+        notify?.('打开文件预览失败')
       }
     }
     return (
@@ -7868,7 +9286,7 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
       if (!canNavigate) {
         // 缺 ID：不静默，打印完整字段 + Toast 提示
         console.warn('[RAG source] 来源缺少跳转字段，无法定位来源:', r)
-        setAppToast?.('无法定位来源，缺少必要的 ID 字段')
+        notify?.('无法定位来源，缺少必要的 ID 字段')
         return
       }
       try {
@@ -7877,7 +9295,7 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
         else if (r.type === 'article' && r.stageNo && r.topicId && r.articleId) onNavigate(`article:${r.stageNo}:${r.topicId}:custom:${r.articleId}`)
       } catch (err) {
         console.warn('[RAG source] 跳转失败:', err)
-        setAppToast?.('跳转来源页面失败')
+        notify?.('跳转来源页面失败')
       }
     }
     return (
@@ -7928,6 +9346,17 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
       <span className="min-w-0 flex-1 truncate text-sm text-gray-700">{r.title}</span>
       <ArrowRightIcon className="h-3.5 w-3.5 shrink-0 text-gray-300" />
     </button>
+  )
+
+  // 入库弹窗派生状态：当前勾选片段、是否有最新问答、是否至少保留一个文本片段
+  const saveSegments = imageSaveForm.segments || DEFAULT_SAVE_SEGMENTS
+  const saveTargetMessage = imageMessages.find((m) => m.id === imageSaveTargetId) || null
+  const saveLatestQa = saveTargetMessage ? collectLatestImageQa(saveTargetMessage.id) : null
+  const saveHasTextSegment = !!(
+    saveSegments.overview
+    || saveSegments.analysis
+    || (saveSegments.latest && saveLatestQa)
+    || saveSegments.full
   )
 
   return (
@@ -7982,43 +9411,49 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
 
       {/* 对话面板 */}
       {open && (
-        <div ref={panelRef} className="kb-ai-panel-in fixed bottom-6 right-6 z-[110] flex h-[620px] w-[480px] flex-col overflow-hidden rounded-2xl bg-white shadow-[0_0_30px_rgba(37,99,235,0.2)]">
-          {/* 头部：机器人小头像 + 标题 + 状态 + 新建/关闭 */}
+        <div
+          ref={panelRef}
+          onDragOver={(e) => { if (activeTab === 'image') e.preventDefault() }}
+          onDrop={handleDrop}
+          className="kb-ai-panel-in fixed bottom-6 right-6 z-[110] flex h-[620px] w-[480px] flex-col overflow-hidden rounded-2xl bg-white shadow-[0_0_30px_rgba(37,99,235,0.2)]"
+        >
+          {/* 头部：头像 + 标题 + 历史 / 清空 / 关闭（Tab 胶囊在输入框上方） */}
           <div className="flex items-center gap-3 border-b border-gray-100 bg-white px-4 py-3">
-            <AIRobotAvatar size="sm" />
-            <div className="min-w-0 flex-1">
-              <h3 className="truncate text-sm font-semibold text-gray-900">AI 知识助手</h3>
-              <p className="truncate text-xs text-gray-400">
-                {workspaces.length === 0 ? '未创建工作空间' : currentWorkspace?.name || currentPlatform}
-              </p>
-            </div>
-            <button
-              onClick={() => setShowHistory((v) => !v)}
-              title="历史询问"
-              className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
-                showHistory ? 'bg-blue-50 text-blue-600' : 'text-gray-400 hover:bg-gray-100 hover:text-gray-600'
-              }`}
-            >
-              <ClockIcon className="h-4 w-4" />
-            </button>
-            <button
-              onClick={clearChat}
-              title="新建对话 / 清空聊天记录"
-              className="flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 transition hover:bg-gray-100 hover:text-gray-600"
-            >
-              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-                <path d="M12 5v14M5 12h14" />
-              </svg>
-            </button>
-            <button
-              onClick={() => setOpen(false)}
-              title="关闭"
-              className="flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 transition hover:bg-gray-100 hover:text-gray-600"
-            >
-              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M6 6l12 12M18 6L6 18" />
-              </svg>
-            </button>
+              <AIRobotAvatar size="sm" />
+              <div className="min-w-0 flex-1">
+                <h3 className="truncate text-sm font-semibold text-gray-900">AI 知识助手</h3>
+                <p className="truncate text-xs text-gray-400">
+                  {workspaces.length === 0 ? '未创建工作空间' : currentWorkspace?.name || currentPlatform}
+                </p>
+              </div>
+              {/* 历史询问：两个 Tab 共用入口，列表内按标签区分来源 */}
+              <button
+                onClick={() => setShowHistory((v) => !v)}
+                title="历史询问"
+                className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
+                  showHistory ? 'bg-blue-50 text-blue-600' : 'text-gray-400 hover:bg-gray-100 hover:text-gray-600'
+                }`}
+              >
+                <ClockIcon className="h-4 w-4" />
+              </button>
+              <button
+                onClick={clearChat}
+                title="新建对话 / 清空当前会话"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 transition hover:bg-gray-100 hover:text-gray-600"
+              >
+                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+              </button>
+              <button
+                onClick={() => setOpen(false)}
+                title="关闭"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 transition hover:bg-gray-100 hover:text-gray-600"
+              >
+                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 6l12 12M18 6L6 18" />
+                </svg>
+              </button>
           </div>
 
           {/* 内容区：欢迎卡片 + 快捷问题（未对话） 或 消息列表（已对话） */}
@@ -8048,92 +9483,395 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
                   <PageState type="empty" compact title="暂无历史询问" description="去问问小知吧" />
                 ) : (
                   <div className="space-y-2">
-                    {history.map((h, i) => (
-                      <button
-                        key={`${h.ts}-${i}`}
-                        onClick={() => askFromHistory(h)}
-                        disabled={robotState === 'thinking'}
-                        className="group flex w-full items-center gap-3 rounded-xl border border-gray-100 bg-white px-3.5 py-3 text-left shadow-sm transition hover:border-blue-200 hover:shadow disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        <ClockIcon className="h-4 w-4 shrink-0 text-gray-300 transition group-hover:text-blue-500" />
-                        <span className="min-w-0 flex-1 truncate text-sm font-medium text-gray-700">{h.text}</span>
-                        <span
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            removeHistory(h.ts)
-                          }}
-                          title="删除该条历史"
-                          className="shrink-0 rounded-md p-1 text-gray-300 transition hover:bg-red-50 hover:text-red-500"
+                    {history.map((h, i) => {
+                      const isImage = h.tab === 'image'
+                      const title = h.title || h.text
+                      const showSub = !!String(h.text || '').trim() && h.text !== title
+                      return (
+                        <button
+                          key={`${h.ts}-${i}`}
+                          onClick={() => askFromHistory(h)}
+                          disabled={isAnalyzing}
+                          className="group flex w-full items-center gap-3 rounded-xl border border-gray-100 bg-white px-3.5 py-3 text-left shadow-sm transition hover:border-blue-200 hover:shadow disabled:cursor-not-allowed disabled:opacity-50"
                         >
-                          <TrashIcon className="h-4 w-4" />
-                        </span>
-                        <svg className="h-4 w-4 shrink-0 text-gray-300 transition group-hover:text-blue-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-                          <path d="M9 18l6-6-6-6" />
-                        </svg>
-                      </button>
-                    ))}
+                          {/* 图片会话回放缩略图；知识问答用时钟图标占位 */}
+                          {isImage && h.thumbnail ? (
+                            <img
+                              src={h.thumbnail}
+                              alt={title}
+                              className="h-10 w-10 shrink-0 rounded-lg border border-gray-100 object-cover"
+                            />
+                          ) : (
+                            <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg ${isImage ? 'bg-sky-50 text-sky-600' : 'bg-blue-50 text-blue-600'}`}>
+                              {isImage ? <FileIcon className="h-4 w-4" /> : <ClockIcon className="h-4 w-4" />}
+                            </span>
+                          )}
+                          <span className="min-w-0 flex-1">
+                            <span className="flex items-center gap-1.5">
+                              <span
+                                className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                                  isImage ? 'bg-sky-50 text-sky-600' : 'bg-blue-50 text-blue-600'
+                                }`}
+                              >
+                                {isImage ? '图片识别' : '知识问答'}
+                              </span>
+                              {isImage && h.saved && (
+                                <span className="shrink-0 rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600">已存入</span>
+                              )}
+                              <span className="truncate text-sm font-medium text-gray-700">{title}</span>
+                            </span>
+                            <span className="mt-1 flex items-center gap-2 text-[11px] text-gray-400">
+                              <span className="shrink-0">{formatHistoryTime(h.ts)}</span>
+                              {showSub && <span className="min-w-0 truncate">{h.text}</span>}
+                            </span>
+                          </span>
+                          <span
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              removeHistory(h.ts)
+                            }}
+                            title="删除该条历史"
+                            className="shrink-0 rounded-md p-1 text-gray-300 transition hover:bg-red-50 hover:text-red-500"
+                          >
+                            <TrashIcon className="h-4 w-4" />
+                          </span>
+                          <svg className="h-4 w-4 shrink-0 text-gray-300 transition group-hover:text-blue-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M9 18l6-6-6-6" />
+                          </svg>
+                        </button>
+                      )
+                    })}
                   </div>
                 )}
               </div>
             ) : messages.length === 0 ? (
-              <div className="flex flex-col gap-4">
-                {/* 欢迎卡片 */}
-                <div className="rounded-2xl border border-blue-100 bg-gradient-to-br from-blue-50 to-sky-100 p-4 shadow-sm">
-                  <div className="flex items-center gap-1.5">
-                    <svg className="h-4 w-4" viewBox="0 0 97 91" fill="none">
-                      <path d="M66.3355 33.0343L42.0799 24.1579L33.1677 0L24.2555 24.1579L0 33.0343L24.2555 41.9106L33.1677 66.0685L42.0799 41.9106L66.3355 33.0343Z" fill="url(#linear_fill_289_1)" />
-                      <path d="M97.0001 66.0685L78.694 59.3694L71.9678 41.137L65.2416 59.3694L46.9355 66.0685L65.2416 72.7676L71.9678 91L78.694 72.7676L97.0001 66.0685Z" fill="url(#linear_fill_289_2)" />
-                      <defs>
-                        <linearGradient id="linear_fill_289_1" x1="33.1677" y1="66.0686" x2="33.1677" y2="0" gradientUnits="userSpaceOnUse">
-                          <stop offset="0" stopColor="#3461E5" />
-                          <stop offset="1" stopColor="#82A1FF" />
-                        </linearGradient>
-                        <linearGradient id="linear_fill_289_2" x1="71.9678" y1="91" x2="71.9678" y2="41.137" gradientUnits="userSpaceOnUse">
-                          <stop offset="0" stopColor="#3461E5" />
-                          <stop offset="1" stopColor="#82A1FF" />
-                        </linearGradient>
-                      </defs>
-                    </svg>
-                    <span className="text-xs font-medium text-blue-600">知识库向导</span>
-                  </div>
-                  <h2 className="mt-3 text-xl font-bold text-gray-900">你好，我是小知</h2>
-                  <p className="mt-1.5 text-sm leading-relaxed text-gray-500">
-                    不知道从哪开始？我可以帮你查看知识库目录，或找到下一步操作。
-                  </p>
-                </div>
-
-                {/* 快捷问题列表 */}
-                {quickQuestions.map((q) => (
-                  <button
-                    key={q.key}
-                    onClick={(e) => handleQuickQuestion(q.key, q.text, e)}
-                    disabled={robotState === 'thinking'}
-                    className="group flex w-full items-center gap-3 rounded-xl border border-gray-100 bg-white px-3.5 py-3 text-left shadow-sm transition hover:border-blue-200 hover:shadow disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {q.icon}
-                    <span className="min-w-0 flex-1 truncate text-sm font-medium text-gray-700">{q.text}</span>
-                    <svg className="h-4 w-4 shrink-0 text-gray-300 transition group-hover:text-blue-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M9 18l6-6-6-6" />
-                    </svg>
-                  </button>
-                ))}
-              </div>
+              activeTab === 'image' ? (
+                <ImageTabWelcome
+                  onPick={() => imageInputRef.current?.click()}
+                  disabled={isAnalyzing}
+                  hint={imageUploadHint}
+                />
+              ) : (
+                <QaWelcomePanel questions={quickQuestions} onAsk={handleQuickQuestion} disabled={isAnalyzing} />
+              )
             ) : (
               <div className="space-y-3">
                 {messages.map((m, i) => {
                   if (m.role === 'user') {
+                    const hasImage = !!(m.imageThumbnail || m.imageUrl || m.fileName)
+                    const openImagePreview = () => {
+                      if (!m.imageUrl) { notify?.('原图已过期，仅保留概览与文字内容'); return }
+                      setPreviewResource({ id: '', fileName: m.fileName || '图片', name: m.fileName || '图片', previewUrl: m.imageUrl })
+                    }
                     return (
                       <div
                         key={i}
                         className="flex justify-end"
                         ref={i === messages.length - 1 ? userMsgAnchorRef : null}
                       >
-                        <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-blue-600 px-3.5 py-2.5 text-sm text-white shadow-sm">
-                          {m.content}
+                        <div className="flex max-w-[80%] flex-col items-end gap-1.5">
+                          {hasImage && (
+                            <button
+                              type="button"
+                              onClick={openImagePreview}
+                              title={m.imageUrl ? '点击预览图片' : (m.fileName || '图片')}
+                              className={`flex items-center gap-2 rounded-xl border border-blue-100 bg-blue-50/70 p-1.5 pr-2.5 text-left transition ${
+                                m.imageUrl ? 'cursor-pointer hover:border-blue-300 hover:bg-blue-50' : 'cursor-default'
+                              }`}
+                            >
+                              {m.imageThumbnail ? (
+                                <img src={m.imageThumbnail} alt={m.fileName || '图片'} className="h-10 w-10 shrink-0 rounded-lg border border-white object-cover" />
+                              ) : (
+                                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-white text-sky-600">
+                                  <FileIcon className="h-4 w-4" />
+                                </span>
+                              )}
+                              <span className="max-w-[150px] truncate text-xs font-medium text-gray-600">{m.fileName || '图片'}</span>
+                            </button>
+                          )}
+                          {!!String(m.content || '').trim() && (
+                            <div className="whitespace-pre-wrap rounded-2xl rounded-br-sm bg-blue-600 px-3.5 py-2.5 text-sm text-white shadow-sm">
+                              {m.content}
+                            </div>
+                          )}
                         </div>
                       </div>
                     )
                   }
+
+                  // 图片消息：理解中 / 概览（含继续提问、存入知识库）/ 失败重试，全部在对话区内完成
+                  if (m.kind === 'image-chat') {
+                    const isDescribing = m.imageStatus === 'describing'
+                    const isError = m.imageStatus === 'error'
+                    const openPreview = () => {
+                      if (!m.imageUrl) { notify?.('原图已过期，仅保留概览与文字内容'); return }
+                      setPreviewResource({ id: '', fileName: m.fileName || '图片', name: m.fileName || '图片', previewUrl: m.imageUrl })
+                    }
+                    return (
+                      <div key={i} className="flex justify-start">
+                        <div className="w-full max-w-[92%] rounded-2xl rounded-bl-sm border border-gray-100 bg-white px-3.5 py-3 shadow-sm">
+                          <div className="flex items-center gap-1.5">
+                            <XiaozhiSpark />
+                            <span className="text-xs font-medium text-blue-600">{isDescribing ? '小知正在理解图片…' : '小知回答'}</span>
+                          </div>
+                          {isDescribing ? (
+                            <div className="mt-1.5 flex items-center gap-2 text-sm text-gray-500">
+                              <span className="flex items-center gap-1">
+                                <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-gray-400" />
+                                <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-gray-400" style={{ animationDelay: '0.15s' }} />
+                                <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-gray-400" style={{ animationDelay: '0.3s' }} />
+                              </span>
+                              小知正在理解图片…
+                            </div>
+                          ) : isError ? (
+                            <div className="mt-1.5">
+                              <p className="text-sm text-red-500">图片未解析成功：{m.content || '请稍后重试'}</p>
+                              {m.file && (
+                                <button
+                                  type="button"
+                                  onClick={() => retryImageUnderstanding(m.id)}
+                                  className="mt-2 rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
+                                >
+                                  重新识别
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <>
+                              {/* 默认只展示精简概览：最多 8 行，超出裁切；完整识别内容放进折叠区 */}
+                              <div
+                                className="mt-1.5 space-y-1.5 overflow-hidden"
+                                style={expandedImageFull[m.id] ? undefined : { maxHeight: '10.5rem' }}
+                              >
+                                {String(m.content || '').split(/\n+/).map((s) => s.trim()).filter(Boolean).map((p, k) => (
+                                  <p key={k} className="whitespace-pre-wrap text-sm leading-relaxed text-gray-700">{renderInlineMarkdown(p)}</p>
+                                ))}
+                              </div>
+                              {!!m.fullDescription && m.fullDescription !== m.content && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setExpandedImageFull((prev) => ({ ...prev, [m.id]: !prev[m.id] }))}
+                                    className="mt-1.5 text-xs font-medium text-blue-600 transition hover:text-blue-700"
+                                  >
+                                    {expandedImageFull[m.id] ? '收起完整识别内容' : '展开完整识别内容'}
+                                  </button>
+                                  {expandedImageFull[m.id] && (
+                                    <div className="scrollbar-thin mt-1.5 max-h-48 overflow-y-auto whitespace-pre-wrap rounded-lg bg-gray-50 px-2.5 py-2 text-xs leading-5 text-gray-500">
+                                      {m.fullDescription}
+                                    </div>
+                                  )}
+                                </>
+                              )}
+                              {!!m.saveError && (
+                                <div className="mt-2 rounded-lg bg-red-50 px-2.5 py-1.5 text-[11px] text-red-600">
+                                  存入失败：{m.saveError}
+                                </div>
+                              )}
+                              {/* 推荐追问：图片识别完成后的常见继续问法 */}
+                              {!m.saved && (
+                                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                                  {IMAGE_FOLLOW_UPS.map((q) => (
+                                    <button
+                                      key={q}
+                                      type="button"
+                                      onClick={() => sendImageFollowUp(q)}
+                                      disabled={isAnalyzing}
+                                      className="rounded-full border border-blue-100 bg-blue-50/60 px-2.5 py-1 text-[11px] font-medium text-blue-600 transition hover:border-blue-300 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
+                                    >
+                                      {q}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                              {/* 来源：只显示当前临时图片，不混知识库文章 */}
+                              <div className="mt-2.5 border-t border-gray-100 pt-2">
+                                <div className="mb-1.5 text-[11px] text-gray-400">来源</div>
+                                <button
+                                  type="button"
+                                  onClick={openPreview}
+                                  title={m.imageUrl ? '点击预览图片' : (m.fileName || '图片')}
+                                  className={`flex w-full items-center gap-2 rounded-lg border border-blue-100 bg-blue-50/60 px-2.5 py-2 text-left transition ${
+                                    m.imageUrl ? 'hover:border-blue-300' : 'cursor-default'
+                                  }`}
+                                >
+                                  {m.imageThumbnail ? (
+                                    <img src={m.imageThumbnail} alt={m.fileName || '图片'} className="h-8 w-8 shrink-0 rounded-md border border-white object-cover" />
+                                  ) : (
+                                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-white text-sky-600">
+                                      <FileIcon className="h-4 w-4" />
+                                    </span>
+                                  )}
+                                  <span className="min-w-0 flex-1 truncate text-xs font-medium text-gray-700">{m.fileName || '图片'}</span>
+                                  <span className="shrink-0 rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-blue-600">{m.imageUrl ? '临时图片' : '原图已过期'}</span>
+                                </button>
+                              </div>
+                              <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => inputRef.current?.focus()}
+                                  className="rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
+                                >
+                                  继续提问
+                                </button>
+                                {!m.saved ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => openImageSave(m, 'create')}
+                                    className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700"
+                                  >
+                                    {m.saveError ? '重试存入' : '存入知识库'}
+                                  </button>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleViewSavedImage(m)}
+                                      className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700 transition hover:bg-emerald-100"
+                                    >
+                                      已存入 · 查看
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleUpdateSavedImage(m)}
+                                      className={`rounded-lg px-3 py-1.5 text-xs font-medium text-white transition ${
+                                        hasNewSavedContent(m) ? 'bg-blue-600 hover:bg-blue-700' : 'bg-gray-300 hover:bg-gray-400'
+                                      }`}
+                                    >
+                                      更新已存入内容
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => openImageSave(m, 'copy')}
+                                      className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-600 transition hover:border-blue-300 hover:text-blue-600"
+                                    >
+                                      另存为新条目
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  }
+
+                  // 图片识别 Tab 的追问回答 / 提示消息：底部固定 [继续提问] [存入知识库]，来源只显示当前临时图片
+                  if (activeTab === 'image') {
+                    if (m.kind === 'image-hint') {
+                      return (
+                        <div key={i} className="flex justify-start">
+                          <div className="max-w-[92%] rounded-2xl rounded-bl-sm border border-gray-100 bg-white px-3.5 py-3 shadow-sm">
+                            <div className="flex items-center gap-1.5">
+                              <XiaozhiSpark />
+                              <span className="text-xs font-medium text-blue-600">小知</span>
+                            </div>
+                            <p className="mt-1.5 whitespace-pre-wrap text-sm leading-relaxed text-gray-700">{renderInlineMarkdown(String(m.content || ''))}</p>
+                          </div>
+                        </div>
+                      )
+                    }
+
+                    const followParagraphs = String(m.content || '').split(/\n+/).map((s) => s.trim()).filter(Boolean)
+                    const followNoAnswer = String(m.content || '').includes('知识库中未找到相关信息')
+                    const followKey = `${activeTab}:${i}`
+                    const latestImageMsg = [...imageMessages].reverse().find((mm) => mm.kind === 'image-chat' && mm.imageStatus === 'ready')
+                    const openPreviewSource = () => {
+                      const url = imageContext?.previewUrl
+                      if (!url) return
+                      setPreviewResource({ id: '', fileName: imageContext?.fileName || '图片', name: imageContext?.fileName || '图片', previewUrl: url })
+                    }
+                    return (
+                      <div key={i} className="flex justify-start">
+                        <div className="w-full max-w-[92%] rounded-2xl rounded-bl-sm border border-gray-100 bg-white px-3.5 py-3 shadow-sm">
+                          <div className="flex items-center gap-1.5">
+                            <XiaozhiSpark />
+                            <span className="text-xs font-medium text-blue-600">小知回答</span>
+                          </div>
+                          <div className="mt-1.5 space-y-1.5">
+                            {(followParagraphs.length ? followParagraphs : ['']).map((p, k) => (
+                              <p key={k} className={`whitespace-pre-wrap text-sm leading-relaxed text-gray-700 ${
+                                !expandedAnswers[followKey] && k > 5 ? 'hidden' : ''
+                              }`}>{renderInlineMarkdown(p)}</p>
+                            ))}
+                            {followParagraphs.length > 6 && (
+                              <button
+                                onClick={() => setExpandedAnswers((prev) => ({ ...prev, [followKey]: !prev[followKey] }))}
+                                className="mt-1 text-xs font-medium text-blue-600 hover:text-blue-700"
+                              >
+                                {expandedAnswers[followKey] ? '收起' : `展开全文（${followParagraphs.length - 6} 段）`}
+                              </button>
+                            )}
+                          </div>
+
+                          {/* 来源：仅当前临时图片卡片（未找到时不挂来源） */}
+                          {!!imageContext?.previewUrl && !followNoAnswer && (
+                            <div className="mt-2.5 border-t border-gray-100 pt-2">
+                              <div className="mb-1.5 text-[11px] text-gray-400">来源</div>
+                              <button
+                                type="button"
+                                onClick={openPreviewSource}
+                                className="flex w-full items-center gap-2 rounded-lg border border-blue-100 bg-blue-50/60 px-2.5 py-2 text-left transition hover:border-blue-300"
+                              >
+                                <img src={imageContext.previewUrl} alt={imageContext.fileName || '图片'} className="h-8 w-8 shrink-0 rounded-md border border-white object-cover" />
+                                <span className="min-w-0 flex-1 truncate text-xs font-medium text-gray-700">{imageContext.fileName || '图片'}</span>
+                                <span className="shrink-0 rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-blue-600">临时图片</span>
+                              </button>
+                            </div>
+                          )}
+
+                          {/* 每条助手回答底部固定操作区 */}
+                          <div className="mt-2 flex flex-wrap items-center justify-end gap-2 border-t border-gray-100 pt-2">
+                            <button
+                              type="button"
+                              onClick={() => inputRef.current?.focus()}
+                              className="rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
+                            >
+                              继续提问
+                            </button>
+                            {!latestImageMsg?.saved ? (
+                              <button
+                                type="button"
+                                onClick={() => latestImageMsg && openImageSave(latestImageMsg, 'create')}
+                                disabled={!latestImageMsg?.file}
+                                className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300"
+                              >
+                                存入知识库
+                              </button>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleViewSavedImage(latestImageMsg)}
+                                  className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700 transition hover:bg-emerald-100"
+                                >
+                                  已存入 · 查看
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleUpdateSavedImage(latestImageMsg)}
+                                  className={`rounded-lg px-3 py-1.5 text-xs font-medium text-white transition ${
+                                    hasNewSavedContent(latestImageMsg) ? 'bg-blue-600 hover:bg-blue-700' : 'bg-gray-300 hover:bg-gray-400'
+                                  }`}
+                                >
+                                  更新已存入内容
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openImageSave(latestImageMsg, 'copy')}
+                                  className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-600 transition hover:border-blue-300 hover:text-blue-600"
+                                >
+                                  另存为新条目
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  }
+
                   const prev = messages[i - 1]
                   const queryText = prev && prev.role === 'user' ? prev.content : ''
                   // RAG 拒答（正文即固定拒答句）时：不再渲染任何来源卡片，避免无关资料造成误导
@@ -8175,7 +9913,7 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
                                 </button>
                                 <button
                                   onClick={(e) => handleQuickQuestion('tree', '查看知识库目录', e)}
-                                  disabled={robotState === 'thinking'}
+                                  disabled={isAnalyzing}
                                   className="rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 text-xs font-medium text-blue-600 shadow-sm transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
                                 >
                                   查看全部目录
@@ -8227,18 +9965,42 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
                           <XiaozhiSpark />
                           <span className="text-xs font-medium text-blue-600">小知回答</span>
                         </div>
+                        {/* 图片概览消息：缩略图 + 文件名 + 临时图片标识，点击缩略图可预览 */}
+                        {(m.imageThumbnail || m.fileName) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!m.imageUrl) { notify?.('原图已过期，仅保留概览与文字内容'); return }
+                              setPreviewResource({ id: '', fileName: m.fileName || '图片', name: m.fileName || '图片', previewUrl: m.imageUrl })
+                            }}
+                            title={m.imageUrl ? '点击预览图片' : (m.fileName || '图片')}
+                            className="mt-1.5 flex items-center gap-2 rounded-xl border border-blue-100 bg-blue-50/60 p-1.5 pr-2.5 text-left transition hover:border-blue-300"
+                          >
+                            {m.imageThumbnail ? (
+                              <img src={m.imageThumbnail} alt={m.fileName || '图片'} className="h-10 w-10 shrink-0 rounded-lg border border-white object-cover" />
+                            ) : (
+                              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-white text-sky-600">
+                                <FileIcon className="h-4 w-4" />
+                              </span>
+                            )}
+                            <span className="min-w-0">
+                              <span className="block max-w-[180px] truncate text-xs font-medium text-gray-600">{m.fileName || '图片'}</span>
+                              <span className="mt-0.5 inline-block rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-blue-600">临时图片</span>
+                            </span>
+                          </button>
+                        )}
                         <div className="mt-1.5 space-y-1.5">
                           {(paragraphs.length ? paragraphs : ['']).map((p, k) => (
                             <p key={k} className={`whitespace-pre-wrap text-sm leading-relaxed text-gray-700 ${
-                              !expandedAnswers[i] && k > 5 ? 'hidden' : ''
+                              !expandedAnswers[`${activeTab}:${i}`] && k > 5 ? 'hidden' : ''
                             }`}>{renderInlineMarkdown(p)}</p>
                           ))}
                           {paragraphs.length > 6 && (
                             <button
-                              onClick={() => setExpandedAnswers((prev) => ({ ...prev, [i]: !prev[i] }))}
+                              onClick={() => setExpandedAnswers((prev) => ({ ...prev, [`${activeTab}:${i}`]: !prev[`${activeTab}:${i}`] }))}
                               className="mt-1 text-xs font-medium text-blue-600 hover:text-blue-700"
                             >
-                              {expandedAnswers[i] ? '收起' : `展开全文（${paragraphs.length - 6} 段）`}
+                              {expandedAnswers[`${activeTab}:${i}`] ? '收起' : `展开全文（${paragraphs.length - 6} 段）`}
                             </button>
                           )}
                         </div>
@@ -8252,7 +10014,7 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
                             )
                           }
                           const COLLAPSED_LIMIT = 8
-                          const isExpanded = !!expandedDirLists[i]
+                          const isExpanded = !!expandedDirLists[`${activeTab}:${i}`]
                           const visible = isExpanded ? otherResults : otherResults.slice(0, COLLAPSED_LIMIT)
                           const hiddenCount = otherResults.length - visible.length
                           return (
@@ -8260,7 +10022,7 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
                               {visible.map((r, j) => renderDirRow(r, j))}
                               {hiddenCount > 0 && (
                                 <button
-                                  onClick={() => setExpandedDirLists((prev) => ({ ...prev, [i]: !prev[i] }))}
+                                  onClick={() => setExpandedDirLists((prev) => ({ ...prev, [`${activeTab}:${i}`]: !prev[`${activeTab}:${i}`] }))}
                                   className="flex w-full items-center justify-center gap-1 rounded-lg bg-blue-50/50 px-3 py-2 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
                                 >
                                   {isExpanded ? '收起' : `查看全部 ${otherResults.length} 个目录 →`}
@@ -8284,45 +10046,72 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
                     </div>
                   )
                 })}
-                {robotState === 'thinking' && (
-                  <div className="flex justify-start">
-                    <div className="flex items-center gap-2 rounded-2xl rounded-bl-sm border border-gray-100 bg-white px-3.5 py-3 text-sm text-gray-500 shadow-sm">
-                      <span className="flex items-center gap-1">
-                        <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-gray-400" />
-                        <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-gray-400" style={{ animationDelay: '0.15s' }} />
-                        <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-gray-400" style={{ animationDelay: '0.3s' }} />
-                      </span>
-                      小知正在检索知识库…
-                    </div>
-                  </div>
+                {isAnalyzing && !(activeTab === 'image' && imageProcessing) && (
+                  <AiTypingPlaceholder text={activeTab === 'image' ? '小知正在思考…' : '小知正在检索知识库…'} />
                 )}
               </div>
             )}
           </div>
 
-          {/* 底部输入区（历史视图下隐藏） */}
+          {/* 底部区：Tab 胶囊（左对齐）+ 输入行；历史视图下隐藏 */}
           {!showHistory && (
-            <div className="flex items-center gap-2 border-t border-gray-100 bg-white px-3 py-3">
-            <input
-              ref={inputRef}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={handleKeyDown}
-              disabled={robotState === 'thinking'}
-              placeholder={robotState === 'thinking' ? '小知正在检索...' : '问问小知...'}
-              className="min-w-0 flex-1 rounded-full border border-gray-200 bg-white px-4 py-2.5 text-sm outline-none transition placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 disabled:cursor-not-allowed disabled:bg-gray-50"
-            />
-            <button
-              onClick={sendMessage}
-              disabled={!input.trim() || robotState === 'thinking'}
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-blue-600 text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-200 disabled:text-gray-400"
-              title="发送"
-            >
-              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-                <path d="M12 19V5M5 12l7-7 7 7" />
-              </svg>
-            </button>
-          </div>
+            <div className="border-t border-gray-100 bg-white px-3 pb-3 pt-2">
+              <div className="px-1 pb-2">
+                <AIChatTabs activeTab={activeTab} onChange={switchTab} />
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  ref={imageInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={handleImageSelect}
+                  className="hidden"
+                />
+                {/* 上传入口：图片 Tab 且已有图片后显示，用于继续换图 */}
+                {activeTab === 'image' && !!imageContext?.description && (
+                  <button
+                    type="button"
+                    onClick={() => imageInputRef.current?.click()}
+                    disabled={isAnalyzing}
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-gray-200 bg-white text-gray-500 transition hover:border-blue-300 hover:text-blue-600 disabled:cursor-not-allowed disabled:bg-gray-50 disabled:text-gray-300"
+                    title="继续上传图片"
+                  >
+                    <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+                      <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+                      <circle cx="8.5" cy="8.5" r="1.5" />
+                      <polyline points="21 15 16 10 5 21" />
+                    </svg>
+                  </button>
+                )}
+                <input
+                  ref={inputRef}
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={handleKeyDown}
+                  disabled={isAnalyzing || (activeTab === 'image' && !imageContext?.description)}
+                  placeholder={
+                    activeTab === 'image'
+                      ? (isAnalyzing
+                        ? '小知正在理解图片…'
+                        : imageContext?.description ? '针对这张图片继续提问…' : '请先上传图片')
+                      : (isAnalyzing ? '小知正在检索...' : '输入你想要问的问题')
+                  }
+                  className="min-w-0 flex-1 rounded-xl border border-gray-200 bg-white px-3.5 py-2.5 text-sm outline-none transition placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 disabled:cursor-not-allowed disabled:bg-gray-50"
+                />
+                <button
+                  type="button"
+                  onClick={sendMessage}
+                  disabled={!input.trim() || isAnalyzing || imageProcessing}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#eef4ff] text-blue-600 transition hover:bg-blue-100 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-300"
+                  title="发送"
+                >
+                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M22 2L11 13" />
+                    <path d="M22 2l-7 20-4-9-9-4 20-7z" />
+                  </svg>
+                </button>
+              </div>
+            </div>
           )}
         </div>
       )}
@@ -8411,6 +10200,60 @@ function AIChatWidget({ onNavigate, activeView, userId }) {
           )}
         </div>
       )}
+
+      {/* 图片确认入库：识别完成后才选择工作空间、目录与分类 */}
+      <ImageSaveModal
+        open={saveModalOpen}
+        onClose={() => setSaveModalOpen(false)}
+        form={imageSaveForm}
+        onFormChange={(patch) => {
+          setImageSaveForm((prev) => ({ ...prev, ...patch }))
+          setImageSaveError('')
+          setImageSaveCancelled(false)
+        }}
+        options={{
+          workspaces,
+          workspaceCount: workspaces.length,
+          nodes: imageSaveOptions.nodes,
+          categories: imageSaveOptions.categories,
+          topics: imageSaveOptions.topics || [],
+        }}
+        optionsLoading={imageSaveOptionsLoading}
+        error={imageSaveError}
+        errorCancelled={imageSaveCancelled}
+        saving={imageSaving}
+        onConfirm={handleImageSave}
+        segments={saveSegments}
+        onSegmentToggle={(key, checked) => {
+          if (key === 'image') return
+          setImageSaveForm((prev) => ({
+            ...prev,
+            segments: { ...(prev.segments || DEFAULT_SAVE_SEGMENTS), [key]: checked },
+          }))
+        }}
+        onSegmentQuick={(mode) => {
+          let next
+          if (mode === 'all') next = { image: true, overview: true, analysis: true, latest: true, full: true }
+          else if (mode === 'key') next = { image: true, overview: true, analysis: true, latest: true, full: false }
+          else next = { image: true, overview: false, analysis: false, latest: false, full: false }
+          setImageSaveForm((prev) => ({ ...prev, segments: next }))
+        }}
+        hasLatestQa={!!saveLatestQa}
+        mode={imageSaveMode}
+        workspaceLabel={
+          workspaces.find((w) => w.id === imageSaveForm.workspaceId)?.name
+          || currentWorkspace?.name
+          || currentPlatform
+        }
+        canConfirm={
+          !imageSaving
+          && !imageSaveOptionsLoading
+          && !!imageSaveForm.workspaceId
+          && !!imageSaveForm.nodeId
+          && !!imageSaveForm.name.trim()
+          && saveHasTextSegment
+        }
+      />
 
       {/* 对话内附件「预览」弹窗 */}
       {previewResource && (
@@ -8945,6 +10788,8 @@ export default function App() {
       const rows = await fetchWorkspaces()
       setWorkspaces(rows || [])
     } catch (err) {
+      // 页面重载 / HMR 热更新 / 切后台导致请求被中止：属正常现象，不打日志也不弹 toast
+      if (isAbortedRequestError(err)) return
       console.error('[refreshWorkspaces]', err)
       setAppToast(`工作空间加载失败：${err.message}`)
     }
@@ -8981,6 +10826,22 @@ export default function App() {
     } catch (err) {
       console.warn('[refreshOverviewStatsSilent]', err?.message)
     }
+  }
+
+  // AI 图片确认入库后的局部联动：目标工作空间失效缓存；当前工作空间立即刷新目录、手边表单与 P0
+  const handleAIImageSaved = ({ entry, platform, workspaceId, nodeId }) => {
+    platformCacheRef.current.delete(platform)
+    platformCacheTSRef.current.delete(platform)
+    const treeStore = useTreeStore.getState()
+    treeStore.invalidateTreeCache(platform)
+    if (workspaceId) treeStore.invalidateTreeCache(`${platform}:${workspaceId}`)
+
+    const isCurrentWorkspace = workspaceId ? workspaceId === currentWorkspace?.id : platform === currentPlatform
+    if (!isCurrentWorkspace) return
+    setUploadedForms((prev) => [entry, ...prev.filter((f) => f.id !== entry.id)])
+    if (nodeId) treeStore.updateNodeBadge(nodeId, { resourceCount: 1 })
+    setSidebarRefreshSignal((n) => n + 1)
+    refreshOverviewStatsSilent()
   }
 
   // ---- 切换端：触发统一 reloadAllForPlatform ----
@@ -9186,6 +11047,7 @@ export default function App() {
           onResourceCategoriesChanged={refreshOverviewStatsSilent}
           onTopicsChanged={refreshOverviewStatsSilent}
           onNodeMetaLoaded={setCurrentNodeMeta}
+          refreshSignal={sidebarRefreshSignal}
         />
       )
     if (view === 'forms')
@@ -9226,6 +11088,7 @@ export default function App() {
           onOverview={goOverview}
           onNavigate={navigate}
           notify={setAppToast}
+          refreshSignal={sidebarRefreshSignal}
         />
       )
     if (view === 'templates')
@@ -9354,7 +11217,15 @@ export default function App() {
       {/* AI 助手悬浮面板：仅已登录会话（user 存在）且非登录页时渲染。
           退出登录 / 切换账号时 user 变为 null，条件失效 → 组件立即卸载，
           内部 open / messages / robotState 状态随之销毁并清空。 */}
-      {user && !isLoginPath && <AIChatWidget onNavigate={navigate} activeView={view} userId={user.id} />}
+      {user && !isLoginPath && (
+        <AIChatWidget
+          onNavigate={navigate}
+          activeView={view}
+          userId={user.id}
+          notify={setAppToast}
+          onImageSaved={handleAIImageSaved}
+        />
+      )}
 
       {/* 全局二次确认弹窗（useConfirm() 唤起，替代 window.confirm/alert） */}
       <GlobalConfirmDialog />

@@ -50,8 +50,7 @@ import {
   purgeStageResource,
   removeFile,
   fetchNodeBadges,
-  fetchP0Articles,
-  fetchP0StageResources,
+  fetchP0Items,
   getCurrentUserId,
 } from '../lib/supabase'
 import { loadP0Checklist } from '../lib/p0Checklist'
@@ -953,9 +952,9 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
       try {
         const uid = await getCurrentUserId()
         if (!uid) return
-        const [arts, res] = await Promise.all([fetchP0Articles(), fetchP0StageResources()])
+        const items = await fetchP0Items()
         if (cancelled) return
-        setP0AutoCount((arts?.length || 0) + (res?.length || 0))
+        setP0AutoCount(items?.length || 0)
         const cl = loadP0Checklist(uid, currentPlatform)
         setP0CustomCount(cl.customItems.length)
       } catch { /* 静默降级，角标回退到写死的 18 */ }

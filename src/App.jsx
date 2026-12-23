@@ -224,14 +224,17 @@ const EXTRACT_FAIL_TEXT = {
   VLM_UNAVAILABLE: '图片理解服务不可用（未配置或调用失败），仅按文件名检索',
   PARSE_ERROR: '文件正文解析失败，可稍后点击「重新解析」重试',
 }
-// 图片识别 Tab / 知识问答 Tab 的附件上传：图片走 VLM，文档走 extractResourceText
+// 图片识别 Tab 只收图片（走 VLM）；知识问答 Tab 收文档 + 图片（图片经 VLM 解析成正文后参与问答）
 const IMAGE_UPLOAD_EXTS = ['png', 'jpg', 'jpeg', 'webp']
 const DOC_UPLOAD_EXTS = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'csv', 'md', 'txt', 'ppt', 'pptx']
 const ATTACH_MAX_BYTES = 20 * 1024 * 1024
 const ATTACH_MAX_MB = 20
-// 图片识别 Tab 同时收图片与文档；知识问答 Tab 只收文档
-const DOC_UPLOAD_ACCEPT = 'image/png,image/jpeg,image/webp,.pdf,.doc,.docx,.xls,.xlsx,.csv,.md,.txt,.ppt,.pptx'
-const QA_DOC_ACCEPT = '.pdf,.doc,.docx,.xls,.xlsx,.csv,.md,.txt,.ppt,.pptx'
+// 图片识别 Tab 的文件选择框：仅 JPG / PNG / WebP
+const IMAGE_ONLY_ACCEPT = 'image/png,image/jpeg,image/webp'
+// 知识问答 Tab 的附件选择框：文档 + 图片
+const QA_ATTACH_ACCEPT = '.pdf,.docx,.xlsx,.pptx,.md,.txt,.csv,image/png,image/jpeg,image/webp'
+// 知识问答附件允许的扩展名（文档 + 图片）
+const QA_ATTACH_EXTS = [...DOC_UPLOAD_EXTS, ...IMAGE_UPLOAD_EXTS]
 // 注入提问的附件正文上限，避免超长文本拖慢/超出模型上下文
 const DOC_PROMPT_LIMIT = 12000
 // 对话区展示的正文上限：超出部分折叠，避免一次渲染几十万字卡顿
@@ -239,13 +242,10 @@ const DOC_PREVIEW_LIMIT = 20000
 function fileExtOf(name) {
   return String(name || '').split('.').pop().toLowerCase()
 }
-function isDocUploadFile(file) {
-  return DOC_UPLOAD_EXTS.includes(fileExtOf(file?.name))
-}
-// 文档附件校验：类型 + 20MB；返回空串表示通过
-function validateDocUploadFile(file) {
+// 知识问答附件校验：文档 + JPG / PNG / WebP 图片，20MB 上限
+function validateQaAttachFile(file) {
   if (!file) return '请选择文件'
-  if (!isDocUploadFile(file)) return '仅支持 PDF / Word / Excel / PPT / TXT / MD / CSV 文档'
+  if (!QA_ATTACH_EXTS.includes(fileExtOf(file?.name))) return '仅支持 PDF / Word / Excel / PPT / TXT / MD / CSV 与 JPG / PNG / WebP 图片'
   if (file.size > ATTACH_MAX_BYTES) return `文件不能超过 ${ATTACH_MAX_MB}MB，请压缩后重试`
   return ''
 }
@@ -2811,6 +2811,17 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
     return `${Math.max(1, Math.round(n / 1024))} KB`
   }
 
+  // 旧单附件（kb_articles.attachment_*）：AI 助手存入专题时只写这三个字段，
+  // 手动上传的附件写 article_attachments；两者需并存展示，避免新附件把旧附件挤掉。
+  const legacyAttachment = attachmentName
+    ? { file_name: attachmentName, file_url: attachmentUrl || '', object_path: attachmentPath || '' }
+    : null
+  const legacyDuplicated = !!legacyAttachment && attachments.some((a) => (
+    (legacyAttachment.object_path && a.object_path === legacyAttachment.object_path)
+    || (legacyAttachment.file_url && a.file_url === legacyAttachment.file_url)
+  ))
+  const showLegacyAttachment = !!legacyAttachment && !legacyDuplicated
+
   // 切换到编辑模式：以当前内容为基线，重置脏状态
   const enterEdit = () => {
     baselineRef.current = snapshotDraft()
@@ -3186,8 +3197,9 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
               onChange={handleAttachmentUpload}
             />
 
-            {attachments.length > 0 ? (
-              /* 多附件纵向列表：图标 / 文件名 / 大小 / 解析状态 + 预览·下载·删除 */
+            {(attachments.length > 0 || showLegacyAttachment) ? (
+              /* 多附件纵向列表：图标 / 文件名 / 大小 / 解析状态 + 预览·下载·删除
+                 旧单附件（AI 入库只写 kb_articles.attachment_*）也并入同一列表，避免被新附件挤掉 */
               <div className="space-y-2">
                 {attachments.map((a) => {
                   const name = a.file_name || '未命名附件'
@@ -3271,21 +3283,48 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
                     </div>
                   )
                 })}
-              </div>
-            ) : attachmentName ? (
-              /* 旧数据兜底：kb_articles 只有单附件时展示为一条只读项 */
-              <div className="flex items-start gap-3 rounded-lg border border-gray-100 bg-gray-50 px-3 py-2.5">
-                <FileIcon className="mt-0.5 h-4 w-4 shrink-0 text-gray-400" />
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-xs font-medium text-gray-800">{attachmentName}</div>
-                  <button
-                    type="button"
-                    onClick={() => downloadFile({ fileUrl: attachmentUrl, attachmentPath, fileName: attachmentName })}
-                    className="mt-1 inline-block text-[11px] text-blue-600 hover:underline"
-                  >
-                    点击下载 ↓
-                  </button>
-                </div>
+                {showLegacyAttachment && (
+                  /* 旧单附件兜底：kb_articles 只写了 attachment_*（AI 助手入库即此路径），与多附件列表并存展示 */
+                  <div className="rounded-lg border border-gray-100 bg-gray-50 px-3 py-2.5">
+                    <div className="flex items-start gap-2.5">
+                      <FileIcon className="mt-0.5 h-4 w-4 shrink-0 text-gray-400" />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs font-medium text-gray-800" title={attachmentName}>{attachmentName}</div>
+                        <div className="mt-0.5 text-[11px] text-gray-400">AI 助手存入的附件</div>
+                      </div>
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const url = await resolveFileAccessUrl({ objectPath: attachmentPath }, attachmentUrl || '')
+                            if (!url) throw new Error('缺少文件地址')
+                            setAttPreview({
+                              fileName: attachmentName,
+                              fileType: fileTypeFromName(attachmentName),
+                              fileUrl: attachmentUrl || url,
+                              name: attachmentName,
+                              previewUrl: url,
+                            })
+                          } catch (err) {
+                            notify?.(`预览失败：${err.message}`)
+                          }
+                        }}
+                        className="rounded-lg border border-gray-200 bg-white px-2 py-1 text-[11px] font-medium text-gray-500 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
+                      >
+                        预览
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => downloadFile({ fileUrl: attachmentUrl, attachmentPath, fileName: attachmentName })}
+                        className="rounded-lg border border-gray-200 bg-white px-2 py-1 text-[11px] font-medium text-gray-500 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
+                      >
+                        下载
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="rounded-lg border border-dashed border-gray-200 bg-white py-4 text-center text-xs text-gray-400">
@@ -4345,11 +4384,9 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
                 <button
                   onClick={(e) => handleResourceDelete(e, r)}
                   title="删除该资源"
-                  className="shrink-0 rounded p-1 text-gray-300 opacity-0 transition group-hover:opacity-100 hover:bg-red-50 hover:text-red-500"
+                  className="shrink-0 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-500 transition hover:border-red-200 hover:bg-red-50 hover:text-red-500"
                 >
-                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6h14z" />
-                  </svg>
+                  删除
                 </button>
               </div>
             ))
@@ -7864,8 +7901,8 @@ function ImageTabWelcome({ onPick, disabled, hint }) {
             <polyline points="21 15 16 10 5 21" />
           </svg>
         </div>
-        <div className="mt-3 text-sm font-semibold text-gray-800">上传图片或文档，开始识别</div>
-        <div className="mt-1 text-xs text-gray-400">点击上传或拖拽至此 · 图片 JPG/PNG/WebP；文档 PDF/Word/Excel/PPT/TXT/MD/CSV，最大 {ATTACH_MAX_MB} MB</div>
+        <div className="mt-3 text-sm font-semibold text-gray-800">上传图片，开始识别</div>
+        <div className="mt-1 text-xs text-gray-400">点击上传或拖拽至此 · 仅支持 JPG/PNG/WebP，最大 {ATTACH_MAX_MB} MB</div>
         <button
           type="button"
           onClick={(e) => { e.stopPropagation(); if (!disabled) onPick() }}
@@ -7922,6 +7959,24 @@ function buildDocSearchText(segments, parts) {
   const blocks = []
   if (segments.overview && parts.summary) blocks.push(`【内容摘要】\n${parts.summary}`)
   if (segments.full && parts.full) blocks.push(`【附件正文】\n${parts.full}`)
+  if (segments.latest && parts.qa?.answer) {
+    const q = parts.qa.question ? `Q: ${parts.qa.question}\n` : ''
+    blocks.push(`【最新问答】\n${q}A: ${parts.qa.answer}`)
+  }
+  return blocks.join('\n\n')
+}
+
+// 知识问答附件入库：附件原文件 + 问答摘要 + 最新回答（默认全勾）
+const DEFAULT_QA_SAVE_SEGMENTS = { image: true, summary: true, latest: true }
+const SAVE_SEGMENT_ITEMS_QA = [
+  { key: 'image', label: '附件原文件', hint: '上传的原始附件，必存' },
+  { key: 'summary', label: '问答摘要', hint: '基于该附件生成的回答摘要' },
+  { key: 'latest', label: '最新回答', hint: '这份附件之后的最新一轮提问与回答' },
+]
+// 知识问答附件 search_text 拼接
+function buildQaSearchText(segments, parts) {
+  const blocks = []
+  if (segments.summary && parts.summary) blocks.push(`【问答摘要】\n${parts.summary}`)
   if (segments.latest && parts.qa?.answer) {
     const q = parts.qa.question ? `Q: ${parts.qa.question}\n` : ''
     blocks.push(`【最新问答】\n${q}A: ${parts.qa.answer}`)
@@ -8027,10 +8082,11 @@ function ImageSaveModal({
 }) {
   if (!open) return null
   const isDocSave = sourceType === 'doc'
-  const segmentItems = isDocSave ? SAVE_SEGMENT_ITEMS_DOC : SAVE_SEGMENT_ITEMS
+  const isQaSave = sourceType === 'qa'
+  const segmentItems = isQaSave ? SAVE_SEGMENT_ITEMS_QA : isDocSave ? SAVE_SEGMENT_ITEMS_DOC : SAVE_SEGMENT_ITEMS
   const MODE_TEXT = {
-    create: { title: '存入知识库', desc: isDocSave ? '确认保存位置后，才会上传附件并写入知识库' : '确认保存位置后，才会上传图片并写入知识库', confirm: '确认存入' },
-    update: { title: '更新已存入内容', desc: isDocSave ? '只更新这一条资源的正文与信息，不新增记录' : '只更新这一条资源的正文与分析，不新增记录', confirm: '确认更新' },
+    create: { title: '存入知识库', desc: isDocSave || isQaSave ? '确认保存位置后，才会上传附件并写入知识库' : '确认保存位置后，才会上传图片并写入知识库', confirm: '确认存入' },
+    update: { title: '更新已存入内容', desc: isDocSave || isQaSave ? '只更新这一条资源的正文与信息，不新增记录' : '只更新这一条资源的正文与分析，不新增记录', confirm: '确认更新' },
     copy: { title: '另存为新条目', desc: '复用同一份文件，在知识库中新增一条资源', confirm: '确认另存' },
   }
   const modeText = MODE_TEXT[mode] || MODE_TEXT.create
@@ -8204,9 +8260,13 @@ function ImageSaveModal({
               )
             })}
           </div>
-          {!segments.overview && !segments.analysis && !(segments.latest && hasLatestQa) && !segments.full && (
-            <p className="mt-1.5 text-[11px] text-red-500">至少保留一个文本片段，否则该图片无法被检索。</p>
-          )}
+          {isQaSave
+            ? (!segments.summary && !(segments.latest && hasLatestQa) && (
+                <p className="mt-1.5 text-[11px] text-red-500">至少保留一个文本片段，否则该附件无法被检索。</p>
+              ))
+            : (!segments.overview && !segments.analysis && !(segments.latest && hasLatestQa) && !segments.full && (
+                <p className="mt-1.5 text-[11px] text-red-500">至少保留一个文本片段，否则该图片无法被检索。</p>
+              ))}
         </div>
 
         {!!error && (
@@ -8315,10 +8375,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   const [expandedDirLists, setExpandedDirLists] = useState({})
   // 图片消息：完整识别内容展开状态（按消息 id 记录，默认收起，只展示精简概览）
   const [expandedImageFull, setExpandedImageFull] = useState({})
-  // 图片识别 Tab：文档会话上下文（解析成功的正文 + 摘要），与 imageContext 互斥
-  const [docContext, setDocContext] = useState(null)
-  const [docUploadHint, setDocUploadHint] = useState('')
-  // 知识问答 Tab：待发送的文档附件（解析中 / 已解析 / 未解析正文）
+  // 知识问答 Tab：待发送的附件（解析中 / 已解析 / 未解析正文，支持文档与图片）
   const [qaAttachment, setQaAttachment] = useState(null)
   const qaAttachInputRef = useRef(null)
   // 文档消息原始 File（仅内存，用于解析失败后重试；刷新后失效）
@@ -8343,8 +8400,14 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   const [imageUploadHint, setImageUploadHint] = useState('')
   // 图片识别完成后的入库弹窗：目录与分类按选中的工作空间单独加载，避免串用当前端数据
   const [saveModalOpen, setSaveModalOpen] = useState(false)
-  // 入库目标：对话区里被点击「存入知识库」的那条图片消息 id
+  // 入库目标：对话区里被点击「存入知识库」的那条消息 id
   const [imageSaveTargetId, setImageSaveTargetId] = useState('')
+  // 入库来源 Tab：'qa' 知识问答附件 / 'image' 图片识别；决定目标消息列表与保存片段
+  const [saveSourceTab, setSaveSourceTab] = useState('image')
+  // 入库内容类型：'image' 图片 / 'doc' 文档附件 / 'qa' 知识问答附件（决定弹窗片段组）
+  const [saveSourceType, setSaveSourceType] = useState('image')
+  // 目标消息引用：跨列表取目标时兜底（消息可能已被替换）
+  const saveTargetMsgRef = useRef(null)
   const [imageSaveForm, setImageSaveForm] = useState({ workspaceId: '', nodeId: '', topicId: '', category: '其他分类', name: '', isP0: false, segments: { ...DEFAULT_SAVE_SEGMENTS } })
   const [imageSaveOptions, setImageSaveOptions] = useState({ nodes: [], categories: [] })
   const [imageSaveOptionsLoading, setImageSaveOptionsLoading] = useState(false)
@@ -9115,6 +9178,11 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     setImageMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)))
   }
 
+  // 按消息 id 就地更新「当前 Tab」的消息（知识问答附件卡复用）
+  const patchTabMessage = (id, patch) => {
+    setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)))
+  }
+
   // 图片格式 / 大小校验：仅 JPG / PNG / WebP，且不超过 20MB（与文档附件口径一致）
   const MAX_IMAGE_MB = ATTACH_MAX_MB
   const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp']
@@ -9204,7 +9272,6 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       // 压缩缩略图仅用于历史回放：原图 base64 过大，不写入 localStorage
       const thumbnail = await makeThumbnail(dataUrl)
       sessionThumbRef.current = thumbnail
-      setDocContext(null) // 图片与文档上下文互斥，以最新上传内容为准
       // 图片会话上下文：概览 + 完整识别（后续追问与入库都用它，不再把整张图塞进每轮文本请求）
       setImageContext({ fileName, fileType, previewUrl: dataUrl, file, summary, description, contextText, messageId: id })
       // 对话区默认只展示精简概览，完整识别内容放进折叠区（入库仍用完整 description）
@@ -9228,73 +9295,16 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     }
   }
 
-  // 图片识别 Tab：上传文档 → 复用本地解析链路生成正文，结果进入对话流
-  const handleDocFile = async (file) => {
-    if (!file) return
-    if (isAnalyzing) {
-      setDocUploadHint('小知正在处理上一条内容，请稍后再试')
-      return
-    }
-    const invalid = validateDocUploadFile(file)
-    if (invalid) {
-      setDocUploadHint(invalid)
-      notify?.(invalid)
-      return
-    }
-    setDocUploadHint('')
-    const id = `temp-doc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-    docFileCacheRef.current[id] = file
-    const fileName = file.name || '未命名文档'
-    const fileType = fileExtOf(fileName)
-    startAnalyzing()
-    setImageMessages((prev) => [...prev,
-      { role: 'user', id: `${id}-user`, kind: 'doc-question', content: '', fileName, fileType },
-      {
-        role: 'ai', id, kind: 'doc-chat', docStatus: 'parsing', fileName, fileType, file,
-        content: '小知正在解析文档…', results: [],
-      },
-    ])
-    try {
-      if (!canExtractText(fileName)) throw Object.assign(new Error(EXTRACT_FAIL_TEXT.UNSUPPORTED_LEGACY), { reason: 'UNSUPPORTED_LEGACY' })
-      const detail = await extractResourceTextDetailed(file)
-      if (!detail.ok || !String(detail.text || '').trim()) {
-        throw Object.assign(new Error(EXTRACT_FAIL_TEXT[detail.reason] || EXTRACT_FAIL_TEXT.PARSE_ERROR), { reason: detail.reason || 'PARSE_ERROR' })
-      }
-      const text = detail.text
-      const summary = buildDocSummary(text)
-      setImageContext(null) // 文档与图片上下文互斥，以最新上传内容为准
-      setDocContext({ fileName, fileType, text, summary, messageId: id })
-      patchImageMessage(id, {
-        docStatus: 'ready',
-        content: summary,
-        fullText: text,
-        docStats: detail.stats || null,
-        docTruncated: text.length > DOC_PREVIEW_LIMIT,
-        docErrorReason: '',
-      })
-    } catch (err) {
-      console.warn('[AI文档识别] 正文解析失败:', err?.message || err)
-      const reason = err?.reason || 'PARSE_ERROR'
-      patchImageMessage(id, {
-        docStatus: 'error',
-        content: err?.message || EXTRACT_FAIL_TEXT.PARSE_ERROR,
-        docErrorReason: reason,
-      })
-    } finally {
-      settleAnalyzing()
-    }
-  }
-
-  // 文档解析失败/无正文后重试：复用同一条消息，重新抽一次正文
+  // 文档解析失败/无正文后重试：复用同一条消息，重新抽一次正文（知识问答 Tab 的附件卡）
   const retryDocUnderstanding = async (msgId) => {
-    const target = imageMessages.find((m) => m.id === msgId)
+    const target = messages.find((m) => m.id === msgId)
     if (!target || isAnalyzing) return
     const fileName = target.fileName || ''
     if (!canExtractText(fileName)) {
       notify?.(EXTRACT_FAIL_TEXT.UNSUPPORTED_LEGACY)
       return
     }
-    patchImageMessage(msgId, { docStatus: 'parsing', content: '小知正在重新解析文档…' })
+    patchTabMessage(msgId, { docStatus: 'parsing', content: '小知正在重新解析附件…' })
     startAnalyzing()
     try {
       const stored = docFileCacheRef.current[msgId]
@@ -9305,8 +9315,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       }
       const text = detail.text
       const summary = buildDocSummary(text)
-      setDocContext({ fileName, fileType: fileExtOf(fileName), text, summary, messageId: msgId })
-      patchImageMessage(msgId, {
+      patchTabMessage(msgId, {
         docStatus: 'ready',
         content: summary,
         fullText: text,
@@ -9315,7 +9324,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
         docErrorReason: '',
       })
     } catch (err) {
-      patchImageMessage(msgId, {
+      patchTabMessage(msgId, {
         docStatus: 'error',
         content: err?.message || EXTRACT_FAIL_TEXT.PARSE_ERROR,
         docErrorReason: err?.reason || 'PARSE_ERROR',
@@ -9325,33 +9334,41 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     }
   }
 
-  // 知识问答 Tab：选择文档附件 → 解析后挂在输入框上方，发送时注入提问
+  // 知识问答 Tab：选择附件（文档 / 图片）→ 解析后挂在输入框上方，发送时注入提问
   const handleQaAttachSelect = async (e) => {
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
-    const invalid = validateDocUploadFile(file)
+    // 图片同样走附件链路：extractResourceText 内部对图片走 VLM 解析成正文
+    const invalid = validateQaAttachFile(file)
     if (invalid) {
       notify?.(invalid)
       return
     }
-    const base = { fileName: file.name || '未命名文档', fileType: fileExtOf(file.name), size: file.size }
-    setQaAttachment({ ...base, status: 'parsing', text: '', errorReason: '' })
+    const base = {
+      fileName: file.name || '未命名文档',
+      fileType: fileExtOf(file.name) || (String(file.type || '').split('/').pop() || ''),
+      size: file.size,
+      file,
+    }
+    setQaAttachment({ ...base, status: 'parsing', text: '', errorReason: '', stats: null })
     try {
       if (!canExtractText(file.name)) {
-        setQaAttachment({ ...base, status: 'empty', text: '', errorReason: 'UNSUPPORTED_LEGACY' })
+        setQaAttachment({ ...base, status: 'empty', text: '', errorReason: 'UNSUPPORTED_LEGACY', stats: null })
         return
       }
-      const text = await extractResourceText(file)
+      const detail = await extractResourceTextDetailed(file)
+      const text = detail.text || ''
       setQaAttachment({
         ...base,
-        status: String(text || '').trim() ? 'ready' : 'empty',
-        text: text || '',
-        errorReason: String(text || '').trim() ? '' : 'NO_TEXT_LAYER',
+        status: detail.ok && String(text).trim() ? 'ready' : 'empty',
+        text,
+        errorReason: detail.ok && String(text).trim() ? '' : (detail.reason || 'PARSE_ERROR'),
+        stats: detail.stats || null,
       })
     } catch (err) {
       console.warn('[知识问答附件] 解析失败:', err?.message || err)
-      setQaAttachment({ ...base, status: 'empty', text: '', errorReason: 'PARSE_ERROR' })
+      setQaAttachment({ ...base, status: 'empty', text: '', errorReason: 'PARSE_ERROR', stats: null })
     }
   }
 
@@ -9359,9 +9376,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
-    // 同一入口同时收图片与文档：文档走本地解析，图片走 VLM
-    if (isDocUploadFile(file)) await handleDocFile(file)
-    else await handleImageFile(file)
+    // 图片识别 Tab 只收图片，统一走 VLM
+    await handleImageFile(file)
   }
 
   // 识别失败后重试：复用同一条消息与同一份图片数据
@@ -9395,31 +9411,50 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   // 图片识别中：占位文案与输入禁用都用它
   const imageProcessing = imageMessages.some((m) => m.kind === 'image-chat' && m.imageStatus === 'describing')
 
-  // 该图片之后最近一轮「追问 + 模型回答」，用于「最新问答内容」片段
-  const collectLatestImageQa = (imgId) => {
-    const startIdx = imageMessages.findIndex((m) => m.id === imgId)
+  // 按来源 Tab 取消息列表（知识问答附件 / 图片识别）
+  const messagesOfTab = (tab) => (tab === 'qa' ? qaMessages : imageMessages)
+
+  // 该消息之后最近一轮「追问 + 模型回答」，用于「最新问答 / 最新回答」片段
+  const collectLatestQa = (msgId, tab = 'image') => {
+    const list = messagesOfTab(tab)
+    const startIdx = list.findIndex((m) => m.id === msgId)
     if (startIdx < 0) return null
     let question = ''
     let answer = ''
-    for (let i = startIdx + 1; i < imageMessages.length; i += 1) {
-      const m = imageMessages[i]
+    for (let i = startIdx + 1; i < list.length; i += 1) {
+      const m = list[i]
       if (m.role === 'user' && String(m.content || '').trim()) question = String(m.content).trim()
       else if (m.role === 'ai' && !m.kind && String(m.content || '').trim()) answer = String(m.content).trim()
     }
     return answer ? { question, answer } : null
   }
 
+  // 知识问答附件之后的第一条助手回答，作为「问答摘要」（没有回答时回退到附件正文前 300 字）
+  const collectQaSummary = (msgId) => {
+    const startIdx = qaMessages.findIndex((m) => m.id === msgId)
+    if (startIdx < 0) return ''
+    for (let i = startIdx + 1; i < qaMessages.length; i += 1) {
+      const m = qaMessages[i]
+      if (m.role === 'ai' && !m.kind && String(m.content || '').trim()) return String(m.content).trim().slice(0, 300)
+    }
+    const docMsg = qaMessages[startIdx]
+    return String(docMsg?.fullText || '').trim().slice(0, 300)
+  }
+
   // 最近一次入库使用的阶段目录（仅前端记忆，用于默认推荐）
   const recentSaveNodeKey = (workspaceId) => `kb_ai_image_save_node_${workspaceId || 'default'}`
 
   // 「存入知识库」弹窗：create 首次存入 / update 更新同一条 / copy 另存为新条目
-  // 数据取自该条图片消息，避免多张图片时串用最新一张
-  const openImageSave = (msg, mode = 'create') => {
+  // 数据取自被点击的那条消息，避免多条图片/附件时串用最新一条
+  // sourceTab：'qa' 知识问答附件 / 'image' 图片识别；决定目标列表与保存片段
+  const openImageSave = (msg, mode = 'create', sourceTab = activeTab) => {
+    const tab = sourceTab === 'qa' ? 'qa' : 'image'
     const isDocMsg = msg?.kind === 'doc-chat'
+    const isQaMsg = isDocMsg && tab === 'qa'
     if (!msg?.description && !msg?.fullText) return
     // 从历史恢复的会话只有概览/文字，原文件已过期时无法重新入库，给出明确提示而不是无反应
     if (!msg?.file) {
-      notify?.(isDocMsg ? '原附件已过期，请重新上传文档后再存入知识库' : '原图已过期，请重新上传图片后再存入知识库')
+      notify?.(isDocMsg ? '原附件已过期，请重新上传后再存入知识库' : '原图已过期，请重新上传图片后再存入知识库')
       return
     }
     if (mode === 'create' && msg.saved) return
@@ -9430,6 +9465,11 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       ? workspaces.find((w) => w.id === saved?.workspaceId) || currentWorkspace || null
       : currentWorkspace || null
     const currentNodeId = activeView.startsWith('node:') ? activeView.split(':').slice(1).join(':') : ''
+    const defaultSegments = isQaMsg ? DEFAULT_QA_SAVE_SEGMENTS : isDocMsg ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS
+    const defaultName = String(msg.fileName || '').replace(/\.[^.]+$/, '') || msg.fileName || (isDocMsg ? '附件资料' : '图片资料')
+    saveTargetMsgRef.current = msg
+    setSaveSourceTab(tab)
+    setSaveSourceType(isQaMsg ? 'qa' : isDocMsg ? 'doc' : 'image')
     setImageSaveMode(mode)
     setImageSaveTargetId(msg.id)
     setImageSaveForm({
@@ -9438,14 +9478,10 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       // 专题目录：新建默认不归入专题，更新/另存回填上次选择
       topicId: mode === 'create' ? '' : (saved?.topicId || ''),
       category: mode === 'create' ? '其他分类' : (saved?.category || '其他分类'),
-      // 资源名称默认取图片名（去掉扩展名）；更新/另存默认沿用原名称
-      name: mode === 'create'
-        ? (String(msg.fileName || '').replace(/\.[^.]+$/, '') || msg.fileName || '图片资料')
-        : (saved?.name || String(msg.fileName || '').replace(/\.[^.]+$/, '') || '图片资料'),
+      // 资源名称默认取文件名（去掉扩展名）；更新/另存默认沿用原名称
+      name: mode === 'create' ? defaultName : (saved?.name || defaultName),
       isP0: mode === 'create' ? false : !!saved?.isP0,
-      segments: mode === 'create'
-        ? { ...(isDocMsg ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS) }
-        : { ...(saved?.segments || (isDocMsg ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS)) },
+      segments: mode === 'create' ? { ...defaultSegments } : { ...(saved?.segments || defaultSegments) },
     })
     setImageSaveOptions({ nodes: [], categories: [], topics: [] })
     setImageSaveError('')
@@ -9454,11 +9490,25 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   }
 
   // 按「上次保存的片段选择 + 当前最新问答」重算正文，用于判断是否有未保存的新分析
-  const buildCurrentSavedText = (msg) => {
+  const buildCurrentSavedText = (msg, sourceTab = 'image') => {
     const saved = msg?.saved
     if (!saved) return ''
     const seg = saved.segments || DEFAULT_SAVE_SEGMENTS
-    const qa = collectLatestImageQa(msg.id)
+    const qa = collectLatestQa(msg.id, sourceTab)
+    // 知识问答附件：问答摘要 + 最新回答
+    if (msg?.kind === 'doc-chat' && sourceTab === 'qa') {
+      return buildQaSearchText(
+        { ...seg, latest: !!seg.latest && !!qa },
+        { summary: collectQaSummary(msg.id), qa },
+      )
+    }
+    // 文档附件：内容摘要 + 最新问答 + 完整解析正文
+    if (msg?.kind === 'doc-chat') {
+      return buildDocSearchText(
+        { ...seg, latest: !!seg.latest && !!qa },
+        { summary: String(msg.fullText || '').slice(0, 300), full: msg.fullText, qa },
+      )
+    }
     const { theme, analysis } = splitImageSummary(msg.summary || msg.content)
     return buildImageSearchText(
       { ...seg, latest: !!seg.latest && !!qa },
@@ -9466,9 +9516,9 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     )
   }
 
-  const hasNewSavedContent = (msg) => {
+  const hasNewSavedContent = (msg, sourceTab = 'image') => {
     if (!msg?.saved) return false
-    return buildCurrentSavedText(msg) !== (msg.saved.searchText || '')
+    return buildCurrentSavedText(msg, sourceTab) !== (msg.saved.searchText || '')
   }
 
   // 已存入 · 查看：优先跳到生成的专题笔记，其次跳到资源所在阶段目录
@@ -9486,16 +9536,16 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   }
 
   // 更新已存入内容：没有新分析时只提示，不重复写库
-  const handleUpdateSavedImage = (msg) => {
+  const handleUpdateSavedImage = (msg, sourceTab = 'image') => {
     if (!msg?.saved) {
-      openImageSave(msg, 'create')
+      openImageSave(msg, 'create', sourceTab)
       return
     }
-    if (!hasNewSavedContent(msg)) {
+    if (!hasNewSavedContent(msg, sourceTab)) {
       notify?.('当前内容已存入，无新增内容')
       return
     }
-    openImageSave(msg, 'update')
+    openImageSave(msg, 'update', sourceTab)
   }
 
   // 「存入知识库」操作意图：短句命中保存/归档类说法时走入库弹窗，不走 RAG 检索
@@ -9581,9 +9631,31 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     return () => { cancelled = true }
   }, [saveModalOpen, imageSaveForm.nodeId, imageSaveForm.workspaceId, workspaces, currentPlatform])
 
+  // 入库结果写回目标消息：按来源 Tab 落到对应消息列表
+  const patchSaveTargetMessage = (id, patch) => {
+    if (saveSourceTab === 'qa') setQaMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)))
+    else patchImageMessage(id, patch)
+  }
+
+  // 入库提示：图片识别 Tab 追加对话提示；知识问答 Tab 用 Toast，避免被当成检索回答
+  const appendSaveHint = (content) => {
+    if (saveSourceTab === 'qa') {
+      notify?.(content)
+      return
+    }
+    setImageMessages((prev) => [...prev, {
+      role: 'ai',
+      id: `image-hint-${Date.now()}`,
+      kind: 'image-hint',
+      content,
+      results: [],
+    }])
+  }
+
   const handleImageSave = async () => {
     if (imageSavingRef.current) return
-    const image = imageMessages.find((m) => m.id === imageSaveTargetId)
+    // 目标消息按来源 Tab 查找，找不到时退回打开弹窗时记录的引用
+    const image = messagesOfTab(saveSourceTab).find((m) => m.id === imageSaveTargetId) || saveTargetMsgRef.current
     const workspace = workspaces.find((w) => w.id === imageSaveForm.workspaceId)
     const node = imageSaveOptions.nodes.find((n) => n.id === imageSaveForm.nodeId)
     const resourceName = imageSaveForm.name.trim()
@@ -9609,16 +9681,25 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       return
     }
 
-    // 按勾选片段拼检索正文：未勾选的内容不写库（图片与文档走各自的拼接规则）
+    // 按勾选片段拼检索正文：未勾选的内容不写库（图片 / 文档 / 知识问答附件走各自的拼接规则）
+    const isQa = saveSourceType === 'qa'
     const isDoc = image.kind === 'doc-chat'
-    // 专题笔记摘要：图片取概览主题句，文档取正文前 120 字
-    const articleTheme = isDoc
-      ? String(image.fullText || '').slice(0, 120)
-      : splitImageSummary(image.summary || image.content).theme
-    const segments = imageSaveForm.segments || (isDoc ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS)
-    const latestQa = collectLatestImageQa(image.id)
+    // 专题笔记摘要：图片取概览主题句，文档取正文前 120 字，知识问答取问答摘要
+    const articleTheme = isQa
+      ? (collectQaSummary(image.id) || String(image.fullText || '').slice(0, 120))
+      : isDoc
+        ? String(image.fullText || '').slice(0, 120)
+        : splitImageSummary(image.summary || image.content).theme
+    const defaultSegments = isQa ? DEFAULT_QA_SAVE_SEGMENTS : isDoc ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS
+    const segments = imageSaveForm.segments || defaultSegments
+    const latestQa = collectLatestQa(image.id, saveSourceTab)
     let searchText = ''
-    if (isDoc) {
+    if (isQa) {
+      searchText = buildQaSearchText(
+        { ...segments, latest: !!segments.latest && !!latestQa },
+        { summary: collectQaSummary(image.id), qa: latestQa },
+      )
+    } else if (isDoc) {
       searchText = buildDocSearchText(
         { ...segments, latest: !!segments.latest && !!latestQa },
         { summary: String(image.fullText || '').slice(0, 300), full: image.fullText, qa: latestQa },
@@ -9687,7 +9768,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
           articleError = articleErr?.message || '专题笔记写入失败'
           console.error('[AI图片入库] 专题笔记更新失败:', articleErr)
         }
-        patchImageMessage(image.id, {
+        patchSaveTargetMessage(image.id, {
           saved: {
             ...image.saved,
             nodeId: node.id,
@@ -9704,13 +9785,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
           },
           saveError: '',
         })
-        setImageMessages((prev) => [...prev, {
-          role: 'ai',
-          id: `image-updated-${Date.now()}`,
-          kind: 'image-hint',
-          content: `已更新：${savedLabel}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`,
-          results: [],
-        }])
+        appendSaveHint(`已更新：${savedLabel}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`)
         setImageSaveTargetId('')
         setSaveModalOpen(false)
         try {
@@ -9814,17 +9889,11 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       }
       if (imageSaveMode === 'copy') {
         // 另存只新增记录，不改变原资源的「已存入」指向
-        patchImageMessage(image.id, { saveError: '' })
-        setImageMessages((prev) => [...prev, {
-          role: 'ai',
-          id: `image-copied-${saved.id}`,
-          kind: 'image-hint',
-          content: `已另存为：${savedLabel}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`,
-          results: [],
-        }])
+        patchSaveTargetMessage(image.id, { saveError: '' })
+        appendSaveHint(`已另存为：${savedLabel}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`)
       } else {
-        // 入库结果写回该条图片消息（含内容签名，用于判断后续是否有新分析）
-        patchImageMessage(image.id, {
+        // 入库结果写回该条消息（含内容签名，用于判断后续是否有新分析）
+        patchSaveTargetMessage(image.id, {
           saved: {
             resourceId: saved.id,
             nodeId: node.id,
@@ -9845,13 +9914,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
           },
           saveError: '',
         })
-        setImageMessages((prev) => [...prev, {
-          role: 'ai',
-          id: `image-saved-${saved.id}`,
-          kind: 'image-hint',
-          content: `已存入：${savedLabel}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`,
-          results: [],
-        }])
+        appendSaveHint(`已存入：${savedLabel}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`)
       }
       setImageSaveTargetId('')
       setSaveModalOpen(false)
@@ -9871,8 +9934,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
         const failMsg = err?.message || '存入失败，请重试'
         setImageSaveCancelled(false)
         setImageSaveError(failMsg)
-        // 失败原因也回到对话区，并保留该图片消息供重试（存储文件已回滚，不会写半条数据）
-        if (image?.id) patchImageMessage(image.id, { saveError: failMsg })
+        // 失败原因也回到对话区，并保留该消息供重试（存储文件已回滚，不会写半条数据）
+        if (image?.id) patchSaveTargetMessage(image.id, { saveError: failMsg })
       }
     } finally {
       imageSavingRef.current = false
@@ -9890,6 +9953,12 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       return
     }
 
+    // 知识问答 Tab：附件仍在解析时不允许发送，避免落成一张「未解析正文」的附件卡
+    if (qaAttachment?.status === 'parsing') {
+      notify?.('附件正在解析，请稍候再发送')
+      return
+    }
+
     // 知识问答 Tab：只带文字历史，不带任何图片上下文
     const attText = String(qaAttachment?.text || '').trim().slice(0, DOC_PROMPT_LIMIT)
     // 附件正文随提问一起提交（纯前端注入，不改后端 RAG 逻辑）
@@ -9897,13 +9966,32 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       ? `【用户上传的附件《${qaAttachment.fileName}》内容节选】\n${attText}\n\n【用户问题】${text}`
       : text
     if (qaAttachment && !attText) notify?.('该附件未解析正文，将仅按文件名与问题检索')
-    setQaMessages((prev) => [...prev, {
-      role: 'user',
-      content: text,
-      attachment: qaAttachment ? { fileName: qaAttachment.fileName, fileType: qaAttachment.fileType, status: qaAttachment.status } : null,
-    }])
+    const att = qaAttachment
     setQaAttachment(null)
     setQaInput('')
+    // 附件（文档 / 图片）落成一条附件卡消息，便于查看解析结果、继续追问与「存入知识库」
+    let docCard = null
+    if (att) {
+      const docId = `qa-doc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      const isReady = att.status === 'ready' && !!String(att.text || '').trim()
+      if (att.file) docFileCacheRef.current[docId] = att.file
+      docCard = {
+        role: 'ai',
+        id: docId,
+        kind: 'doc-chat',
+        docStatus: isReady ? 'ready' : 'error',
+        fileName: att.fileName,
+        fileType: att.fileType,
+        file: att.file || null,
+        content: isReady ? buildDocSummary(att.text) : (EXTRACT_FAIL_TEXT[att.errorReason] || EXTRACT_FAIL_TEXT.PARSE_ERROR),
+        fullText: isReady ? att.text : '',
+        docStats: att.stats || null,
+        docTruncated: String(att.text || '').length > DOC_PREVIEW_LIMIT,
+        docErrorReason: isReady ? '' : (att.errorReason || 'PARSE_ERROR'),
+        results: [],
+      }
+    }
+    setQaMessages((prev) => [...prev, { role: 'user', content: text }, ...(docCard ? [docCard] : [])])
     recordHistory(text, 'free')
     runThinkingFlow(() => buildRetrievalAnswer(questionForModel, null))
   }
@@ -9917,13 +10005,10 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     if (isSaveIntent(text)) {
       setImageMessages((prev) => [...prev, { role: 'user', content: text }])
       setImageInput('')
-      const target = [...imageMessages].reverse().find((m) => (
-        (m.kind === 'image-chat' && m.imageStatus === 'ready')
-        || (m.kind === 'doc-chat' && m.docStatus === 'ready')
-      ))
-      if (!target?.description && !target?.fullText) {
+      const target = [...imageMessages].reverse().find((m) => m.kind === 'image-chat' && m.imageStatus === 'ready')
+      if (!target?.description) {
         setImageMessages((prev) => [...prev, {
-          role: 'ai', kind: 'image-hint', content: '请先上传图片或文档并完成解析，再存入知识库。', results: [],
+          role: 'ai', kind: 'image-hint', content: '请先上传图片并完成识别，再存入知识库。', results: [],
         }])
         return
       }
@@ -9950,31 +10035,19 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     }
 
     // 2) 尚无图片上下文：提示先上传，不发起检索
-    if (!imageContext?.description && !docContext?.text) {
+    if (!imageContext?.description) {
       setImageMessages((prev) => [...prev,
         { role: 'user', content: text },
-        { role: 'ai', kind: 'image-hint', content: '请先在上方上传图片或文档，我会基于内容回答你的追问。', results: [] },
+        { role: 'ai', kind: 'image-hint', content: '请先在上方上传图片，我会基于图片内容回答你的追问。', results: [] },
       ])
       setImageInput('')
       return
     }
 
-    // 3) 正常追问：携带当前上下文（图片优先，其次文档）+ 本 Tab 最近历史
+    // 3) 正常追问：携带当前图片上下文 + 本 Tab 最近历史
     setImageMessages((prev) => [...prev, { role: 'user', content: text }])
     setImageInput('')
     recordHistory(text, 'free', 'image')
-    if (!imageContext?.description && docContext?.text) {
-      // 文档会话追问：正文随提问注入，不产生临时图片来源卡片
-      if (docContext.text.length > DOC_PROMPT_LIMIT) {
-        setImageMessages((prev) => [...prev, {
-          role: 'ai', kind: 'image-hint',
-          content: `附件正文共 ${docContext.text.length} 字，本次仅前 ${DOC_PROMPT_LIMIT} 字参与作答。`,
-          results: [],
-        }])
-      }
-      runThinkingFlow(() => buildRetrievalAnswer(text, { fileName: docContext.fileName, fileType: docContext.fileType, text: docContext.text }))
-      return
-    }
     runThinkingFlow(() => buildRetrievalAnswer(text, {
       previewUrl: imageContext.previewUrl,
       source: {
@@ -9991,17 +10064,15 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     }))
   }
 
-  // 上传区 / 拖拽 / 粘贴统一入口（仅图片识别 Tab）
+  // 粘贴 / 拖拽统一入口（仅图片识别 Tab，只收图片）
   useEffect(() => {
     if (!open || activeTab !== 'image') return
     const onPaste = (e) => {
       const files = Array.from(e.clipboardData?.files || [])
       const img = files.find((f) => String(f.type || '').startsWith('image/'))
-      const doc = files.find((f) => isDocUploadFile(f))
-      if (!img && !doc) return
+      if (!img) return
       e.preventDefault()
-      if (img) handleImageFile(img)
-      else handleDocFile(doc)
+      handleImageFile(img)
     }
     document.addEventListener('paste', onPaste)
     return () => document.removeEventListener('paste', onPaste)
@@ -10013,9 +10084,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     e.preventDefault()
     const files = Array.from(e.dataTransfer?.files || [])
     const img = files.find((f) => String(f.type || '').startsWith('image/'))
-    const doc = files.find((f) => isDocUploadFile(f))
     if (img) handleImageFile(img)
-    else if (doc) handleDocFile(doc)
   }
 
   const handleKeyDown = (e) => {
@@ -10357,15 +10426,18 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   )
 
   // 入库弹窗派生状态：当前勾选片段、是否有最新问答、是否至少保留一个文本片段
-  const saveSegments = imageSaveForm.segments || DEFAULT_SAVE_SEGMENTS
-  const saveTargetMessage = imageMessages.find((m) => m.id === imageSaveTargetId) || null
-  const saveLatestQa = saveTargetMessage ? collectLatestImageQa(saveTargetMessage.id) : null
-  const saveHasTextSegment = !!(
-    saveSegments.overview
-    || saveSegments.analysis
-    || (saveSegments.latest && saveLatestQa)
-    || saveSegments.full
-  )
+  const saveSegments = imageSaveForm.segments
+    || (saveSourceType === 'qa' ? DEFAULT_QA_SAVE_SEGMENTS : saveSourceType === 'doc' ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS)
+  const saveTargetMessage = messagesOfTab(saveSourceTab).find((m) => m.id === imageSaveTargetId) || saveTargetMsgRef.current || null
+  const saveLatestQa = saveTargetMessage ? collectLatestQa(saveTargetMessage.id, saveSourceTab) : null
+  const saveHasTextSegment = saveSourceType === 'qa'
+    ? !!(saveSegments.summary || (saveSegments.latest && saveLatestQa))
+    : !!(
+      saveSegments.overview
+      || saveSegments.analysis
+      || (saveSegments.latest && saveLatestQa)
+      || saveSegments.full
+    )
 
   return (
     <>
@@ -10557,7 +10629,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
                 <ImageTabWelcome
                   onPick={() => imageInputRef.current?.click()}
                   disabled={isAnalyzing}
-                  hint={docUploadHint || imageUploadHint}
+                  hint={imageUploadHint}
                 />
               ) : (
                 <QaWelcomePanel questions={quickQuestions} onAsk={handleQuickQuestion} disabled={isAnalyzing} />
@@ -10709,7 +10781,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
                                 ) : (
                                   <button
                                     type="button"
-                                    onClick={() => openImageSave(m, 'create')}
+                                    onClick={() => openImageSave(m, 'create', activeTab)}
                                     className="rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-blue-700"
                                   >
                                     存入知识库
@@ -11166,6 +11238,58 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
                             ))}
                           </div>
                         )}
+                        {/* 知识问答：基于附件的回答底部提供「存入知识库」（附件原文件 + 问答摘要 + 最新回答） */}
+                        {activeTab === 'qa' && (() => {
+                          const docMsg = messages.slice(0, i).reverse().find((mm) => mm.kind === 'doc-chat' && mm.docStatus === 'ready')
+                          if (!docMsg) return null
+                          return (
+                            <div className="mt-2 flex flex-wrap items-center justify-end gap-2 border-t border-gray-100 pt-2">
+                              <button
+                                type="button"
+                                onClick={() => inputRef.current?.focus()}
+                                className="rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
+                              >
+                                继续提问
+                              </button>
+                              {!docMsg.saved ? (
+                                <button
+                                  type="button"
+                                  onClick={() => openImageSave(docMsg, 'create', 'qa')}
+                                  className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700"
+                                  title={docMsg.file ? '保存附件与问答内容到知识库' : '原附件已过期，请重新上传'}
+                                >
+                                  存入知识库
+                                </button>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleViewSavedImage(docMsg)}
+                                    className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700 transition hover:bg-emerald-100"
+                                  >
+                                    已存入 · 查看
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUpdateSavedImage(docMsg, 'qa')}
+                                    className={`rounded-lg px-3 py-1.5 text-xs font-medium text-white transition ${
+                                      hasNewSavedContent(docMsg, 'qa') ? 'bg-blue-600 hover:bg-blue-700' : 'bg-gray-300 hover:bg-gray-400'
+                                    }`}
+                                  >
+                                    更新已存入内容
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openImageSave(docMsg, 'copy', 'qa')}
+                                    className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-600 transition hover:border-blue-300 hover:text-blue-600"
+                                  >
+                                    另存为新条目
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          )
+                        })()}
                       </div>
                     </div>
                   )
@@ -11227,39 +11351,39 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
                 <input
                   ref={imageInputRef}
                   type="file"
-                  accept={DOC_UPLOAD_ACCEPT}
+                  accept={IMAGE_ONLY_ACCEPT}
                   onChange={handleImageSelect}
                   className="hidden"
                 />
                 <input
                   ref={qaAttachInputRef}
                   type="file"
-                  accept={QA_DOC_ACCEPT}
+                  accept={QA_ATTACH_ACCEPT}
                   onChange={handleQaAttachSelect}
                   className="hidden"
                 />
-                {/* 知识问答 Tab：文档附件入口（左侧回形针） */}
+                {/* 知识问答 Tab：附件入口（左侧回形针，支持文档与图片） */}
                 {activeTab === 'qa' && (
                   <button
                     type="button"
                     onClick={() => qaAttachInputRef.current?.click()}
                     disabled={isAnalyzing || qaAttachment?.status === 'parsing'}
                     className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-gray-200 bg-white text-gray-500 transition hover:border-blue-300 hover:text-blue-600 disabled:cursor-not-allowed disabled:bg-gray-50 disabled:text-gray-300"
-                    title="上传文档作为附件（PDF/Word/Excel/PPT/TXT/MD/CSV，最大 20MB）"
+                    title="上传附件（PDF/Word/Excel/PPT/TXT/MD/CSV 或 JPG/PNG/WebP 图片，最大 20MB）"
                   >
                     <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
                       <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
                     </svg>
                   </button>
                 )}
-                {/* 上传入口：图片 Tab 且已有图片/文档后显示，用于继续换文件 */}
-                {activeTab === 'image' && (!!imageContext?.description || !!docContext?.text) && (
+                {/* 上传入口：图片 Tab 且已有图片后显示，用于继续换一张 */}
+                {activeTab === 'image' && !!imageContext?.description && (
                   <button
                     type="button"
                     onClick={() => imageInputRef.current?.click()}
                     disabled={isAnalyzing}
                     className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-gray-200 bg-white text-gray-500 transition hover:border-blue-300 hover:text-blue-600 disabled:cursor-not-allowed disabled:bg-gray-50 disabled:text-gray-300"
-                    title="继续上传图片或文档"
+                    title="继续上传图片"
                   >
                     <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
                       <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
@@ -11273,22 +11397,24 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={handleKeyDown}
-                  disabled={isAnalyzing || (activeTab === 'image' && !imageContext?.description && !docContext?.text)}
+                  disabled={isAnalyzing || (activeTab === 'image' && !imageContext?.description)}
                   placeholder={
                     activeTab === 'image'
                       ? (isAnalyzing
                         ? '小知正在处理…'
                         : imageContext?.description
                           ? '针对这张图片继续提问…'
-                          : docContext?.text ? '针对这份文档继续提问…' : '请先上传图片或文档')
-                      : (isAnalyzing ? '小知正在检索...' : '输入你想要问的问题')
+                          : '请先上传图片')
+                      : (isAnalyzing
+                        ? '小知正在检索...'
+                        : qaAttachment?.status === 'ready' ? '基于附件提问，输入你想要问的问题' : '输入你想要问的问题')
                   }
                   className="min-w-0 flex-1 rounded-xl border border-gray-200 bg-white px-3.5 py-2.5 text-sm outline-none transition placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 disabled:cursor-not-allowed disabled:bg-gray-50"
                 />
                 <button
                   type="button"
                   onClick={sendMessage}
-                  disabled={!input.trim() || isAnalyzing || imageProcessing}
+                  disabled={!input.trim() || isAnalyzing || imageProcessing || (activeTab === 'qa' && qaAttachment?.status === 'parsing')}
                   className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#eef4ff] text-blue-600 transition hover:bg-blue-100 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-300"
                   title="发送"
                 >
@@ -11415,18 +11541,23 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
           if (key === 'image') return
           setImageSaveForm((prev) => ({
             ...prev,
-            segments: { ...(prev.segments || DEFAULT_SAVE_SEGMENTS), [key]: checked },
+            segments: { ...(prev.segments || saveSegments), [key]: checked },
           }))
         }}
         onSegmentQuick={(mode) => {
           let next
-          if (mode === 'all') next = { image: true, overview: true, analysis: true, latest: true, full: true }
+          if (saveSourceType === 'qa') {
+            // 知识问答附件：附件必存，问答摘要 / 最新回答按快捷项切换
+            next = mode === 'clear'
+              ? { image: true, summary: false, latest: false }
+              : { image: true, summary: true, latest: true }
+          } else if (mode === 'all') next = { image: true, overview: true, analysis: true, latest: true, full: true }
           else if (mode === 'key') next = { image: true, overview: true, analysis: true, latest: true, full: false }
           else next = { image: true, overview: false, analysis: false, latest: false, full: false }
           setImageSaveForm((prev) => ({ ...prev, segments: next }))
         }}
         hasLatestQa={!!saveLatestQa}
-        sourceType={imageMessages.find((m) => m.id === imageSaveTargetId)?.kind === 'doc-chat' ? 'doc' : 'image'}
+        sourceType={saveSourceType}
         mode={imageSaveMode}
         workspaceLabel={
           workspaces.find((w) => w.id === imageSaveForm.workspaceId)?.name

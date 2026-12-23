@@ -540,7 +540,9 @@ export async function fetchAttachments(articleId) {
   const uid = await getCurrentUserId()
   if (!uid) return []
   const { data, error } = await local.from('article_attachments').select('*')
-    .eq('article_id', articleId).eq('user_id', uid).order('created_at', { ascending: false })
+    .eq('article_id', articleId).eq('user_id', uid)
+    .eq('is_deleted', false)
+    .order('created_at', { ascending: true })
   if (error) return []
   return data || []
 }
@@ -553,11 +555,25 @@ export async function insertAttachment(payload) {
   return data
 }
 
+// 回填解析正文（重试解析用）
+export async function updateAttachment(id, patch) {
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
+  const { data, error } = await local.from('article_attachments')
+    .update({ ...patch }).eq('id', id).eq('user_id', uid).select().single()
+  if (error) throw new Error(friendlyError(error, '更新附件失败'))
+  return data
+}
+
+// 软删除：仅置 is_deleted，Storage 文件保留，便于回收站恢复
 export async function deleteAttachment(id, objectPath) {
   const uid = await getCurrentUserId()
   if (!uid) return
-  if (objectPath) await removeFile(objectPath)
-  await local.from('article_attachments').delete().eq('id', id).eq('user_id', uid)
+  await local.from('article_attachments')
+    .update({ is_deleted: true, deleted_at: new Date().toISOString() })
+    .eq('id', id).eq('user_id', uid)
+  // objectPath 保留参数以兼容旧调用；软删除不动物理文件
+  void objectPath
 }
 
 // ============ kb_entries ============
@@ -946,42 +962,198 @@ async function describeImageViaVlm(file: File, ext: string): Promise<string> {
   }
 }
 
+// 单文件正文抽取超时兜底：损坏/超大 PDF、PPT 不能把上传流程卡死
+const EXTRACT_TIMEOUT_MS = 20000
+function withExtractTimeout<T>(task: Promise<T>, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`${label} 正文抽取超时（${EXTRACT_TIMEOUT_MS / 1000} 秒）`)),
+      EXTRACT_TIMEOUT_MS,
+    )
+    task.then(
+      (value) => { clearTimeout(timer); resolve(value) },
+      (err) => { clearTimeout(timer); reject(err) },
+    )
+  })
+}
+
+// pptx 正文在 zip 包内的 ppt/slides/slideN.xml 的 <a:t> 节点里
+function decodeXmlEntities(text: string): string {
+  return String(text)
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
+    .replace(/&amp;/g, '&')
+}
+
+async function extractPptxText(file: File): Promise<string> {
+  const mod: any = await import('jszip')
+  const JSZip = mod.default || mod
+  const zip = await JSZip.loadAsync(await file.arrayBuffer())
+  const numOf = (p: string, re: RegExp) => Number(p.match(re)?.[1] || 0)
+  const slideNames = Object.keys(zip.files)
+    .filter((p) => /^ppt\/slides\/slide\d+\.xml$/.test(p))
+    .sort((a, b) => numOf(a, /slide(\d+)\.xml/) - numOf(b, /slide(\d+)\.xml/))
+  // 备注页：讲者备注里的文字同样属于正文，一并提取
+  const notesMap = new Map<number, string>()
+  for (const p of Object.keys(zip.files)) {
+    if (!/^ppt\/notesSlides\/notesSlide\d+\.xml$/.test(p)) continue
+    const xml = await zip.files[p].async('string')
+    const noteText = Array.from(String(xml).matchAll(/<a:t>([\s\S]*?)<\/a:t>/g))
+      .map((m) => decodeXmlEntities(m[1])).join(' ').replace(/\s+/g, ' ').trim()
+    if (noteText) notesMap.set(numOf(p, /notesSlide(\d+)\.xml/), noteText)
+  }
+  const chunks: string[] = []
+  for (const name of slideNames) {
+    const slideNo = numOf(name, /slide(\d+)\.xml/)
+    const xml = await zip.files[name].async('string')
+    const texts = Array.from(String(xml).matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)).map((m) => decodeXmlEntities(m[1]))
+    const line = texts.join(' ').replace(/\s+/g, ' ').trim()
+    const note = notesMap.get(slideNo) || ''
+    if (line && note) chunks.push(`${line}\n备注：${note}`)
+    else if (line) chunks.push(line)
+    else if (note) chunks.push(`备注：${note}`)
+  }
+  return chunks.join('\n')
+}
+
+// PDF 逐页抽文本；扫描件没有文本层时返回空串，按「未解析正文」处理，不假装解析成功
+// 同时统计总页数与无文本页数，供前端提示「部分页为扫描件、未 OCR」
+async function extractPdfDetail(file: File): Promise<{ text: string; pages: number; emptyPages: number }> {
+  const pdfjs: any = await import('pdfjs-dist')
+  // @ts-ignore Vite 的 ?url 后缀由构建工具处理
+  const workerMod: any = await import('pdfjs-dist/build/pdf.worker.min.mjs?url')
+  if (workerMod?.default) pdfjs.GlobalWorkerOptions.workerSrc = workerMod.default
+  const data = new Uint8Array(await file.arrayBuffer())
+  const doc = await pdfjs.getDocument({ data }).promise
+  const pages: string[] = []
+  let emptyPages = 0
+  const total = doc.numPages || 0
+  try {
+    for (let i = 1; i <= total; i++) {
+      const page = await doc.getPage(i)
+      const content = await page.getTextContent()
+      const line = (content.items || [])
+        .map((it: any) => (it && typeof it.str === 'string' ? it.str : ''))
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (line) pages.push(line)
+      else emptyPages += 1
+    }
+  } finally {
+    try { await doc.destroy() } catch {}
+  }
+  return { text: pages.join('\n'), pages: total, emptyPages }
+}
+
+async function extractPdfText(file: File): Promise<string> {
+  return (await extractPdfDetail(file)).text
+}
+
+// 工作簿 → 逐行纯文本（xlsx / xls / csv 共用）
+function workbookToLines(XLSX: any, wb: any): string {
+  const lines: string[] = []
+  for (const sheetName of wb.SheetNames || []) {
+    const ws = wb.Sheets[sheetName]
+    const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' })
+    const sheetLines: string[] = []
+    for (const row of rows) {
+      const line = (row || []).map((c) => (c == null ? '' : String(c))).join(' ').trim()
+      if (line) sheetLines.push(line)
+    }
+    // 标注工作表名，避免多 sheet 内容混在一起无法区分
+    if (sheetLines.length) lines.push(`[${sheetName}]`, ...sheetLines)
+  }
+  return lines.join('\n')
+}
+
+// csv 先按文本解码再交给 SheetJS：直接读 ArrayBuffer 会按 latin1 解析，中文变成乱码。
+// 优先 UTF-8（含 BOM），非法 UTF-8 时回落 GBK（Excel 在中文 Windows 导出的常见编码）。
+async function readCsvText(file: File): Promise<string> {
+  const buf = await file.arrayBuffer()
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf).replace(/^\uFEFF/, '')
+  } catch {
+    try {
+      return new TextDecoder('gbk').decode(buf)
+    } catch {
+      return new TextDecoder('utf-8').decode(buf).replace(/^\uFEFF/, '')
+    }
+  }
+}
+
+async function extractDocxText(file: File): Promise<string> {
+  const mod = await import('mammoth')
+  const mammoth = mod && (mod.extractRawText ? mod : mod.default || mod)
+  const result = await mammoth.extractRawText({ arrayBuffer: await file.arrayBuffer() })
+  return (result && (result.value ?? result)) || ''
+}
+
+// xls（BIFF）同样由 SheetJS 读取，无需额外依赖
+async function extractSheetText(file: File): Promise<string> {
+  const XLSX: any = await import('xlsx')
+  const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' })
+  return workbookToLines(XLSX, wb)
+}
+
+async function extractCsvText(file: File): Promise<string> {
+  const XLSX: any = await import('xlsx')
+  const wb = XLSX.read(await readCsvText(file), { type: 'string' })
+  return workbookToLines(XLSX, wb)
+}
+
 // 抽取上传文件的正文/表格/纯文本，写入 kb_stage_resources.search_text，
-// 让 AI 助手能按内容（而非仅文件名）检索到 docx/xlsx/md/txt/图片 附件。
-export async function extractResourceText(file) {
+// 让 AI 助手能按内容（而非仅文件名）检索到 docx/xlsx/xls/csv/md/txt/pdf/pptx/图片 附件。
+// 所有解析分支统一 20s 超时兜底：超时/失败只影响正文索引，不阻断上传。
+// 旧二进制格式（doc/ppt）不做解析，返回空串 → 仅作附件保存，前端标注「未解析正文」。
+// 解析失败原因（供前端展示，不写库）：UNSUPPORTED_LEGACY / NO_TEXT_LAYER / TIMEOUT / VLM_UNAVAILABLE / PARSE_ERROR
+export type ExtractFailReason = '' | 'UNSUPPORTED_LEGACY' | 'NO_TEXT_LAYER' | 'TIMEOUT' | 'VLM_UNAVAILABLE' | 'PARSE_ERROR'
+
+// stats：pdf 的总页数 / 无文本页数，供前端提示「部分页未 OCR」；其他格式为空
+export type ExtractStats = { pages?: number; emptyPages?: number }
+export type ExtractResult = { text: string; ok: boolean; reason: ExtractFailReason; stats?: ExtractStats }
+
+export async function extractResourceTextDetailed(file): Promise<ExtractResult> {
+  const fail = (reason: ExtractFailReason): ExtractResult => ({ text: '', ok: false, reason })
   try {
     const name = file?.name || ''
     const ext = (name.split('.').pop() || '').toLowerCase()
-    if (ext === 'md' || ext === 'txt') return await file.text()
+    let text = ''
+    let stats: ExtractStats | undefined
+    if (ext === 'md' || ext === 'txt') text = await withExtractTimeout(file.text(), '文本')
     // 仅图片走 VLM（qwen3-vl-flash），文档仍走 mammoth / xlsx 本地解析
-    if (VLM_IMAGE_EXTS.includes(ext)) return await describeImageViaVlm(file, ext)
-    if (ext === 'docx') {
-      const mod = await import('mammoth')
-      const mammoth = mod && (mod.extractRawText ? mod : mod.default || mod)
-      const buf = await file.arrayBuffer()
-      const result = await mammoth.extractRawText({ arrayBuffer: buf })
-      return (result && (result.value ?? result)) || ''
+    else if (VLM_IMAGE_EXTS.includes(ext)) text = await describeImageViaVlm(file, ext)
+    else if (ext === 'docx') text = await withExtractTimeout(extractDocxText(file), 'DOCX')
+    else if (ext === 'xlsx' || ext === 'xls') text = await withExtractTimeout(extractSheetText(file), '表格')
+    else if (ext === 'csv') text = await withExtractTimeout(extractCsvText(file), 'CSV')
+    else if (ext === 'pdf') {
+      const detail = await withExtractTimeout(extractPdfDetail(file), 'PDF')
+      text = detail.text
+      stats = { pages: detail.pages, emptyPages: detail.emptyPages }
     }
-    if (ext === 'xlsx') {
-      const XLSX = await import('xlsx')
-      const buf = await file.arrayBuffer()
-      const wb = XLSX.read(buf, { type: 'array' })
-      const lines = []
-      for (const sheetName of wb.SheetNames || []) {
-        const ws = wb.Sheets[sheetName]
-        const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' })
-        for (const row of rows) {
-          const line = (row || []).map((c) => (c == null ? '' : String(c))).join(' ').trim()
-          if (line) lines.push(line)
-        }
-      }
-      return lines.join('\n')
-    }
-    return ''
+    else if (ext === 'pptx') text = await withExtractTimeout(extractPptxText(file), 'PPTX')
+    // doc / ppt 等旧二进制格式：不解析正文，仅存附件
+    else return fail('UNSUPPORTED_LEGACY')
+
+    text = String(text || '').trim()
+    if (text) return { text, ok: true, reason: '', stats }
+    // 解析流程正常结束但结果为空：按格式区分真实原因，便于前端提示
+    if (VLM_IMAGE_EXTS.includes(ext)) return { ...fail('VLM_UNAVAILABLE'), stats }
+    if (ext === 'pdf') return { ...fail('NO_TEXT_LAYER'), stats }
+    return { ...fail('PARSE_ERROR'), stats }
   } catch (e) {
     console.warn('[extractResourceText] 解析失败，跳过正文索引：', e?.message || e)
-    return ''
+    return fail(String(e?.message || '').includes('超时') ? 'TIMEOUT' : 'PARSE_ERROR')
   }
+}
+
+// 兼容旧调用：只返回正文，失败为空串
+export async function extractResourceText(file) {
+  const result = await extractResourceTextDetailed(file)
+  return result.text
 }
 
 export async function softDeleteStageResource(id) {
@@ -1731,11 +1903,18 @@ function p0FileExt(fileName) {
   return i >= 0 ? base.slice(i + 1).toLowerCase() : ''
 }
 
-export function p0KindOf(fileName, fileUrl) {
+// 真实来源类型：文件名/URL 扩展名优先，file_type（扩展名或 MIME）兜底
+export function p0KindOf(fileName, fileUrl, fileType) {
   const ext = p0FileExt(fileName) || p0FileExt(fileUrl)
-  if (P0_IMAGE_EXTS.includes(ext)) return 'image'
-  if (P0_SHEET_EXTS.includes(ext)) return 'sheet'
-  if (ext) return 'attachment'
+  const type = String(fileType || '').toLowerCase()
+  if (P0_IMAGE_EXTS.includes(ext) || type.startsWith('image/')) return 'image'
+  if (
+    P0_SHEET_EXTS.includes(ext) ||
+    ['xlsx', 'xls', 'csv'].includes(type) ||
+    type.includes('spreadsheet') ||
+    type.includes('ms-excel')
+  ) return 'sheet'
+  if (ext || type) return 'attachment'
   return fileUrl ? 'attachment' : 'article'
 }
 
@@ -1747,7 +1926,7 @@ export async function fetchP0Items() {
     ...a,
     key: `auto:${a.id}`,
     aliasKeys: [],
-    kind: p0KindOf(a.fileName, a.fileUrl),
+    kind: p0KindOf(a.fileName, a.fileUrl, null),
   }))
   resources.forEach((r) => {
     const twin = items.find(
@@ -1756,13 +1935,16 @@ export async function fetchP0Items() {
     if (twin) {
       twin.aliasKeys.push(`auto:${r.id}`)
       if (!twin.fileName) twin.fileName = r.fileName || null
+      if (!twin.fileUrl) twin.fileUrl = r.fileUrl || null
+      // 合并后按最终字段重算类型，避免图片/表格被文章行覆盖成「文章」
+      twin.kind = p0KindOf(twin.fileName, twin.fileUrl, r.fileType)
       return
     }
     items.push({
       ...r,
       key: `auto:${r.id}`,
       aliasKeys: [],
-      kind: p0KindOf(r.fileName, r.fileUrl),
+      kind: p0KindOf(r.fileName, r.fileUrl, r.fileType),
     })
   })
   return items

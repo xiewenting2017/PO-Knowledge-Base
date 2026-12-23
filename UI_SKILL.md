@@ -204,7 +204,62 @@ import { Button, Input, Textarea, Select, FieldLabel, FieldError, Card } from '.
 
 ---
 
-## 6. 文件索引
+## 6. 表单 / 弹窗 / 下拉规范（以「存入知识库」弹窗为基准实现）
+
+> 基准实现：[src/App.jsx](src/App.jsx) 中的 `ImageSaveModal` 与 `SaveSelect`。新增弹窗表单必须沿用同一套尺寸与节奏，不得另起一套。
+
+### 6.1 弹窗结构
+
+| 项 | 规范 |
+|---|---|
+| 最大宽度 | `max-w-2xl`（672px），双列表单用；单列表单可用 `max-w-md` |
+| 最大高度 | `max-h-[80vh]`，超出只滚弹窗内部，页面不跟随滚动 |
+| 布局 | `flex flex-col overflow-hidden`：头部固定 / 主体滚动 / 底部按钮固定 |
+| 头部 | `shrink-0 px-5 pt-5`，标题 `text-base font-semibold`，描述 `mt-1 text-xs text-gray-400` |
+| 主体 | `scrollbar-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-2 pt-4` |
+| 底部 | `shrink-0 border-t border-gray-100 px-5 py-4`，按钮右对齐 `gap-2` |
+| 遮罩 | `fixed inset-0 z-[130] flex items-center justify-center bg-black/40 p-4` |
+
+### 6.2 表单字段尺寸与间距（固定节奏）
+
+| 元素 | 规范 |
+|---|---|
+| 字段标签 | `flex h-4 items-center text-xs font-medium text-gray-600`（固定 16px 高，保证左右列对齐） |
+| 必填星号 | `<span className="text-red-500">*</span>` |
+| 标签 → 控件 | `mt-2`（8px） |
+| 控件高度 | 统一 `h-10`（40px），输入框 / 下拉 / 只读框一致 |
+| 控件圆角 | `rounded-lg`；边框 `border-gray-300`；focus `border-blue-500 ring-2 ring-blue-100`；disabled `bg-gray-50` |
+| 区块上下间距 | 统一 `26px`：网格行距 `gap-y-[26px]`，各区块 `mt-[26px]` |
+| 双列布局 | `grid grid-cols-1 gap-x-4 gap-y-[26px] md:grid-cols-2`，小屏（<768px）自动折回单列 |
+
+> 说明：标签统一用 flex 固定 16px 高，避免「行内 label + flex label」混用导致左右列错位 3–8px。
+
+### 6.3 下拉选择（禁止依赖原生 select 样式）
+
+原生 `<select>` 的展开列表高亮由系统绘制，无法改成主题色，因此：
+
+- 需要自定义选中态的地方，使用自绘下拉 `SaveSelect`（button 触发器 + 绝对定位列表）。
+- 展开列表：`absolute left-0 right-0 top-full z-20 mt-1 max-h-56 overflow-y-auto overscroll-contain rounded-lg border border-gray-200 bg-white py-1 shadow-lg`。
+- **选中项 / 悬停项统一**：底色 `bg-blue-600/10`（主题蓝 10% 透明度），文字 `text-blue-600`（主色），选中项额外 `font-medium`。
+- 选项行：`px-3 py-2 text-sm`，未选中 `text-gray-700`。
+- 触发器：与表单控件同尺寸 `h-10`，右侧箭头 `ChevronDownIcon h-4 w-4`，**距控件右边缘 10px**（`right-2.5`），展开时 `rotate-180`。
+- 交互：点击展开 / 再点收起；点击外部与 `Esc` 关闭；`disabled` 时不展开；保留 `role="listbox"` / `aria-selected`。
+
+### 6.4 说明文字 / 备注图标
+
+- 字段的补充说明不使用常驻小字（避免撑高弹窗），改为标签后的信息图标 + hover 气泡。
+- 图标：`InfoIcon h-3.5 w-3.5 text-gray-400`，hover 变 `text-gray-600`，`cursor-help`。
+- 气泡：`absolute right-0 top-full z-10 mt-1.5 w-64 rounded-lg bg-gray-800 px-2.5 py-1.5 text-[11px] leading-5 text-white shadow-lg`，`whitespace-normal break-words`。
+- 显隐：`invisible opacity-0` → `group-hover:visible group-hover:opacity-100`，加 `pointer-events-none`。
+- 气泡必须锚定 `right-0`（向右对齐、向左展开），防止被弹窗 `overflow-hidden` 截断。
+
+### 6.5 长列表 / 内容选择区
+
+- 复选框列表等可变高内容，固定 `max-h-[200px] overflow-y-auto overscroll-contain scrollbar-thin`，内部滚动，弹窗高度不随内容增长。
+
+---
+
+## 7. 文件索引
 
 | 文件 | 作用 |
 |---|---|
@@ -215,3 +270,4 @@ import { Button, Input, Textarea, Select, FieldLabel, FieldError, Card } from '.
 | [src/store/confirmStore.js](src/store/confirmStore.js) | 全局 confirm / prompt 命令式 API |
 | [src/components/GlobalConfirmDialog.jsx](src/components/GlobalConfirmDialog.jsx) | 全局确认弹窗（自动挂载一次） |
 | [src/components/GlobalPromptDialog.jsx](src/components/GlobalPromptDialog.jsx) | 全局输入弹窗 |
+| [src/App.jsx](src/App.jsx) | `ImageSaveModal` / `SaveSelect`：表单弹窗、自绘下拉的基准实现 |

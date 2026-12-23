@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, Fragment, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useLocation, useNavigate } from 'react-router-dom'
 import Sidebar, { PlatformSwitcher } from './components/Sidebar'
@@ -51,6 +51,7 @@ import {
   deleteArticle,
   fetchAttachments,
   insertAttachment,
+  updateAttachment,
   deleteAttachment,
   fetchKbEntries,
   insertKbEntry,
@@ -67,6 +68,7 @@ import {
   insertStageResource,
   updateStageResource,
   extractResourceText,
+  extractResourceTextDetailed,
   softDeleteStageResource,
   restoreStageResource,
   fetchDeletedStageResources,
@@ -155,8 +157,114 @@ export const usePlatform = () => useContext(PlatformContext)
 // 文件格式 → 图标与配色
 const FILE_TYPE_META = {
   docx: { label: 'DOCX', Icon: WordFileIcon, iconClass: 'text-blue-600', badgeClass: 'bg-blue-50 text-blue-600' },
+  doc: { label: 'DOC', Icon: WordFileIcon, iconClass: 'text-blue-500', badgeClass: 'bg-blue-50 text-blue-500' },
   xlsx: { label: 'XLSX', Icon: ExcelFileIcon, iconClass: 'text-emerald-600', badgeClass: 'bg-emerald-50 text-emerald-600' },
+  xls: { label: 'XLS', Icon: ExcelFileIcon, iconClass: 'text-emerald-600', badgeClass: 'bg-emerald-50 text-emerald-600' },
+  csv: { label: 'CSV', Icon: ExcelFileIcon, iconClass: 'text-emerald-500', badgeClass: 'bg-emerald-50 text-emerald-500' },
   md: { label: 'MD', Icon: MdFileIcon, iconClass: 'text-gray-700', badgeClass: 'bg-gray-100 text-gray-700' },
+  txt: { label: 'TXT', Icon: MdFileIcon, iconClass: 'text-gray-600', badgeClass: 'bg-gray-100 text-gray-600' },
+  pdf: { label: 'PDF', Icon: FileIcon, iconClass: 'text-red-500', badgeClass: 'bg-red-50 text-red-500' },
+  pptx: { label: 'PPTX', Icon: FileIcon, iconClass: 'text-orange-500', badgeClass: 'bg-orange-50 text-orange-500' },
+  ppt: { label: 'PPT', Icon: FileIcon, iconClass: 'text-orange-400', badgeClass: 'bg-orange-50 text-orange-400' },
+  png: { label: 'IMG', Icon: FileIcon, iconClass: 'text-violet-500', badgeClass: 'bg-violet-50 text-violet-500' },
+  jpg: { label: 'IMG', Icon: FileIcon, iconClass: 'text-violet-500', badgeClass: 'bg-violet-50 text-violet-500' },
+  jpeg: { label: 'IMG', Icon: FileIcon, iconClass: 'text-violet-500', badgeClass: 'bg-violet-50 text-violet-500' },
+  webp: { label: 'IMG', Icon: FileIcon, iconClass: 'text-violet-500', badgeClass: 'bg-violet-50 text-violet-500' },
+  gif: { label: 'IMG', Icon: FileIcon, iconClass: 'text-violet-500', badgeClass: 'bg-violet-50 text-violet-500' },
+}
+
+// 附件上传统一约束（前端 accept / 校验 / 提示文案共用同一份配置）
+const UPLOAD_MAX_MB = 20
+const UPLOAD_ACCEPT_EXTS = [
+  'pdf', 'docx', 'doc', 'xlsx', 'xls', 'csv', 'md', 'txt', 'pptx', 'ppt',
+  'png', 'jpg', 'jpeg', 'webp',
+]
+const UPLOAD_ACCEPT = UPLOAD_ACCEPT_EXTS.map((e) => `.${e}`).join(',')
+// 明确禁止上传的可执行 / 脚本类型（与后端保持一致）
+const BLOCKED_UPLOAD_EXTS = [
+  'exe', 'com', 'bat', 'cmd', 'msi', 'scr', 'vbs', 'vbe', 'js', 'jse',
+  'ps1', 'sh', 'dll', 'jar', 'hta', 'reg', 'apk',
+]
+
+// ============ 目录面包屑（真实父链） ============
+// 历史数据里可能出现 '--' / '自定义节点' 这类兜底占位名，一律不直接展示
+const NODE_NAME_PLACEHOLDERS = ['--', '-', '自定义节点', '未命名', 'undefined', 'null']
+function nodeDisplayName(node) {
+  const name = String(node?.name ?? node?.title ?? '').trim()
+  if (!name || NODE_NAME_PLACEHOLDERS.includes(name)) return '未命名节点'
+  return name
+}
+// 沿 parent_id 向上回溯完整父链（根 → 当前节点）。
+// 父节点缺失 / 已删除时自然截止，不补断链占位；Set 防止脏数据成环导致死循环。
+function buildNodePath(nodes, nodeId) {
+  if (!nodeId || !Array.isArray(nodes) || !nodes.length) return []
+  const map = new Map(nodes.filter(Boolean).map((n) => [n.id, n]))
+  const path = []
+  const seen = new Set()
+  let cur = map.get(nodeId)
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id)
+    path.unshift(cur)
+    cur = cur.parent_id ? map.get(cur.parent_id) : null
+  }
+  return path
+}
+// 能抽取正文、供 AI 助手按内容检索的格式（doc/ppt 仅作附件保存）
+const TEXT_EXTRACT_EXTS = ['pdf', 'docx', 'xlsx', 'xls', 'csv', 'md', 'txt', 'pptx', 'png', 'jpg', 'jpeg', 'webp']
+// 该文件是否具备正文解析能力（决定是否展示「重新解析」入口）
+function canExtractText(name) {
+  const ext = String(name || '').split('.').pop().toLowerCase()
+  return TEXT_EXTRACT_EXTS.includes(ext)
+}
+// 解析失败原因 → 用户可读文案（失败不阻断上传，只影响 AI 检索）
+const EXTRACT_FAIL_TEXT = {
+  UNSUPPORTED_LEGACY: '老版 doc/ppt 格式不支持正文解析，仅作附件保存',
+  NO_TEXT_LAYER: 'PDF 没有可提取的文本层（扫描件），暂无法提取正文',
+  TIMEOUT: '正文解析超时（20 秒），可稍后点击「重新解析」重试',
+  VLM_UNAVAILABLE: '图片理解服务不可用（未配置或调用失败），仅按文件名检索',
+  PARSE_ERROR: '文件正文解析失败，可稍后点击「重新解析」重试',
+}
+// 图片识别 Tab / 知识问答 Tab 的附件上传：图片走 VLM，文档走 extractResourceText
+const IMAGE_UPLOAD_EXTS = ['png', 'jpg', 'jpeg', 'webp']
+const DOC_UPLOAD_EXTS = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'csv', 'md', 'txt', 'ppt', 'pptx']
+const ATTACH_MAX_BYTES = 20 * 1024 * 1024
+const ATTACH_MAX_MB = 20
+// 图片识别 Tab 同时收图片与文档；知识问答 Tab 只收文档
+const DOC_UPLOAD_ACCEPT = 'image/png,image/jpeg,image/webp,.pdf,.doc,.docx,.xls,.xlsx,.csv,.md,.txt,.ppt,.pptx'
+const QA_DOC_ACCEPT = '.pdf,.doc,.docx,.xls,.xlsx,.csv,.md,.txt,.ppt,.pptx'
+// 注入提问的附件正文上限，避免超长文本拖慢/超出模型上下文
+const DOC_PROMPT_LIMIT = 12000
+// 对话区展示的正文上限：超出部分折叠，避免一次渲染几十万字卡顿
+const DOC_PREVIEW_LIMIT = 20000
+function fileExtOf(name) {
+  return String(name || '').split('.').pop().toLowerCase()
+}
+function isDocUploadFile(file) {
+  return DOC_UPLOAD_EXTS.includes(fileExtOf(file?.name))
+}
+// 文档附件校验：类型 + 20MB；返回空串表示通过
+function validateDocUploadFile(file) {
+  if (!file) return '请选择文件'
+  if (!isDocUploadFile(file)) return '仅支持 PDF / Word / Excel / PPT / TXT / MD / CSV 文档'
+  if (file.size > ATTACH_MAX_BYTES) return `文件不能超过 ${ATTACH_MAX_MB}MB，请压缩后重试`
+  return ''
+}
+// 文档正文 → 对话区内容（默认全量展示，仅在极长时截断兜底）
+function buildDocSummary(text) {
+  const t = String(text || '').trim()
+  if (!t) return ''
+  return t.length > DOC_PREVIEW_LIMIT ? `${t.slice(0, DOC_PREVIEW_LIMIT)}…（内容过长，仅展示前 ${DOC_PREVIEW_LIMIT} 字）` : t
+}
+// 附件真实类型标签：表格 / 图片 / 演示 / 文档 / 附件（来源卡片展示，避免统一显示为「附件」）
+const RESOURCE_TYPE_BY_EXT = {
+  xlsx: '表格', xls: '表格', csv: '表格',
+  png: '图片', jpg: '图片', jpeg: '图片', webp: '图片', gif: '图片',
+  pptx: '演示', ppt: '演示',
+  pdf: '文档', docx: '文档', doc: '文档', md: '文档', txt: '文档',
+}
+function resourceTypeLabel(name) {
+  const ext = String(name || '').split('.').pop().toLowerCase()
+  return RESOURCE_TYPE_BY_EXT[ext] || '附件'
 }
 
 // 文章正文 HTML 兜底格式化：仅针对「商业模式画布」里被拍平的「九大模块」一段。
@@ -312,6 +420,41 @@ const CATEGORY_DESC = {
 }
 const CATEGORY_PALETTE = ['bg-indigo-500', 'bg-blue-500', 'bg-sky-500', 'bg-emerald-500', 'bg-amber-500', 'bg-violet-500', 'bg-teal-500', 'bg-rose-500']
 
+// === 未登录深链回跳 ===
+// 未登录访问深链时先把目标路径暂存下来，登录成功后回到该页面而不是总览。
+// 用 localStorage（跨标签页共享，避免登录发生在另一个标签页时读不到）+ 30 分钟时效。
+const RETURN_TO_KEY = 'kb_return_to'
+const RETURN_TO_TTL = 30 * 60 * 1000
+// 仅允许回跳到应用内真实可解析的路由，避免回跳到登录页或非法地址
+const APP_ROUTE_PREFIXES = ['/stage/', '/topic/', '/article/', '/node/']
+const APP_ROUTE_PATHS = ['/forms', '/p0', '/pending', '/recent', '/admin', '/admin/users', '/profile']
+function isAppRoutePath(path) {
+  if (!path || !path.startsWith('/') || path.startsWith('//')) return false
+  return APP_ROUTE_PREFIXES.some((p) => path.startsWith(p)) || APP_ROUTE_PATHS.includes(path)
+}
+function saveReturnTo(path) {
+  try {
+    localStorage.setItem(RETURN_TO_KEY, JSON.stringify({ path, ts: Date.now() }))
+  } catch { /* 忽略：隐私模式不可写，退化为回总览 */ }
+}
+// 取出即作废（只回跳一次），超时或非法路径返回空串
+function consumeReturnTo() {
+  try {
+    const raw = localStorage.getItem(RETURN_TO_KEY)
+    localStorage.removeItem(RETURN_TO_KEY)
+    if (!raw) return ''
+    const { path, ts } = JSON.parse(raw)
+    if (!isAppRoutePath(path)) return ''
+    if (!ts || Date.now() - Number(ts) > RETURN_TO_TTL) return ''
+    return path
+  } catch {
+    return ''
+  }
+}
+function clearReturnTo() {
+  try { localStorage.removeItem(RETURN_TO_KEY) } catch { /* 忽略 */ }
+}
+
 // === 二次登录「秒出」持久缓存（按 user.id + platform 隔离） ===
 // 退出登录再切回原账号时，先用这份 localStorage 快照秒出页面，再后台静默拉最新覆盖。
 const SNAPSHOT_PREFIX = 'kb_snapshot_'
@@ -355,10 +498,10 @@ function buildCategoryCards(categoryCounts, dynamicCats) {
   })
 }
 
-// 根据文件名推导 fileType（支持 docx/xlsx/md，其余返回 null）
+// 根据文件名推导 fileType（覆盖可解析正文与仅存附件的常见知识库格式）
 function fileTypeFromName(name) {
-  const ext = name.split('.').pop().toLowerCase()
-  return ['docx', 'xlsx', 'md'].includes(ext) ? ext : null
+  const ext = (name.split('.').pop() || '').toLowerCase()
+  return UPLOAD_ACCEPT_EXTS.includes(ext) ? ext : null
 }
 
 // 把 ISO 时间戳格式化成「今天 / 昨天 / N 天前 / YYYY-MM-DD」
@@ -476,8 +619,9 @@ function previewKind(fileName, fileType) {
   if (ext === 'pdf') return 'pdf'
   if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].includes(ext)) return 'image'
   if (ext === 'docx') return 'docx'
-  if (ext === 'xlsx') return 'xlsx'
-  if (ext === 'md' || ext === 'txt') return 'text'
+  if (ext === 'xlsx' || ext === 'xls') return 'xlsx'
+  if (ext === 'pptx') return 'pptx'
+  if (ext === 'md' || ext === 'txt' || ext === 'csv') return 'text'
   return 'unsupported'
 }
 
@@ -485,9 +629,11 @@ function previewKind(fileName, fileType) {
 // 用 createPortal 挂到 body，避免被带 transform（hover 上浮）的卡片祖先改变 fixed 定位基准。
 function FilePreviewModal({ resource, onClose }) {
   const name = resource?.name || resource?.title || resource?.fileName || '文件'
-  // 临时图片（尚未入库）直接用本地 data URL 预览，不请求 /api/files/:id
+  // 临时图片（尚未入库）或文章附件（直链）直接用可访问 URL 预览，不请求 /api/files/:id
   const directPreviewUrl = resource?.previewUrl || ''
-  const kind = directPreviewUrl ? 'image' : previewKind(resource?.fileName || '', resource?.fileType || '')
+  const kindByName = previewKind(resource?.fileName || '', resource?.fileType || '')
+  // 有直链时优先按扩展名判断预览方式；扩展名无法识别（如临时图片只有 mime）再回退为图片
+  const kind = kindByName === 'unsupported' && directPreviewUrl ? 'image' : kindByName
   // <img>/<iframe> 无法携带请求头，token 走查询参数
   const src = directPreviewUrl || `/api/files/${resource?.id}?token=${encodeURIComponent(getAuthToken())}`
 
@@ -505,6 +651,11 @@ function FilePreviewModal({ resource, onClose }) {
     setRows(null)
     setText('')
 
+    // 没有选中文件：不渲染弹窗（见下方 return null），也不发起任何请求
+    if (!resource) {
+      setLoading(false)
+      return () => {}
+    }
     if (!resource?.id && !directPreviewUrl) {
       setLoading(false)
       setError('缺少文件信息，无法预览')
@@ -543,6 +694,12 @@ function FilePreviewModal({ resource, onClose }) {
         } else if (kind === 'text') {
           const t = await resp.text()
           if (alive) setText(t)
+        } else if (kind === 'pptx') {
+          // PPTX 为 zip 包，复用正文抽取逻辑按页提取文字（不含图片与版式）
+          const buf = await resp.arrayBuffer()
+          if (!buf || buf.byteLength === 0) throw new Error('文件内容为空，无法解析')
+          const t = await extractResourceText(new File([buf], name.endsWith('.pptx') ? name : `${name}.pptx`))
+          if (alive) setText(t || '')
         }
       } catch (e) {
         if (alive) setError(e?.message || '预览失败，请稍后重试或下载查看')
@@ -555,6 +712,9 @@ function FilePreviewModal({ resource, onClose }) {
       alive = false
     }
   }, [resource, kind, src])
+
+  // 未选中文件时不渲染：避免一个空的「文件」弹窗常驻页面，且关闭按钮无效
+  if (!resource) return null
 
   let body = null
   if (error) {
@@ -615,6 +775,27 @@ function FilePreviewModal({ resource, onClose }) {
     )
   } else if (kind === 'text') {
     body = <pre className="h-full overflow-auto whitespace-pre-wrap rounded-xl bg-white p-5 text-sm leading-relaxed text-gray-700 shadow-sm">{text}</pre>
+  } else if (kind === 'pptx') {
+    const slides = String(text || '').split('\n').map((s) => s.trim()).filter(Boolean)
+    body = slides.length ? (
+      <div className="h-full overflow-auto rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+        <div className="mb-3 text-xs text-gray-400">按页提取的文字内容（不含图片与版式）</div>
+        <ol className="space-y-2">
+          {slides.map((line, i) => (
+            <li key={i} className="flex items-start gap-2 text-sm text-gray-700">
+              <span className="mt-0.5 shrink-0 rounded bg-gray-100 px-1.5 py-0.5 text-[11px] text-gray-500">第 {i + 1} 页</span>
+              <span className="min-w-0 break-words">{line}</span>
+            </li>
+          ))}
+        </ol>
+      </div>
+    ) : (
+      <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-3 text-center">
+        <FileIcon className="h-12 w-12 text-gray-300" />
+        <div className="text-sm font-medium text-gray-700">该 PPT 没有可提取的文字</div>
+        <div className="text-xs text-gray-400">可能是纯图片幻灯片，请点击右上角「下载」查看原文件</div>
+      </div>
+    )
   } else {
     body = (
       <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-3 text-center">
@@ -641,9 +822,9 @@ function FilePreviewModal({ resource, onClose }) {
             <div className="text-xs text-gray-400">在线预览 · 关闭后回到原页面</div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            {resource?.id && (
+            {(resource?.id || directPreviewUrl) && (
               <button
-                onClick={() => downloadFile(resource)}
+                onClick={() => downloadFile({ fileUrl: resource?.fileUrl || src, fileName: name })}
                 className="flex items-center gap-1 rounded-lg border border-gray-200 px-3 py-1.5 text-sm font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
               >
                 <DownloadIcon className="h-4 w-4" />
@@ -678,7 +859,7 @@ function BackLink({ onClick }) {
 }
 
 function EntryRow({ entry, onNavigate, onDelete }) {
-  const isP0 = entry.category === 'P0 必查'
+  const isP0 = entry.isP0 === true
   const meta = FILE_TYPE_META[entry.fileType]
   const TypeIcon = meta ? meta.Icon : null
   const [previewResource, setPreviewResource] = useState(null)
@@ -719,6 +900,11 @@ function EntryRow({ entry, onNavigate, onDelete }) {
             {meta && (
               <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${meta.badgeClass}`}>
                 {meta.label}
+              </span>
+            )}
+            {entry.hasContent === false && (
+              <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-600">
+                未解析正文
               </span>
             )}
             {entry.group && <span className="truncate">{entry.group}</span>}
@@ -1293,15 +1479,15 @@ function StageView({ no, onOverview, onNavigate, extraForms = [], notify, onTopi
   return (
     <div key={no} className="mt-2 pb-4">
       {/* 面包屑导航 */}
-      <nav className="flex items-center gap-1.5 text-sm text-gray-400">
+      <nav className="sticky top-0 z-30 -mx-[30px] flex flex-wrap items-center gap-1.5 bg-[#f5f6f8]/95 px-[30px] py-2 text-sm text-gray-400 backdrop-blur">
         <button
           onClick={onOverview}
           className="font-medium text-blue-600 transition hover:text-blue-700"
         >
           知识库
         </button>
-        <span className="text-gray-300">/</span>
-        <span className="text-gray-500">
+        <span className="text-[#ABB2BD]">/</span>
+        <span className="font-semibold text-gray-900">
           {stage.no} {stage.title}
         </span>
       </nav>
@@ -1767,7 +1953,7 @@ function ArticleEditor({ article, stageNo, topicNo, onSave, onCancel, notify }) 
             <input
               ref={attInputRef}
               type="file"
-              accept=".docx,.xlsx,.md,.pdf,.pptx,.zip"
+              accept={`${UPLOAD_ACCEPT},.zip`}
               className="hidden"
               onChange={handleAttPick}
             />
@@ -1845,6 +2031,7 @@ function TopicView({
   onBack,
   onNavigate,
   notify,
+  onDataChanged,
 }) {
   const info = getStageTopic(stageNo, topicNo)
   const [editorOpen, setEditorOpen] = useState(false)
@@ -1854,6 +2041,8 @@ function TopicView({
   // 该专题的 DB 元信息（title / description / status 等），用于在 Hero 显示真实描述
   const [topicMeta, setTopicMeta] = useState(null)
   const [loadError, setLoadError] = useState(null)
+  // 当前节点沿 parent_id 上溯的真实父链（根 → 当前），用于面包屑
+  const [nodePath, setNodePath] = useState([])
 
   // 判断是否是 nodeId 模式（stageNo 不是数字阶段号时，说明是自定义节点）
   const isNodeMode = !/^\d{2}$/.test(stageNo)
@@ -1873,6 +2062,11 @@ function TopicView({
           const topicRows = await fetchTopicsByStage(stageNo)
           const matched = topicRows.find((r) => r.id === topicNo)
           if (matched) setTopicMeta(matched)
+        } catch (_) { /* 忽略 */ }
+        // 父链：沿 parent_id 上溯，父节点缺失时自然截止（不展示占位）
+        try {
+          const nodes = await fetchTreeNodes()
+          setNodePath(buildNodePath(nodes, stageNo))
         } catch (_) { /* 忽略 */ }
       } else {
         // 系统阶段模式：先从 kb_topics 找到当前专题的真实 uuid
@@ -1918,9 +2112,14 @@ function TopicView({
       )
     }
   }
-  // node 模式下用 topicMeta 兜底构造 stage/topic
-  const stage = info?.stage || { no: '--', title: topicMeta?.stage_title || '自定义节点' }
+  // node 模式下用 topicMeta 兜底构造 stage/topic（不再使用 '--' / '自定义节点' 占位名）
+  const stage = info?.stage || { no: '', title: '' }
   const topic = info?.topic || { no: topicNo, title: topicMeta?.title || '专题' }
+  // 当前节点真实名称（父链最后一级）；拿不到时回退为通用文案，不展示占位符
+  const currentNode = nodePath.length ? nodePath[nodePath.length - 1] : null
+  const stageLabel = isNodeMode ? (currentNode ? nodeDisplayName(currentNode) : '节点') : stage.title
+  // 编号仅系统阶段有意义；自定义节点不展示编号，避免出现 '--'
+  const stageNoLabel = isNodeMode ? '' : stage.no
   const mockArticles = getTopicArticles(stageNo, topicNo)
   // 合并：Supabase 真实正文排前面，mock 排后面
   const customArticles = articles.map((a) => ({
@@ -1928,11 +2127,13 @@ function TopicView({
     // kb_articles 没有 subtitle 字段，编辑时用 summary 回填，避免保存时把摘要清空
     subtitle: a.subtitle || a.summary || '',
     category: '正文',
-    group: `${stage.title} / ${topic.title}`,
+    group: `${stageLabel} / ${topic.title}`,
     view: `article:${stageNo}:${topicNo}:custom:${a.id}`,
     updated: a.updated_at ? new Date(a.updated_at).toLocaleDateString('zh-CN') : '今天',
     isCustom: true,
     rawId: a.id,
+    // P0 唯一判定字段：kb_articles.tags（与详情开关、P0 自查自动汇入同源）
+    isP0: a.tags === 'P0',
   }))
   const allArticles = [...customArticles, ...mockArticles]
 
@@ -2004,6 +2205,8 @@ function TopicView({
       setEditorOpen(false)
       setEditingArticle(null)
       reload()
+      // 新增/编辑可能改变 P0 归属：刷新 P0 自查与侧边栏角标
+      onDataChanged?.()
     } catch (err) {
       notify?.(`保存失败：${err.message}`)
     }
@@ -2020,6 +2223,7 @@ function TopicView({
       }
       notify?.(`已删除正文：${article.title}`)
       reload()
+      onDataChanged?.()
     } catch (err) {
       notify?.(`删除失败：${err.message}`)
     }
@@ -2027,31 +2231,55 @@ function TopicView({
 
   return (
     <div key={`${stageNo}-${topicNo}`} className="mt-2 pb-4">
-      {/* 面包屑：知识库 / 阶段 / 专题 */}
-      <nav className="flex flex-wrap items-center gap-1.5 text-sm text-gray-400">
-        <button onClick={onBack} className="font-medium text-blue-600 transition hover:text-blue-700">
+      {/* 面包屑：知识库 / 真实父链 / 专题 */}
+      <nav className="sticky top-0 z-30 -mx-[30px] flex flex-wrap items-center gap-1.5 bg-[#f5f6f8]/95 px-[30px] py-2 text-sm text-gray-400 backdrop-blur">
+        <button
+          onClick={() => (onNavigate ? onNavigate('overview') : onBack?.())}
+          className="font-medium text-blue-600 transition hover:text-blue-700"
+        >
           知识库
         </button>
-        <span className="text-gray-300">/</span>
-        <button
-          onClick={onBack}
-          className="text-gray-500 transition hover:text-blue-600"
-        >
-          {stage.no} {stage.title}
-        </button>
-        <span className="text-gray-300">/</span>
-        <span className="font-medium text-gray-700">{topic.title}</span>
+        {nodePath.length > 0 ? (
+          nodePath.map((n) => (
+            <Fragment key={n.id}>
+              <span className="text-[#ABB2BD]">/</span>
+              {/* 专题页的父级节点都可点，末级是当前专题 */}
+              <button
+                onClick={() => onNavigate?.(`node:${n.id}`)}
+                className="text-gray-500 transition hover:text-blue-600"
+              >
+                {nodeDisplayName(n)}
+              </button>
+            </Fragment>
+          ))
+        ) : (
+          !isNodeMode && (
+            <>
+              <span className="text-[#ABB2BD]">/</span>
+              <button
+                onClick={onBack}
+                className="text-gray-500 transition hover:text-blue-600"
+              >
+                {stage.no} {stage.title}
+              </button>
+            </>
+          )
+        )}
+        <span className="text-[#ABB2BD]">/</span>
+        <span className="font-semibold text-gray-900">{topic.title}</span>
       </nav>
 
       {/* 专题 Hero 横幅（浅蓝色背景） */}
       <section className="mt-5 overflow-hidden rounded-2xl bg-blue-50 px-6 py-6 ring-1 ring-blue-100">
         <div className="flex items-center gap-4">
-          <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-base font-bold tabular-nums text-white shadow-md">
-            {stage.no}
-          </span>
+          {stageNoLabel && (
+            <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-base font-bold tabular-nums text-white shadow-md">
+              {stageNoLabel}
+            </span>
+          )}
           <div className="min-w-0 flex-1">
             <div className="text-[11px] font-medium uppercase tracking-wider text-blue-500">
-              {stage.title} · 专题
+              {stageLabel} · 专题
             </div>
             <h2 className="mt-1 text-xl font-bold text-gray-900">{topic.title}</h2>
             {/* 优先显示 DB 真实描述，fallback 写死文案 */}
@@ -2059,7 +2287,7 @@ function TopicView({
               {topicMeta?.description || topicMeta?.desc || topic.desc || `${topic.title}下的知识内容`}
             </p>
             <p className="mt-1 text-[11px] text-gray-400">
-              归属于"{stage.title}"阶段，共收录 {allArticles.length} 篇正文
+              归属于「{stageLabel}」，共收录 {allArticles.length} 篇正文
             </p>
           </div>
         </div>
@@ -2121,7 +2349,7 @@ function TopicView({
                   </div>
                 </div>
                 {/* 右侧 P0 标签 */}
-                {a.isP0 !== false && (
+                {a.isP0 === true && (
                   <span className="shrink-0 rounded bg-red-50 px-2 py-0.5 text-[11px] font-bold text-red-600 ring-1 ring-red-200">
                     P0
                   </span>
@@ -2163,7 +2391,7 @@ function TopicView({
         className="mt-6 inline-flex items-center gap-1 text-sm text-gray-500 transition hover:text-blue-600"
       >
         <ArrowLeftIcon className="h-4 w-4" />
-        返回「{stage.title}」
+        返回「{stageLabel}」
       </button>
 
       {/* 编辑弹窗 */}
@@ -2226,7 +2454,6 @@ const MOCK_ARTICLE = {
   articleNo: '00.01',
   title: '产品定位与价值主张',
   summary: '本文聚焦 B 端 SaaS 产品在早期阶段的定位方法论，回答"为谁解决什么问题"这一核心命题，并给出一套可落地的价值主张推导框架与模板。',
-  isP0: true,
   updatedAt: '2026-11-28',
   wordCount: '3,420 字',
   readTime: '12 分钟阅读',
@@ -2266,7 +2493,7 @@ const MOCK_ARTICLE = {
   },
 }
 
-function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNavigate, notify }) {
+function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNavigate, notify, onDataChanged, leaveGuardRef, confirmLeave }) {
   const confirm = useConfirm()
   // 优先使用 Mock 数据（按需求要求先写死还原截图）
   const detail = getArticleDetail(stageNo, topicNo, articleIdx)
@@ -2295,12 +2522,21 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
   )
   // 已从数据库加载的真实文章 id（首次保存后再 update）
   const [dbArticleId, setDbArticleId] = useState(articleId || null)
+  // 当前节点沿 parent_id 上溯的真实父链（根 → 当前）+ 专题真实名称，用于面包屑
+  const [nodePath, setNodePath] = useState([])
+  const [topicTitle, setTopicTitle] = useState('')
   // 从 kb_articles 加载的文章正文（HTML 格式，用于 prose 渲染）
   const [dbArticleContent, setDbArticleContent] = useState('')
   // 附件：attachment_path（Storage 路径）+ attachment_url（公开 URL）+ attachment_name（原始文件名）
   const [attachmentPath, setAttachmentPath] = useState('')
   const [attachmentUrl, setAttachmentUrl] = useState('')
   const [attachmentName, setAttachmentName] = useState('')
+  // 多附件列表（article_attachments）；kb_articles.attachment_* 仅作旧数据兜底
+  const [attachments, setAttachments] = useState([])
+  // 草稿中待删除的已存附件 id：点「保存」时才真正软删除，取消则还原
+  const [removedAttIds, setRemovedAttIds] = useState([])
+  const [attPreview, setAttPreview] = useState(null)
+  const [attRetrying, setAttRetrying] = useState({})
   const [uploadingAtt, setUploadingAtt] = useState(false)
   const attachmentInputRef = useRef(null)
   // 自动生成的目录（从正文 h2/h3 提取）
@@ -2342,6 +2578,45 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
     setLiveReadTime(estimateReadTime(wc))
   }, [contentDraft])
 
+  // ===== 未保存修改守卫：编辑基线 + 脏检查 =====
+  // 附件用签名比对，避免数组引用变化造成误判
+  const attachmentSignature = (list) => (list || []).map((a) => `${a.id}|${a.file_name}`).join('|')
+  // 进入编辑态时记录的基线；新建文章以空内容为基线
+  const baselineRef = useRef(isNew ? { title: '', summary: '', content: '', isP0: false, attachments: '' } : null)
+  const snapshotDraft = () => ({
+    title: titleDraft,
+    summary: summaryDraft,
+    content: contentDraft,
+    isP0: isP0Checked,
+    attachments: attachmentSignature(attachments),
+  })
+  // 任一编辑项与基线不同即视为已修改
+  const isDirty = !!baselineRef.current && (
+    titleDraft !== baselineRef.current.title ||
+    summaryDraft !== baselineRef.current.summary ||
+    contentDraft !== baselineRef.current.content ||
+    isP0Checked !== baselineRef.current.isP0 ||
+    attachmentSignature(attachments) !== baselineRef.current.attachments
+  )
+
+  // 把所有离开路径的判定统一交给 App：这里只同步编辑/脏/保存中状态
+  useEffect(() => {
+    if (!leaveGuardRef) return
+    leaveGuardRef.current = { isEditing, isDirty, isSaving: saving }
+    return () => { leaveGuardRef.current = null }
+  }, [leaveGuardRef, isEditing, isDirty, saving])
+
+  // 浏览器刷新 / 关闭标签页：有未保存修改时走原生提示
+  useEffect(() => {
+    if (!isEditing || !isDirty) return
+    const onBeforeUnload = (e) => {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [isEditing, isDirty])
+
   // 页面加载时：如果 articleId 存在，从 kb_articles 拉取真实数据
   useEffect(() => {
     if (!articleId) return
@@ -2362,6 +2637,13 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
         setAttachmentPath(row.attachment_path || '')
         setAttachmentUrl(row.attachment_url || '')
         setAttachmentName(row.attachment_name || '')
+        // 多附件列表（新）：读 article_attachments；为空时回退 kb_articles 单附件
+        try {
+          const list = await fetchAttachments(row.id)
+          if (!cancelled) setAttachments(Array.isArray(list) ? list : [])
+        } catch (_) {
+          if (!cancelled) setAttachments([])
+        }
       } catch (err) {
         if (!cancelled) notify?.(`加载文章失败：${err.message}`)
       } finally {
@@ -2373,49 +2655,165 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
     }
   }, [articleId])
 
-  // 上传附件：先传到 attachments bucket，再把路径/URL/文件名写到本地 state（保存文章时一起写进 kb_articles）
+  // 面包屑数据：当前节点父链（kb_tree_nodes）+ 专题真实名称（kb_topics）
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      try {
+        const nodes = await fetchTreeNodes()
+        if (!cancelled) setNodePath(buildNodePath(nodes, stageNo))
+      } catch (_) { /* 忽略：面包屑降级为「知识库 / 当前页」 */ }
+      try {
+        const topics = await fetchTopicsByStage(stageNo)
+        if (!cancelled) {
+          const matched = (topics || []).find((t) => t.id === topicNo)
+          setTopicTitle(matched?.title || '')
+        }
+      } catch (_) { /* 忽略 */ }
+    })()
+    return () => { cancelled = true }
+  }, [stageNo, topicNo])
+
+  // 上传附件（支持多选 / 多次累加）：先传 Storage → 抽正文 → 写 article_attachments
   const handleAttachmentUpload = async (e) => {
-    const f = e.target?.files?.[0]
-    if (!f) return
+    const files = Array.from(e.target?.files || [])
+    if (!files.length) return
     e.target.value = ''
     setUploadingAtt(true)
-    try {
-      // 平铺在 attachments/ 前缀下，文件名用 时间戳-随机串.扩展名，避免中文/空格
-      const ext = (f.name.split('.').pop() || 'bin').toLowerCase()
-      const rand = Math.random().toString(36).slice(2, 8)
-      const safePath = `attachments/${Date.now()}-${rand}.${ext}`
-      const { url, path } = await uploadFile(safePath, f)
-      // 若旧附件存在，删除旧的物理文件（避免孤儿文件堆积）
-      if (attachmentPath) {
-        try { await removeFile(attachmentPath) } catch { /* 忽略旧文件清理失败 */ }
+    const failed = []
+    for (const f of files) {
+      try {
+        const ext = (f.name.split('.').pop() || 'bin').toLowerCase()
+        const rand = Math.random().toString(36).slice(2, 8)
+        const safePath = `attachments/${Date.now()}-${rand}.${ext}`
+        const { url, path } = await uploadFile(safePath, f)
+        // 解析失败不阻断上传：search_text 留空 → 列表标「未解析正文」并可重试
+        let searchText = ''
+        let failReason = ''
+        try {
+          if (canExtractText(f.name)) {
+            const detail = await extractResourceTextDetailed(f)
+            searchText = detail.ok ? detail.text : ''
+            failReason = detail.ok ? '' : (detail.reason || 'PARSE_ERROR')
+          } else {
+            failReason = 'UNSUPPORTED_LEGACY'
+          }
+        } catch (err) {
+          console.warn('[article attachment] 正文解析失败:', err?.message || err)
+          failReason = 'PARSE_ERROR'
+        }
+        // 上传后只进入草稿列表：点「保存」时才写 article_attachments，取消则丢弃
+        const item = {
+          id: `tmp-${Date.now()}-${rand}`,
+          file_name: f.name,
+          file_url: url,
+          file_type: fileTypeFromName(f.name),
+          object_path: path,
+          file_size: f.size,
+          search_text: searchText || null,
+          _pending: true,
+        }
+        setAttachments((prev) => [...prev, item])
+        notify?.(searchText
+          ? `已上传附件：${f.name}`
+          : `已上传附件：${f.name}（${EXTRACT_FAIL_TEXT[failReason] || '未解析正文'}）`)
+      } catch (err) {
+        console.warn('[article attachment] 上传失败:', err)
+        failed.push(f.name)
       }
-      setAttachmentPath(path)
-      setAttachmentUrl(url)
-      setAttachmentName(f.name)
-      notify?.(`已上传附件：${f.name}`)
-    } catch (err) {
-      notify?.(`附件上传失败：${err.message}`)
-    } finally {
-      setUploadingAtt(false)
     }
+    if (failed.length) notify?.(`${failed.length} 个附件上传失败：${failed.join('、')}`)
+    setUploadingAtt(false)
   }
 
-  // 移除附件：删除 Storage 文件 + 清空本地 state（下次保存文章时同步清空 DB 字段）
-  const handleAttachmentRemove = async () => {
-    if (!attachmentPath) return
+  // 删除附件：草稿内先移除，点「保存」时才真正软删除（文件保留，仅置 is_deleted）
+  const handleAttachmentRemove = async (att) => {
+    if (!att) return
+    const ok = await confirm({
+      title: '删除附件',
+      desc: `确认删除「${att.file_name || '该附件'}」？点击「保存」后生效。`,
+      confirmText: '删除',
+      variant: 'danger',
+    })
+    if (!ok) return
+    // 已入库的附件记录 id，保存时统一软删除；未入库的临时项直接丢弃
+    if (att.id && !att._pending) {
+      setRemovedAttIds((prev) => (prev.includes(att.id) ? prev : [...prev, att.id]))
+    }
+    setAttachments((prev) => prev.filter((a) => a.id !== att.id))
+    notify?.('已移除附件，点击「保存」后生效')
+  }
+
+  // 取消编辑：有未保存修改时先统一确认（继续编辑 / 放弃修改并退出）
+  const cancelEdit = async () => {
+    if (saving) {
+      notify?.('正在保存，请稍候')
+      return
+    }
+    if (isEditing && isDirty) {
+      const ok = await confirmLeave()
+      if (!ok) return
+    }
+    // 放弃修改：草稿回滚到进入编辑时的基线（标题 / 摘要 / 正文 / P0）
+    const base = baselineRef.current
+    if (base) {
+      setTitleDraft(base.title)
+      setSummaryDraft(base.summary)
+      setContentDraft(base.content)
+      setIsP0Checked(base.isP0)
+    }
+    setIsEditing(false)
+    setRemovedAttIds([])
+    if (dbArticleId) {
+      try {
+        const list = await fetchAttachments(dbArticleId)
+        setAttachments(Array.isArray(list) ? list : [])
+        return
+      } catch (_) { /* 读取失败时退化为本地过滤 */ }
+    }
+    setAttachments((prev) => prev.filter((a) => !a._pending))
+  }
+
+  // 重新解析附件正文：取回原文件 → 抽正文 → 回写 search_text
+  const handleAttachmentRetry = async (att) => {
+    if (!att || att._pending || attRetrying[att.id]) return
+    setAttRetrying((prev) => ({ ...prev, [att.id]: true }))
     try {
-      await removeFile(attachmentPath)
+      const entry = { fileUrl: att.file_url, attachmentPath: att.object_path, fileName: att.file_name }
+      const accessUrl = await resolveFileAccessUrl(entry, att.file_url)
+      const resp = await fetch(accessUrl)
+      if (!resp.ok) throw new Error(`读取原文件失败：${resp.status}`)
+      const blob = await resp.blob()
+      const file = new File([blob], att.file_name || 'attachment', { type: blob.type || 'application/octet-stream' })
+      const detail = await extractResourceTextDetailed(file)
+      if (!detail.ok || !String(detail.text || '').trim()) {
+        throw new Error(EXTRACT_FAIL_TEXT[detail.reason] || EXTRACT_FAIL_TEXT.PARSE_ERROR)
+      }
+      await updateAttachment(att.id, { search_text: detail.text })
+      setAttachments((prev) => prev.map((a) => (a.id === att.id ? { ...a, search_text: detail.text } : a)))
+      notify?.('正文解析完成')
     } catch (err) {
-      console.warn('[remove attachment]', err)
+      notify?.(err?.message || '解析失败，请稍后重试')
+    } finally {
+      setAttRetrying((prev) => {
+        const next = { ...prev }
+        delete next[att.id]
+        return next
+      })
     }
-    setAttachmentPath('')
-    setAttachmentUrl('')
-    setAttachmentName('')
-    notify?.('已移除附件')
   }
 
-  // 切换到编辑模式
+  // 附件大小展示
+  const formatAttSize = (bytes) => {
+    const n = Number(bytes || 0)
+    if (!n) return ''
+    if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
+    return `${Math.max(1, Math.round(n / 1024))} KB`
+  }
+
+  // 切换到编辑模式：以当前内容为基线，重置脏状态
   const enterEdit = () => {
+    baselineRef.current = snapshotDraft()
     setIsEditing(true)
   }
 
@@ -2435,6 +2833,7 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
         attachment_url: attachmentUrl || null,
         attachment_name: attachmentName || null,
       }
+      let targetArticleId = dbArticleId
       if (dbArticleId) {
         // 更新已有文章
         await updateKbArticle(dbArticleId, {
@@ -2474,9 +2873,44 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
           ...attachmentPayload,
         })
         setDbArticleId(row.id)
+        targetArticleId = row.id
+      }
+      // ===== 附件草稿落库：先删被移除的已存附件，再写入新上传的附件 =====
+      let savedAttachments = null
+      if (targetArticleId) {
+        for (const id of removedAttIds) {
+          await deleteAttachment(id)
+        }
+        for (const att of attachments.filter((a) => a._pending)) {
+          await insertAttachment({
+            article_id: targetArticleId,
+            file_name: att.file_name,
+            file_url: att.file_url,
+            file_type: att.file_type,
+            object_path: att.object_path,
+            file_size: att.file_size,
+            search_text: att.search_text || null,
+          })
+        }
+        const list = await fetchAttachments(targetArticleId).catch(() => null)
+        if (Array.isArray(list)) {
+          setAttachments(list)
+          savedAttachments = list
+        }
+        setRemovedAttIds([])
+      }
+      // 保存成功才重置基线（保存失败 / 保存中不重置），清除 dirty
+      baselineRef.current = {
+        title,
+        summary: summaryDraft.trim(),
+        content: contentDraft,
+        isP0: isP0Checked,
+        attachments: attachmentSignature(savedAttachments || attachments.filter((a) => !a._pending)),
       }
       setIsEditing(false)
       notify?.(`已保存文章「${title}」（${wordCount} 字）`)
+      // P0 标记可能变化：触发 P0 自查自动汇入 / 顶部统计 / 侧边栏角标刷新
+      onDataChanged?.()
     } catch (err) {
       notify?.(`保存失败：${err.message}`)
     } finally {
@@ -2487,7 +2921,8 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
   // 删除文章：二次确认后删除并返回上一级
   const handleDelete = async () => {
     if (!dbArticleId) {
-      // 新建未保存的文章：直接返回上一页
+      // 新建未保存的文章：直接返回上一页（已明确删除，跳过未保存提醒）
+      if (leaveGuardRef) leaveGuardRef.current = null
       onBack()
       return
     }
@@ -2501,6 +2936,8 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
     try {
       await deleteKbArticle(dbArticleId)
       notify?.(`已删除文章`)
+      // 已确认删除，跳转时不再弹未保存提醒
+      if (leaveGuardRef) leaveGuardRef.current = null
       onBack()
     } catch (err) {
       notify?.(`删除失败：${err.message}`)
@@ -2517,38 +2954,58 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
   }
 
   return (
-    <div className="mt-2 pb-4">
-      {/* 面包屑（每级可点击跳转） */}
-      <nav className="flex flex-wrap items-center gap-1.5 text-sm text-gray-400">
+    /* 三段式 Flex：锁定视口高度，页面整体不滚动（66px 全局顶栏 + 48px 内容区上下内边距） */
+    <div className="flex flex-col lg:h-[calc(100dvh-66px-3rem)] lg:overflow-hidden">
+      {/* 面包屑（固定头部，真实父链，每级可点击跳转；末级高亮不可点） */}
+      <nav className="-mx-[30px] flex shrink-0 flex-wrap items-center gap-1.5 bg-[#f5f6f8]/95 px-[30px] py-2 text-sm text-gray-400 backdrop-blur">
         <button
           onClick={() => onNavigate?.('overview')}
           className="font-medium text-blue-600 transition hover:text-blue-700"
         >
           知识库
         </button>
-        <span className="text-gray-300">/</span>
-        <button
-          onClick={() => onNavigate?.(`stage:${stageNo}`)}
-          className="text-gray-500 transition hover:text-blue-600"
-        >
-          {fallbackArticle.stageNo} {fallbackArticle.stageTitle}
-        </button>
-        <span className="text-gray-300">/</span>
+        {nodePath.length > 0
+          ? nodePath.map((n) => (
+            <Fragment key={n.id}>
+              <span className="text-[#ABB2BD]">/</span>
+              {/* 文章页里所有父级节点都可点，末级是当前文章标题 */}
+              <button
+                onClick={() => onNavigate?.(`node:${n.id}`)}
+                className="text-gray-500 transition hover:text-blue-600"
+              >
+                {nodeDisplayName(n)}
+              </button>
+            </Fragment>
+          ))
+          : (
+            <>
+              <span className="text-[#ABB2BD]">/</span>
+              <button
+                onClick={() => onNavigate?.(`stage:${stageNo}`)}
+                className="text-gray-500 transition hover:text-blue-600"
+              >
+                {fallbackArticle.stageNo} {fallbackArticle.stageTitle}
+              </button>
+            </>
+          )}
+        <span className="text-[#ABB2BD]">/</span>
         <button
           onClick={() => onNavigate?.(`topic:${stageNo}:${topicNo}`)}
           className="text-gray-500 transition hover:text-blue-600"
         >
-          {fallbackArticle.topicTitle}
+          {topicTitle || fallbackArticle.topicTitle}
         </button>
-        <span className="text-gray-300">/</span>
-        <span className="font-medium text-gray-700">{fallbackArticle.articleNo}</span>
+        <span className="text-[#ABB2BD]">/</span>
+        <span className="font-semibold text-gray-900">
+          {(titleDraft || '').trim() || fallbackArticle.articleNo}
+        </span>
       </nav>
 
       {/* 头部信息区（圆角浅蓝渐变卡片，按图1样式） */}
-      <section className="mt-5 rounded-3xl bg-gradient-to-br from-blue-50/80 via-indigo-50/50 to-white px-8 py-7 shadow-sm ring-1 ring-blue-100/60">
+      <section className="mt-5 shrink-0 rounded-3xl bg-gradient-to-br from-blue-50/80 via-indigo-50/50 to-white px-8 py-7 shadow-sm ring-1 ring-blue-100/60">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
-            {fallbackArticle.isP0 && (
+            {isP0Checked && (
               <span className="rounded-full bg-white/80 px-3 py-1 text-xs font-bold text-gray-700 ring-1 ring-gray-200/70">
                 P0 必读
               </span>
@@ -2572,8 +3029,9 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
             {isEditing ? (
               <>
                 <button
-                  onClick={() => setIsEditing(false)}
-                  className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-600 transition hover:bg-gray-50"
+                  onClick={cancelEdit}
+                  disabled={saving}
+                  className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-600 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   取消
                 </button>
@@ -2651,10 +3109,10 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
         </div>
       </section>
 
-      {/* 双栏布局 */}
-      <div className="mt-8 grid grid-cols-1 gap-6 lg:grid-cols-[1fr_280px]">
-        {/* 左侧正文区（查看模式 / 编辑模式 切换） */}
-        <div className="min-w-0 space-y-5">
+      {/* 主体：占满剩余高度，左右双栏各自独立纵向滚动，头部始终可见 */}
+      <div className="mt-8 flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto lg:flex-row lg:overflow-hidden">
+        {/* 左侧正文区（自适应宽度，长内容只在左栏内滚动；查看模式 / 编辑模式 切换） */}
+        <div className="min-w-0 space-y-5 lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:pr-1">
           {isEditing ? (
             <RichTextEditor
               content={contentDraft}
@@ -2666,13 +3124,13 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
             /* 从 kb_articles 加载的真实文章，用 prose 渲染 HTML */
             <section ref={contentRef} className="rounded-2xl border border-gray-200 bg-white px-7 py-6 shadow-sm">
               <div
-                className="prose prose-slate prose-img:rounded-lg prose-img:my-4 prose-blockquote:border-l-4 prose-blockquote:border-blue-500 prose-blockquote:bg-blue-50/60 prose-blockquote:rounded-r-lg prose-blockquote:py-3 prose-blockquote:px-4 prose-blockquote:text-gray-700"
+                className="prose prose-slate max-w-none prose-img:rounded-lg prose-img:my-4 prose-blockquote:border-l-4 prose-blockquote:border-blue-500 prose-blockquote:bg-blue-50/60 prose-blockquote:rounded-r-lg prose-blockquote:py-3 prose-blockquote:px-4 prose-blockquote:text-gray-700"
                 dangerouslySetInnerHTML={{ __html: repairBmcModulesHtml(dbArticleContent) }}
               />
             </section>
           ) : (
             <section ref={contentRef} className="rounded-2xl border border-gray-200 bg-white px-7 py-6 shadow-sm">
-              <div className="prose prose-slate prose-blockquote:border-l-4 prose-blockquote:border-blue-500 prose-blockquote:bg-blue-50/60 prose-blockquote:rounded-r-lg prose-blockquote:py-3 prose-blockquote:px-4">
+              <div className="prose prose-slate max-w-none prose-blockquote:border-l-4 prose-blockquote:border-blue-500 prose-blockquote:bg-blue-50/60 prose-blockquote:rounded-r-lg prose-blockquote:py-3 prose-blockquote:px-4">
                 {fallbackArticle.sections.map((sec, idx) => (
                   <div key={idx} className="mb-8">
                     {/* 小标题（OVERVIEW / 01 · DEFINE） */}
@@ -2707,8 +3165,8 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
           )}
         </div>
 
-        {/* 右侧边栏 */}
-        <aside className="min-w-0 space-y-5 lg:sticky lg:top-6 lg:self-start">
+        {/* 右侧边栏：固定宽度，附件多时只在右栏内滚动，不撑高页面 */}
+        <aside className="scrollbar-thin min-w-0 shrink-0 space-y-5 lg:min-h-0 lg:w-[280px] lg:overflow-y-auto">
           {/* 附件（可折叠）：编辑模式可上传/移除；阅读模式只展示下载链接 */}
           <CollapsibleCard
             title="附件"
@@ -2722,11 +3180,100 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
             <input
               ref={attachmentInputRef}
               type="file"
+              multiple
+              accept={UPLOAD_ACCEPT}
               className="hidden"
               onChange={handleAttachmentUpload}
             />
 
-            {attachmentName ? (
+            {attachments.length > 0 ? (
+              /* 多附件纵向列表：图标 / 文件名 / 大小 / 解析状态 + 预览·下载·删除 */
+              <div className="space-y-2">
+                {attachments.map((a) => {
+                  const name = a.file_name || '未命名附件'
+                  const fType = a.file_type || fileTypeFromName(name)
+                  const meta = FILE_TYPE_META[fType]
+                  const TypeIcon = meta?.Icon || FileIcon
+                  const hasContent = !!String(a.search_text || '').trim()
+                  const extractable = canExtractText(name)
+                  const actionClass = 'rounded-lg border border-gray-200 bg-white px-2 py-1 text-[11px] font-medium text-gray-500 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600'
+                  return (
+                    <div key={a.id} className="rounded-lg border border-gray-100 bg-gray-50 px-3 py-2.5">
+                      <div className="flex items-start gap-2.5">
+                        <TypeIcon className={`mt-0.5 h-4 w-4 shrink-0 ${meta?.iconClass || 'text-gray-400'}`} />
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-xs font-medium text-gray-800" title={name}>{name}</div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-gray-400">
+                            {!!formatAttSize(a.file_size) && <span>{formatAttSize(a.file_size)}</span>}
+                            {hasContent ? (
+                              <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600">
+                                已解析 {String(a.search_text).length} 字
+                              </span>
+                            ) : extractable ? (
+                              <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-600">未解析正文</span>
+                            ) : (
+                              <span className="rounded bg-gray-100 px-1.5 py-0.5 text-[10px] font-medium text-gray-500">老格式不支持解析</span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            // 文章附件存于 article_attachments，/api/files/:id 只认 kb_stage_resources，
+                            // 因此直接按存储路径换取可访问地址后预览，不再走 id 路由。
+                            try {
+                              const url = await resolveFileAccessUrl({ objectPath: a.object_path }, a.file_url || '')
+                              if (!url) throw new Error('缺少文件地址')
+                              setAttPreview({
+                                fileName: name,
+                                fileType: fType,
+                                fileUrl: a.file_url || url,
+                                name,
+                                previewUrl: url,
+                              })
+                            } catch (err) {
+                              notify?.(`预览失败：${err.message}`)
+                            }
+                          }}
+                          className={actionClass}
+                        >
+                          预览
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => downloadFile({ fileUrl: a.file_url, attachmentPath: a.object_path, fileName: name })}
+                          className={actionClass}
+                        >
+                          下载
+                        </button>
+                        {!hasContent && extractable && (
+                          <button
+                            type="button"
+                            onClick={() => handleAttachmentRetry(a)}
+                            disabled={!!attRetrying[a.id]}
+                            className="rounded-lg border border-amber-200 bg-white px-2 py-1 text-[11px] font-medium text-amber-600 transition hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {attRetrying[a.id] ? '解析中…' : '重新解析'}
+                          </button>
+                        )}
+                        {isEditing && (
+                          <button
+                            type="button"
+                            onClick={() => handleAttachmentRemove(a)}
+                            className="rounded-lg border border-gray-200 bg-white px-2 py-1 text-[11px] font-medium text-red-500 transition hover:border-red-200 hover:bg-red-50"
+                          >
+                            删除
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            ) : attachmentName ? (
+              /* 旧数据兜底：kb_articles 只有单附件时展示为一条只读项 */
               <div className="flex items-start gap-3 rounded-lg border border-gray-100 bg-gray-50 px-3 py-2.5">
                 <FileIcon className="mt-0.5 h-4 w-4 shrink-0 text-gray-400" />
                 <div className="min-w-0 flex-1">
@@ -2739,17 +3286,6 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
                     点击下载 ↓
                   </button>
                 </div>
-                {isEditing && (
-                  <button
-                    onClick={handleAttachmentRemove}
-                    title="移除附件"
-                    className="shrink-0 rounded p-1 text-gray-300 transition hover:bg-red-50 hover:text-red-500"
-                  >
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-3.5 w-3.5">
-                      <path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6h14z" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
-                  </button>
-                )}
               </div>
             ) : (
               <div className="rounded-lg border border-dashed border-gray-200 bg-white py-4 text-center text-xs text-gray-400">
@@ -2764,12 +3300,17 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
                 className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-medium text-blue-600 transition hover:bg-blue-100 disabled:opacity-60"
               >
                 <UploadIcon className="h-3.5 w-3.5" />
-                {uploadingAtt ? '上传中…' : attachmentName ? '替换附件' : '上传附件'}
+                {uploadingAtt ? '上传中…' : '上传附件'}
               </button>
             )}
           </CollapsibleCard>
         </aside>
       </div>
+
+      {/* 附件在线预览：复用统一预览弹窗（仅在选中附件时渲染） */}
+      {attPreview && (
+        <FilePreviewModal resource={attPreview} onClose={() => setAttPreview(null)} />
+      )}
     </div>
   )
 }
@@ -2954,6 +3495,8 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
   const confirm = useConfirm()
   // 从 fetchTreeNodes 中找到当前节点，提取 title / no / desc
   const [node, setNode] = useState(null)
+  // 当前节点沿 parent_id 上溯的真实父链（根 → 当前），用于面包屑
+  const [nodePath, setNodePath] = useState([])
   const [loading, setLoading] = useState(true)
   const [nodeError, setNodeError] = useState(null)
   const [nodeReloadNonce, setNodeReloadNonce] = useState(0)
@@ -2965,7 +3508,11 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
   const [isResourceP0, setIsResourceP0] = useState(false)
   const fileRef = useRef(null)
   const [uploadedResources, setUploadedResources] = useState([])
+  // 单条资源「重新解析」中的 loading 标记（按资源 id）
+  const [retryingResourceIds, setRetryingResourceIds] = useState({})
   const [uploading, setUploading] = useState(false)
+  // 上传阶段：uploading（传文件）→ parsing（抽正文）→ saving（写库），用于按钮文案
+  const [uploadPhase, setUploadPhase] = useState('')
   // 防重复提交：useRef 在组件生命周期内不会被 StrictMode 双重执行重置
   const uploadingRef = useRef(false)
   // 业务场景分类：完全动态从 kb_categories 拉取，不写死、不回退到别的端
@@ -3234,9 +3781,11 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
         const no = rank >= 0 ? String(rank + 1).padStart(2, '0') : '--'
         // 描述：优先用节点上的 desc / description 字段（如果后续加列），否则根据节点名生成默认文案
         const desc = me.desc || me.description
-          || `「${me.name}」下的知识内容，可在此管理专题目录与配套资源。`
-        const meta = { id: me.id, name: me.name, no, desc, parent_id: me.parent_id }
+          || `「${nodeDisplayName(me)}」下的知识内容，可在此管理专题目录与配套资源。`
+        const meta = { id: me.id, name: nodeDisplayName(me), no, desc, parent_id: me.parent_id }
         setNode(meta)
+        // 父链：沿 parent_id 上溯；父节点缺失/已删时自然截止，只保留真实存在的层级
+        setNodePath(buildNodePath(nodes, me.id))
         // 通知 App 顶栏（titleFor）同步显示真实节点名
         // 延迟到 loading 结束后再通知，避免加载过程中顶栏提前显示节点名
         window.requestAnimationFrame(() => {
@@ -3279,6 +3828,8 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
               size: r.size,
               fileUrl: r.file_url || '',
               storagePath: r.storage_path || '',
+              // 有无可检索正文：用于列表标注「未解析正文」并提供重新解析
+              hasContent: !!String(r.search_text || '').trim(),
             }))
         )
       })
@@ -3294,11 +3845,30 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
     onNavigate?.(`topic:${nodeId}:${topic.id}`)
   }
 
+  // 上传 Modal：格式 / 大小校验（与后端同一口径：可执行文件拦截，其余格式允许作为附件）
+  const validateUploadFile = (file) => {
+    if (!file) return '请选择文件'
+    const ext = (file.name.split('.').pop() || '').toLowerCase()
+    if (BLOCKED_UPLOAD_EXTS.includes(ext)) {
+      return `不支持上传可执行文件（.${ext}）`
+    }
+    if (file.size > UPLOAD_MAX_MB * 1024 * 1024) {
+      return `文件不能超过 ${UPLOAD_MAX_MB}MB，请压缩后重试`
+    }
+    return ''
+  }
+
   // 上传 Modal：选择文件
   const handleFileChange = (e) => {
     const f = e.target.files?.[0]
-    if (f) setSelectedFile(f)
     e.target.value = ''
+    if (!f) return
+    const err = validateUploadFile(f)
+    if (err) {
+      notify?.(err)
+      return
+    }
+    setSelectedFile(f)
   }
 
   // 上传 Modal：提交（先传文件到 Storage，再写入 kb_stage_resources 表）
@@ -3313,8 +3883,14 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
       return
     }
     if (!selectedFile) return
+    const fileErr = validateUploadFile(selectedFile)
+    if (fileErr) {
+      notify?.(fileErr)
+      return
+    }
     uploadingRef.current = true
     setUploading(true)
+    setUploadPhase('uploading')
     let savedPath = null
     try {
       // 1) 先把文件本身上传到 Supabase Storage，生成可下载的 public URL
@@ -3327,15 +3903,23 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
       savedPath = `stage-resources/${fileNameSafe}`
       const { url: fileUrl, path } = await uploadFile(savedPath, selectedFile)
 
-      // 2) 解析正文/表格文本，写入 search_text，用于 AI 助手按内容检索（docx/xlsx/md/txt）
+      // 2) 解析正文/表格文本，写入 search_text，用于 AI 助手按内容检索
+      //    （pdf/docx/xlsx/xls/csv/md/txt/pptx/图片）；doc/ppt 与解析失败一律留空，
+      //    只按文件名检索，前端标注「未解析正文」，不阻断上传。
+      setUploadPhase('parsing')
       let searchText = ''
+      let extractFailReason = ''
       try {
-        searchText = await extractResourceText(selectedFile)
+        const extracted = await extractResourceTextDetailed(selectedFile)
+        searchText = extracted.text
+        extractFailReason = extracted.ok ? '' : extracted.reason
       } catch (e) {
         console.warn('[handleUploadSubmit] 正文解析失败，仅按文件名检索：', e?.message || e)
+        extractFailReason = 'PARSE_ERROR'
       }
 
       // 3) 再把元数据（含 file_url / storage_path / category / search_text）写入数据库
+      setUploadPhase('saving')
       let saved
       try {
         saved = await insertStageResource({
@@ -3367,6 +3951,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
         fileUrl: saved.file_url,
         storagePath: saved.storage_path,
         category: saved.category,
+        hasContent: !!searchText,
       }
       setUploadedResources((prev) => [newEntry, ...prev])
       // 同步通知 App：把这条记录也合并进"手边表单"的 uploadedForms
@@ -3383,9 +3968,14 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
         objectPath: saved.storage_path,
         view: 'forms',
         downloadable: true,
+        hasContent: !!searchText,
         source: 'kb_stage_resources',
       })
-      notify?.(`已上传：${saved.name}`)
+      notify?.(
+        searchText
+          ? `已上传：${saved.name}`
+          : `已上传：${saved.name}（${EXTRACT_FAIL_TEXT[extractFailReason] || '未解析正文'}）`,
+      )
       setUploadModalOpen(false)
       setUploadResourceName('')
       setSelectedFile(null)
@@ -3396,7 +3986,33 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
       notify?.(`上传失败：${err.message || '请稍后重试'}`)
     } finally {
       setUploading(false)
+      setUploadPhase('')
       uploadingRef.current = false
+    }
+  }
+
+  // 已入库资源「重新解析」：按 id 取回原文件 → 前端抽取正文 → 回写 search_text
+  const retryExtractResource = async (r) => {
+    if (!r?.id || retryingResourceIds[r.id]) return
+    setRetryingResourceIds((prev) => ({ ...prev, [r.id]: true }))
+    try {
+      const resp = await fetch(`/api/files/${r.id}?token=${encodeURIComponent(getAuthToken())}`)
+      if (!resp.ok) throw new Error(`读取文件失败（HTTP ${resp.status}）`)
+      const blob = await resp.blob()
+      const file = new File([blob], r.fileName || r.name || 'file', { type: blob.type || '' })
+      const extracted = await extractResourceTextDetailed(file)
+      if (!extracted.text) throw new Error(EXTRACT_FAIL_TEXT[extracted.reason] || '该文件没有可解析的正文')
+      await updateStageResource(r.id, { searchText: extracted.text })
+      setUploadedResources((prev) => prev.map((x) => (x.id === r.id ? { ...x, hasContent: true } : x)))
+      notify?.('正文解析完成')
+    } catch (e) {
+      notify?.(`解析失败：${e?.message || '请稍后重试'}`)
+    } finally {
+      setRetryingResourceIds((prev) => {
+        const next = { ...prev }
+        delete next[r.id]
+        return next
+      })
     }
   }
 
@@ -3463,29 +4079,51 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
 
   return (
     <div className="mt-2 pb-4">
-      {/* 面包屑导航 */}
-      <nav className="flex items-center gap-1.5 text-sm text-gray-400">
+      {/* 面包屑：知识库 / 真实父链（末级高亮不可点） */}
+      <nav className="sticky top-0 z-30 -mx-[30px] flex flex-wrap items-center gap-1.5 bg-[#f5f6f8]/95 px-[30px] py-2 text-sm text-gray-400 backdrop-blur">
         <button
           onClick={onOverview}
           className="font-medium text-blue-600 transition hover:text-blue-700"
         >
           知识库
         </button>
-        <span className="text-gray-300">/</span>
-        <span className="text-gray-500">{node.name}</span>
+        {nodePath.length > 0 ? (
+          nodePath.map((n) => (
+            <Fragment key={n.id}>
+              <span className="text-[#ABB2BD]">/</span>
+              {n.id === nodeId ? (
+                <span className="font-semibold text-gray-900">{nodeDisplayName(n)}</span>
+              ) : (
+                <button
+                  onClick={() => onNavigate?.(`node:${n.id}`)}
+                  className="text-gray-500 transition hover:text-blue-600"
+                >
+                  {nodeDisplayName(n)}
+                </button>
+              )}
+            </Fragment>
+          ))
+        ) : (
+          <>
+            <span className="text-[#ABB2BD]">/</span>
+            <span className="font-semibold text-gray-900">{nodeDisplayName(node)}</span>
+          </>
+        )}
       </nav>
 
       {/* 节点 Hero 横幅 */}
       <section className="relative mt-5 overflow-hidden rounded-2xl bg-gradient-to-r from-blue-50 via-indigo-50 to-blue-50 px-6 py-7">
         <div className="flex items-center gap-4">
-          <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-lg font-bold tabular-nums text-white shadow-md">
-            {node.no}
-          </span>
+          {node.no && node.no !== '--' && (
+            <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-lg font-bold tabular-nums text-white shadow-md">
+              {node.no}
+            </span>
+          )}
           <div className="min-w-0">
             <div className="text-[11px] font-medium uppercase tracking-wider text-blue-500">
               节点知识库
             </div>
-            <h2 className="mt-1 text-2xl font-bold text-gray-900">{node.name}</h2>
+            <h2 className="mt-1 text-2xl font-bold text-gray-900">{nodeDisplayName(node)}</h2>
             <p className="mt-1 text-sm text-gray-500">{node.desc}</p>
           </div>
         </div>
@@ -3651,9 +4289,43 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
                   <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-gray-400">
                     <span className="truncate">{r.fileName}</span>
                     <span>{r.size}</span>
+                    {r.hasContent === false && (
+                      <span
+                        className="shrink-0 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-600"
+                        title={canExtractText(r.fileName || r.name)
+                          ? '未解析正文：可能为扫描件或解析失败，可点击「重新解析」重试'
+                          : '老版 doc/ppt 格式不支持正文解析，仅作附件保存'}
+                      >
+                        未解析正文
+                      </span>
+                    )}
                   </div>
                 </div>
-                <span className="shrink-0 text-[11px] text-blue-500">下载 ↓</span>
+                {/* 下载按钮：与「手边表单」列表保持一致（描边 + 图标 + 文字） */}
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    handleResourceDownload(r)
+                  }}
+                  title={`下载 ${r.fileName || r.name}`}
+                  className="flex shrink-0 items-center gap-1 rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-xs font-medium text-gray-500 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
+                >
+                  <DownloadIcon className="h-3.5 w-3.5" />
+                  下载
+                </button>
+                {r.hasContent === false && canExtractText(r.fileName || r.name) && (
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      retryExtractResource(r)
+                    }}
+                    disabled={!!retryingResourceIds[r.id]}
+                    title="重新解析正文"
+                    className="shrink-0 rounded-lg border border-amber-200 bg-white px-2.5 py-1 text-xs font-medium text-amber-600 transition hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {retryingResourceIds[r.id] ? '解析中…' : '重新解析'}
+                  </button>
+                )}
                 <button
                   onClick={(e) => {
                     e.stopPropagation()
@@ -3853,7 +4525,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
               <input
                 ref={fileRef}
                 type="file"
-                accept=".docx,.xlsx,.md"
+                accept={UPLOAD_ACCEPT}
                 className="hidden"
                 onChange={handleFileChange}
               />
@@ -3874,9 +4546,13 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
                   className="mt-1.5 flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-blue-200 bg-blue-50/50 px-4 py-4 text-sm text-gray-500 transition hover:border-blue-300 hover:text-blue-600"
                 >
                   <UploadIcon className="h-4 w-4" />
-                  点击选择文件（.docx / .xlsx / .md）
+                  点击选择文件（PDF / Word / Excel / PPT / TXT / MD / CSV / 图片）
                 </button>
               )}
+              <p className="mt-1.5 text-[11px] text-gray-400">
+                支持 PDF、docx、doc、xlsx、xls、csv、md、txt、pptx、ppt、png/jpg/jpeg/webp，单个文件不超过 {UPLOAD_MAX_MB}MB；
+                doc / ppt 及其他格式仅作附件保存，不解析正文。
+              </p>
             </div>
 
             {/* 操作按钮 */}
@@ -3898,7 +4574,11 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
                 disabled={!selectedFile || uploading}
                 className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {uploading ? '上传中…' : '确认上传'}
+                {uploading
+                  ? (uploadPhase === 'parsing'
+                    ? '正在解析正文…'
+                    : uploadPhase === 'saving' ? '正在保存…' : '上传中…')
+                  : '确认上传'}
               </button>
             </div>
           </div>
@@ -4050,6 +4730,8 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
   const [groupMenuOpen, setGroupMenuOpen] = useState(null)
   // 自动项「归入模块」下拉：当前打开的条目 key
   const [assignMenuOpen, setAssignMenuOpen] = useState(null)
+  // 无模块时的引导提示：点击/聚焦勾选框或归入模块时展示
+  const [moduleTip, setModuleTip] = useState(false)
   const confirm = useConfirm()
 
   // 获取当前用户 ID
@@ -4083,6 +4765,17 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
     if (!userId) return
     setChecklist(loadP0Checklist(userId, currentPlatform))
   }
+
+  // 是否存在检查模块：无模块时自动汇入条目只允许查看，不允许勾选/归入
+  const hasGroups = checklist.groups.length > 0
+  // 打开新增模块弹窗（所有「请先新增模块」入口统一走这里）
+  const openNewGroup = () => {
+    setEditingGroupKey(null)
+    setGroupForm({ title: '', desc: '' })
+    setGroupEditorOpen(true)
+    setModuleTip(false)
+  }
+  const promptNeedModule = () => setModuleTip(true)
 
   // 勾选切换
   const handleToggle = (key) => {
@@ -4230,15 +4923,16 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
     desc: c.desc || '',
   }))
 
-  // ===== 计算进度（顶部统计 / 筛选 tab / 模块计数 / 自动汇入 全部基于这一份列表） =====
-  const allItems = [...autoWithKey, ...customItems]
-  const totalCount = allItems.length
-  const checkedCount = allItems.filter((i) => checklist.checked[i.key]).length
+  // ===== 计算进度（顶部统计 / 筛选 tab 只统计「检查清单」自身数据：
+  // 已归入模块的自动项 + 自定义项；未归类的自动汇入项不计入，单独由右栏计数） =====
+  const checklistItems = [...Object.values(assignedAutoByGroup).flat(), ...customItems]
+  const totalCount = checklistItems.length
+  const checkedCount = checklistItems.filter((i) => checklist.checked[i.key]).length
   const progress = totalCount > 0 ? Math.round((checkedCount / totalCount) * 100) : 0
   const pendingCount = totalCount - checkedCount
   const doneCount = checkedCount
 
-  // ===== 筛选 + 搜索（同时作用于模块项与自动汇入项，不影响顶部计数） =====
+  // ===== 筛选 + 搜索（筛选只作用于检查清单；自动汇入区只按搜索过滤） =====
   const kw = search.trim().toLowerCase()
   const matchFilter = (item) => {
     const isChecked = !!checklist.checked[item.key]
@@ -4251,7 +4945,7 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
     return item.title.toLowerCase().includes(kw) || (item.desc || '').toLowerCase().includes(kw)
   }
 
-  const filteredUnassignedAuto = unassignedAuto.filter(matchFilter).filter(matchSearch)
+  const filteredUnassignedAuto = unassignedAuto.filter(matchSearch)
 
   // 按模块构建渲染数据：归入的自动项 + 自定义项合并（计数用全量，列表按筛选）
   const groupsRender = checklist.groups.map((g) => {
@@ -4267,37 +4961,90 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
     return { ...g, assignedItems, customList, groupItems, groupTotal, groupChecked }
   })
 
+  // 筛选/搜索生效时只保留有匹配条目的模块，避免出现与筛选结果无关的空模块
+  const isFiltering = filter !== 'all' || !!kw
+  const visibleGroups = isFiltering
+    ? groupsRender.filter((g) => g.groupItems.length > 0)
+    : groupsRender
+
   // 模块折叠切换
   const toggleCollapse = (groupKey) => {
     setCollapsedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }))
   }
 
-  return (
-    <div className="mt-2 pb-6">
-      <BackLink onClick={onOverview} />
-
-      {/* ===== 顶部横幅：浅蓝渐变 ===== */}
-      <div className="relative overflow-hidden rounded-3xl border-2 border-[#ffffff] bg-gradient-to-br from-blue-50 via-white to-blue-100/60 px-8 py-6 [box-shadow:0_0_28px_rgba(37,99,235,0.08)]">
-        <div className="relative z-10">
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-600 px-3 py-1 text-xs font-medium text-white shadow-sm">
-            <ShieldIcon className="h-3.5 w-3.5" />
-            高优先级检查
-          </span>
-          <h2 className="mt-3 text-3xl font-bold tracking-tight text-gray-900">P0 必查</h2>
-          <p className="mt-1.5 text-sm text-gray-500">优先核查需求、上线、合规与客诉红线，避免关键风险遗漏。</p>
+  // 「归入模块」下拉（仅右栏自动汇入使用）
+  const renderAssignControl = (item, wrapClass = 'relative') => {
+    return (
+    <div className={wrapClass}>
+      <button
+        type="button"
+        onClick={() => {
+          if (!hasGroups) { promptNeedModule(); return }
+          setAssignMenuOpen(assignMenuOpen === item.key ? null : item.key)
+        }}
+        onFocus={() => { if (!hasGroups) promptNeedModule() }}
+        aria-disabled={!hasGroups}
+        className={`flex w-full items-center justify-between rounded-lg border px-3 py-2.5 text-xs transition ${
+          !hasGroups
+            ? 'cursor-not-allowed border-gray-200 bg-gray-50 text-gray-400'
+            : 'border-gray-200 bg-white text-gray-600 hover:border-blue-300 hover:text-blue-600'
+        }`}
+      >
+        <span className="truncate">{!hasGroups ? '请先新增模块' : '归入模块…'}</span>
+        <ChevronDownIcon className="h-3 w-3 shrink-0 text-gray-400" />
+      </button>
+      {assignMenuOpen === item.key && hasGroups && (
+        <div className="absolute left-0 top-full z-20 mt-1 w-full min-w-[140px] overflow-hidden rounded-lg border border-gray-200 bg-white shadow-lg">
+          {checklist.groups.map((g) => (
+            <button
+              key={g.key}
+              onClick={() => {
+                handleAssign(item.key, g.key)
+                setAssignMenuOpen(null)
+              }}
+              className="flex w-full items-center justify-between px-3 py-2 text-left text-xs text-gray-700 transition hover:bg-blue-50 hover:text-blue-600"
+            >
+              <span className="truncate">{g.title}</span>
+              {assignedGroupOf(item) === g.key && (
+                <span className="shrink-0 text-blue-600">✓</span>
+              )}
+            </button>
+          ))}
         </div>
-        {/* 右侧装饰：HeroArt 插画 */}
-        <div className="pointer-events-none absolute right-4 top-1/2 hidden -translate-y-1/2 md:block">
-          <img
-            src="/assets/images/HeroArt.png"
-            alt=""
-            className="h-[123px] w-auto opacity-90"
-          />
+      )}
+    </div>
+    )
+  }
+
+  return (
+    <div className="flex flex-col lg:h-[calc(100vh-66px-3rem)] lg:overflow-hidden">
+      {/* ===== 顶部返回 + 标题区（固定，不随内容滚动） ===== */}
+      <div className="shrink-0">
+        <BackLink onClick={onOverview} />
+
+        {/* ===== 顶部横幅：浅蓝渐变 ===== */}
+        <div className="relative overflow-hidden rounded-3xl border-2 border-[#ffffff] bg-gradient-to-br from-blue-50 via-white to-blue-100/60 px-8 py-6 [box-shadow:0_0_28px_rgba(37,99,235,0.08)]">
+          <div className="relative z-10">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-600 px-3 py-1 text-xs font-medium text-white shadow-sm">
+              <ShieldIcon className="h-3.5 w-3.5" />
+              高优先级检查
+            </span>
+            <h2 className="mt-3 text-3xl font-bold tracking-tight text-gray-900">P0 必查</h2>
+            <p className="mt-1.5 text-sm text-gray-500">优先核查需求、上线、合规与客诉红线，避免关键风险遗漏。</p>
+          </div>
+          {/* 右侧装饰：HeroArt 插画 */}
+          <div className="pointer-events-none absolute right-4 top-1/2 hidden -translate-y-1/2 md:block">
+            <img
+              src="/assets/images/HeroArt.png"
+              alt=""
+              className="h-[123px] w-auto opacity-90"
+            />
+          </div>
         </div>
       </div>
 
-      {/* ===== 三个统计卡片 ===== */}
-      <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
+      {/* ===== 三个统计卡片（固定，不随内容滚动） ===== */}
+      <div className="mt-5 grid shrink-0 grid-cols-1 gap-4 md:grid-cols-3">
         {/* 总体进度 */}
         <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
           <div className="flex items-center justify-between">
@@ -4345,18 +5092,19 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
       </div>
 
       {/* ===== 主内容：左右两栏 ===== */}
-      <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3">
+      {/* ===== 主体双栏（占满剩余高度） ===== */}
+      <div className="mt-6 grid min-h-0 flex-1 grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
         {/* ===== 左栏：检查清单主区域 ===== */}
-        <div className="lg:col-span-2">
-          {/* 标题行 + 操作按钮 */}
-          <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="flex min-h-0 flex-col">
+          {/* 标题行 + 操作按钮（固定） */}
+          <div className="flex shrink-0 flex-wrap items-end justify-between gap-3">
             <div>
               <h3 className="text-base font-bold text-gray-900">检查清单</h3>
               <p className="mt-0.5 text-xs text-gray-500">按模块自查，完成一项即可勾选。</p>
             </div>
             <div className="flex items-center gap-2">
               <button
-                onClick={() => { setGroupForm({ title: '', desc: '' }); setGroupEditorOpen(true) }}
+                onClick={openNewGroup}
                 className="flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs font-medium text-gray-600 transition hover:border-blue-300 hover:text-blue-600"
               >
                 <LayersIcon className="h-3.5 w-3.5" />
@@ -4364,11 +5112,14 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
               </button>
               <button
                 onClick={() => {
-                  // 默认在第一个模块新增
+                  // 默认在第一个模块新增；无模块时先引导新增模块
                   const firstGroup = checklist.groups[0]
                   if (firstGroup) {
                     setEditingItem({ id: null, group: firstGroup.key, title: '', desc: '' })
                     setEditorOpen(true)
+                  } else {
+                    setModuleTip(true)
+                    openNewGroup()
                   }
                 }}
                 className="flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-blue-700"
@@ -4379,8 +5130,8 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
             </div>
           </div>
 
-          {/* 筛选 Tab + 搜索框 */}
-          <div className="mt-4 flex flex-wrap items-center gap-3">
+          {/* 筛选 Tab + 搜索框（固定） */}
+          <div className="mt-4 flex shrink-0 flex-wrap items-center gap-3">
             <div className="flex rounded-lg bg-gray-100 p-0.5">
               {[
                 { key: 'all', label: '全部', count: totalCount },
@@ -4411,18 +5162,28 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
             </div>
           </div>
 
-          {/* 模块折叠列表 */}
-          <div className="mt-4 space-y-3">
-            {groupsRender.length === 0 ? (
-              <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-gray-200 bg-white/50 px-6 py-12 text-center">
-                <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50">
-                  <LayersIcon className="h-6 w-6 text-blue-400" />
-                </span>
-                <p className="mt-3 text-sm font-medium text-gray-600">还没有自定义模块</p>
-                <p className="mt-1 text-xs text-gray-400">点击右上角「新增模块」创建你的第一个检查模块</p>
-              </div>
+          {/* 模块折叠列表（左栏独立滚动） */}
+          <div className="scrollbar-thin mt-4 space-y-3 lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:pr-1">
+            {visibleGroups.length === 0 ? (
+              isFiltering ? (
+                <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-gray-200 bg-white/50 px-6 py-12 text-center">
+                  <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50">
+                    <SearchIcon className="h-6 w-6 text-blue-400" />
+                  </span>
+                  <p className="mt-3 text-sm font-medium text-gray-600">当前筛选下没有匹配的检查项</p>
+                  <p className="mt-1 text-xs text-gray-400">切换筛选条件或清空搜索后再试</p>
+                </div>
+              ) : (
+                <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-gray-200 bg-white/50 px-6 py-12 text-center">
+                  <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50">
+                    <LayersIcon className="h-6 w-6 text-blue-400" />
+                  </span>
+                  <p className="mt-3 text-sm font-medium text-gray-600">还没有检查模块</p>
+                  <p className="mt-1 text-xs text-gray-400">点击右上角「新增模块」创建后，把右侧「自动汇入」的 P0 条目归入即可自查</p>
+                </div>
+              )
             ) : (
-            groupsRender.map((group) => {
+            visibleGroups.map((group) => {
               const isCollapsed = !!collapsedGroups[group.key]
               return (
                 <div key={group.key} className="overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm">
@@ -4631,8 +5392,9 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
           </div>
         </div>
 
-        {/* ===== 右栏：自动汇入 + 自查提示 ===== */}
-        <div className="space-y-4">
+        {/* ===== 右栏：自动汇入 + 自查提示（独立滚动，宽度固定） ===== */}
+        <div className="flex min-h-0 flex-col">
+          <div className="scrollbar-thin space-y-4 lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:pr-1">
           {/* 自动汇入卡片 */}
           <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
             <div className="flex items-center justify-between">
@@ -4647,8 +5409,20 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
               </span>
             </div>
             <p className="mt-3 text-xs leading-relaxed text-gray-500">
-              集中查看知识库中标记为 P0、尚未归入模块的文章或资源。
+              集中查看知识库中标记为 P0、尚未归入模块的文章或资源；归入模块后在左侧「检查清单」中勾选自查。
             </p>
+            {/* 无模块时，点击/聚焦归入模块后展示引导 */}
+            {!hasGroups && moduleTip && (
+              <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2">
+                <span className="text-xs text-amber-700">请先新增模块</span>
+                <button
+                  onClick={openNewGroup}
+                  className="shrink-0 rounded bg-white px-2 py-1 text-[11px] font-medium text-blue-600 ring-1 ring-blue-100 transition hover:bg-blue-50"
+                >
+                  + 新增模块
+                </button>
+              </div>
+            )}
             <div className="mt-3 space-y-2">
               {autoLoading ? (
                 <PageState type="loading" compact />
@@ -4656,22 +5430,15 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
                 <div className="flex items-center gap-2 rounded-lg border border-dashed border-blue-200 bg-blue-50/30 px-3 py-3">
                   <CheckCircleIcon className="h-4 w-4 shrink-0 text-blue-400" />
                   <span className="text-xs text-gray-500">
-                    {unassignedAuto.length === 0 ? '所有 P0 条目已归入模块' : '当前筛选下没有匹配的条目'}
+                    {unassignedAuto.length === 0 ? '所有 P0 条目已归入模块' : '当前搜索下没有匹配的条目'}
                   </span>
                 </div>
               ) : (
                 filteredUnassignedAuto.map((item) => {
-                  const isChecked = !!checklist.checked[item.key]
                   return (
                     <div key={item.key} className="rounded-lg border border-gray-100 bg-gray-50/50 p-3">
                       <div className="flex items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onChange={() => handleToggle(item.key)}
-                          className="h-3.5 w-3.5 shrink-0 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
-                        />
-                        <span className={`min-w-0 flex-1 truncate text-xs font-medium ${isChecked ? 'text-gray-400 line-through' : 'text-gray-700'}`}>
+                        <span className="min-w-0 flex-1 truncate text-xs font-medium text-gray-700">
                           {item.title}
                         </span>
                         <P0KindBadge kind={item.kind} />
@@ -4686,57 +5453,8 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
                             查看原文
                           </button>
                         )}
-                        {/* 自定义「归入模块」下拉 */}
-                        <div className="relative flex-1">
-                          <button
-                            onClick={() => {
-                              if (checklist.groups.length === 0) return
-                              setAssignMenuOpen(assignMenuOpen === item.key ? null : item.key)
-                            }}
-                            className={`flex w-full items-center justify-between rounded-lg border px-3 py-2.5 text-xs transition ${
-                              checklist.groups.length === 0
-                                ? 'cursor-not-allowed border-gray-200 bg-gray-50 text-gray-400'
-                                : 'border-gray-200 bg-white text-gray-600 hover:border-blue-300 hover:text-blue-600'
-                            }`}
-                          >
-                            <span className="truncate">{checklist.groups.length === 0 ? '请先新增模块' : '归入模块…'}</span>
-                            <ChevronDownIcon className="h-3 w-3 shrink-0 text-gray-400" />
-                          </button>
-                          {assignMenuOpen === item.key && checklist.groups.length > 0 && (
-                            <div className="absolute left-0 top-full z-20 mt-1 w-full min-w-[140px] overflow-hidden rounded-lg border border-gray-200 bg-white shadow-lg">
-                              {checklist.groups.map((g) => (
-                                <button
-                                  key={g.key}
-                                  onClick={() => {
-                                    handleAssign(item.key, g.key)
-                                    setAssignMenuOpen(null)
-                                  }}
-                                  className="flex w-full items-center justify-between px-3 py-2 text-left text-xs text-gray-700 transition hover:bg-blue-50 hover:text-blue-600"
-                                >
-                                  <span className="truncate">{g.title}</span>
-                                  {assignedGroupOf(item) === g.key && (
-                                    <span className="shrink-0 text-blue-600">✓</span>
-                                  )}
-                                </button>
-                              ))}
-                              {/* 已归入某模块时，显示「放回自动汇入」选项 */}
-                              {assignedGroupOf(item) && (
-                                <>
-                                  <div className="border-t border-gray-100" />
-                                  <button
-                                    onClick={() => {
-                                      handleUnassign(item)
-                                      setAssignMenuOpen(null)
-                                    }}
-                                    className="flex w-full items-center justify-between px-3 py-2 text-left text-xs text-gray-500 transition hover:bg-gray-50 hover:text-gray-700"
-                                  >
-                                    <span className="truncate">放回自动汇入</span>
-                                  </button>
-                                </>
-                              )}
-                            </div>
-                          )}
-                        </div>
+                        {/* 归入模块下拉（无模块时禁用并提示） */}
+                        {renderAssignControl(item, 'relative flex-1')}
                       </div>
                     </div>
                   )
@@ -4759,6 +5477,7 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
             <button className="mt-3 flex items-center gap-1 text-xs font-medium text-blue-600 transition hover:text-blue-800">
               查看使用指南 <span>→</span>
             </button>
+          </div>
           </div>
         </div>
       </div>
@@ -7145,15 +7864,15 @@ function ImageTabWelcome({ onPick, disabled, hint }) {
             <polyline points="21 15 16 10 5 21" />
           </svg>
         </div>
-        <div className="mt-3 text-sm font-semibold text-gray-800">上传一张图片，开始识别</div>
-        <div className="mt-1 text-xs text-gray-400">点击上传或拖拽至此 · JPG、PNG、WebP，最大 10 MB</div>
+        <div className="mt-3 text-sm font-semibold text-gray-800">上传图片或文档，开始识别</div>
+        <div className="mt-1 text-xs text-gray-400">点击上传或拖拽至此 · 图片 JPG/PNG/WebP；文档 PDF/Word/Excel/PPT/TXT/MD/CSV，最大 {ATTACH_MAX_MB} MB</div>
         <button
           type="button"
           onClick={(e) => { e.stopPropagation(); if (!disabled) onPick() }}
           disabled={disabled}
           className="mt-3 rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
         >
-          选择图片
+          选择文件
         </button>
       </div>
       {!!hint && <p className="text-xs text-red-500">{hint}</p>}
@@ -7190,6 +7909,25 @@ const SAVE_SEGMENT_ITEMS = [
   { key: 'latest', label: '最新问答内容', hint: '在这张图之后的最新一轮追问与回答' },
   { key: 'full', label: '完整识别全文', hint: 'VLM 逐区域长描述，默认不写入' },
 ]
+// 文档附件入库：默认写入完整解析正文（图片场景默认不写全文）
+const DEFAULT_DOC_SAVE_SEGMENTS = { image: true, overview: true, latest: true, full: true }
+const SAVE_SEGMENT_ITEMS_DOC = [
+  { key: 'image', label: '附件原文件', hint: '上传的原始文档，必存' },
+  { key: 'overview', label: '内容摘要', hint: '解析后自动生成的前段摘要' },
+  { key: 'latest', label: '最新问答内容', hint: '在这份文档之后的最新一轮追问与回答' },
+  { key: 'full', label: '完整解析正文', hint: '从文档中提取的全部文字，默认写入' },
+]
+// 文档附件 search_text 拼接
+function buildDocSearchText(segments, parts) {
+  const blocks = []
+  if (segments.overview && parts.summary) blocks.push(`【内容摘要】\n${parts.summary}`)
+  if (segments.full && parts.full) blocks.push(`【附件正文】\n${parts.full}`)
+  if (segments.latest && parts.qa?.answer) {
+    const q = parts.qa.question ? `Q: ${parts.qa.question}\n` : ''
+    blocks.push(`【最新问答】\n${q}A: ${parts.qa.answer}`)
+  }
+  return blocks.join('\n\n')
+}
 
 // 把 VLM 精简概览拆成「主题句 + 分析要点」两部分
 function splitImageSummary(summary) {
@@ -7220,16 +7958,80 @@ function buildImageSearchText(segments, parts) {
   return blocks.join('\n\n')
 }
 
+// 弹窗内的轻量下拉：原生 select 选项高亮无法改样式，这里自绘列表，
+// 选中/悬停统一为「主题蓝 10% 底色 + 主色文字」。仅用于存入知识库弹窗。
+function SaveSelect({ value, options, onChange, disabled }) {
+  const [open, setOpen] = useState(false)
+  const rootRef = useRef(null)
+  useEffect(() => {
+    if (!open) return
+    const onDown = (e) => {
+      if (rootRef.current && !rootRef.current.contains(e.target)) setOpen(false)
+    }
+    const onKey = (e) => { if (e.key === 'Escape') setOpen(false) }
+    document.addEventListener('pointerdown', onDown, true)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [open])
+  const current = options.find((o) => String(o.value) === String(value)) || options[0]
+  const itemClass = (selected) => `block w-full truncate px-3 py-2 text-left text-sm transition ${
+    selected
+      ? 'bg-blue-600/10 font-medium text-blue-600'
+      : 'text-gray-700 hover:bg-blue-600/10 hover:text-blue-600'
+  }`
+  return (
+    <div ref={rootRef} className="relative">
+      <button
+        type="button"
+        onClick={() => { if (!disabled) setOpen((v) => !v) }}
+        disabled={disabled}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        className="flex h-10 w-full items-center gap-2 rounded-lg border border-gray-300 bg-white px-3 text-left text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:cursor-not-allowed disabled:bg-gray-50"
+      >
+        <span className={`min-w-0 flex-1 truncate ${current ? 'text-gray-700' : 'text-gray-400'}`}>
+          {current ? current.label : '请选择'}
+        </span>
+        <ChevronDownIcon className={`h-4 w-4 shrink-0 text-gray-400 transition-transform ${open ? 'rotate-180' : ''}`} />
+      </button>
+      {open && !disabled && (
+        <div
+          role="listbox"
+          className="scrollbar-thin absolute left-0 right-0 top-full z-20 mt-1 max-h-56 overflow-y-auto overscroll-contain rounded-lg border border-gray-200 bg-white py-1 shadow-lg"
+        >
+          {options.map((o) => (
+            <button
+              key={o.value}
+              type="button"
+              role="option"
+              aria-selected={String(o.value) === String(value)}
+              onClick={() => { onChange(o.value); setOpen(false) }}
+              className={itemClass(String(o.value) === String(value))}
+            >
+              {o.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 // 图片「存入知识库」弹窗（工作区只读；保存内容可按片段勾选；支持新建 / 更新 / 另存）
 function ImageSaveModal({
   open, onClose, form, onFormChange, options, optionsLoading, error, errorCancelled, saving, onConfirm, canConfirm,
-  segments, onSegmentToggle, onSegmentQuick, hasLatestQa, workspaceLabel, mode = 'create',
+  segments, onSegmentToggle, onSegmentQuick, hasLatestQa, workspaceLabel, mode = 'create', sourceType = 'image',
 }) {
   if (!open) return null
+  const isDocSave = sourceType === 'doc'
+  const segmentItems = isDocSave ? SAVE_SEGMENT_ITEMS_DOC : SAVE_SEGMENT_ITEMS
   const MODE_TEXT = {
-    create: { title: '存入知识库', desc: '确认保存位置后，才会上传图片并写入知识库', confirm: '确认存入' },
-    update: { title: '更新已存入内容', desc: '只更新这一条资源的正文与分析，不新增记录', confirm: '确认更新' },
-    copy: { title: '另存为新条目', desc: '复用同一份图片文件，在知识库中新增一条资源', confirm: '确认另存' },
+    create: { title: '存入知识库', desc: isDocSave ? '确认保存位置后，才会上传附件并写入知识库' : '确认保存位置后，才会上传图片并写入知识库', confirm: '确认存入' },
+    update: { title: '更新已存入内容', desc: isDocSave ? '只更新这一条资源的正文与信息，不新增记录' : '只更新这一条资源的正文与分析，不新增记录', confirm: '确认更新' },
+    copy: { title: '另存为新条目', desc: '复用同一份文件，在知识库中新增一条资源', confirm: '确认另存' },
   }
   const modeText = MODE_TEXT[mode] || MODE_TEXT.create
   return createPortal(
@@ -7242,10 +8044,10 @@ function ImageSaveModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="image-save-title"
-        className="scrollbar-thin max-h-[90vh] w-full max-w-md overflow-y-auto rounded-xl bg-white p-5 shadow-xl"
+        className="flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl bg-white shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-3">
+        <div className="flex shrink-0 items-start justify-between gap-3 px-5 pt-5">
           <div>
             <h3 id="image-save-title" className="text-base font-semibold text-gray-900">{modeText.title}</h3>
             <p className="mt-1 text-xs text-gray-400">{modeText.desc}</p>
@@ -7261,84 +8063,99 @@ function ImageSaveModal({
           </button>
         </div>
 
-        <div className="mt-4">
-          <label className="text-xs font-medium text-gray-600">知识库 / 工作区</label>
-          <div className="mt-1.5 flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-700">
-            <span className="min-w-0 flex-1 truncate">{workspaceLabel || '未选择工作空间'}</span>
-            <span className="shrink-0 text-[11px] text-gray-400">默认当前工作区</span>
+        {/* 可滚动主体：弹窗限高 80vh，只有这里和「保存内容」内部滚动，页面不跟随滚动 */}
+        <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-2 pt-4">
+          {/* 上半部分两列：左列 工作区 / 业务场景分类，右列 阶段目录 / 所属专题目录；小屏折回单列 */}
+          <div className="grid grid-cols-1 gap-x-4 gap-y-[26px] md:grid-cols-2">
+            <div>
+              <label className="flex h-4 items-center text-xs font-medium text-gray-600">知识库 / 工作区</label>
+              <div className="mt-2 flex h-10 items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-700">
+                <span className="min-w-0 flex-1 truncate">{workspaceLabel || '未选择工作空间'}</span>
+                <span className="shrink-0 text-[11px] text-gray-400">默认当前工作区</span>
+              </div>
+            </div>
+
+            <div>
+              <label className="flex h-4 items-center text-xs font-medium text-gray-600">阶段目录 <span className="text-red-500">*</span></label>
+              <div className="mt-2">
+                <SaveSelect
+                  value={form.nodeId}
+                  onChange={(v) => onFormChange({ nodeId: v, topicId: '' })}
+                  disabled={saving || optionsLoading}
+                  options={
+                    optionsLoading
+                      ? [{ value: '', label: '目录加载中…' }]
+                      : options.nodes.length === 0
+                        ? [{ value: '', label: '暂无可用目录' }]
+                        : options.nodes.map((n) => {
+                            const parent = options.nodes.find((p) => p.id === n.parent_id)
+                            return { value: n.id, label: parent ? `${parent.name} / ${n.name}` : n.name }
+                          })
+                  }
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="flex h-4 items-center text-xs font-medium text-gray-600">业务场景分类</label>
+              <div className="mt-2">
+                <SaveSelect
+                  value={form.category}
+                  onChange={(v) => onFormChange({ category: v })}
+                  disabled={saving || optionsLoading}
+                  options={[
+                    ...options.categories.map((c) => ({ value: c.name, label: c.name })),
+                    ...(options.categories.some((c) => c.name === '其他分类')
+                      ? []
+                      : [{ value: '其他分类', label: '其他分类' }]),
+                  ]}
+                />
+              </div>
+            </div>
+
+            {/* 所属专题目录（可选）：说明文案收进备注图标，hover 时显示，避免撑高弹窗 */}
+            <div>
+              <label className="flex h-4 items-center gap-1 text-xs font-medium text-gray-600">
+                所属专题目录 <span className="font-normal text-gray-400">（可选）</span>
+                <span className="group relative inline-flex items-center">
+                  <InfoIcon className="h-3.5 w-3.5 cursor-help text-gray-400 transition group-hover:text-gray-600" />
+                  <span
+                    role="tooltip"
+                    className="pointer-events-none invisible absolute right-0 top-full z-10 mt-1.5 w-64 whitespace-normal break-words rounded-lg bg-gray-800 px-2.5 py-1.5 text-[11px] font-normal leading-5 text-white opacity-0 shadow-lg transition group-hover:visible group-hover:opacity-100"
+                  >
+                    {options.topics.length === 0
+                      ? '该阶段目录下暂无专题，可先在知识库中创建专题'
+                      : '选中后会把勾选的分析文字写成该专题下的一篇笔记，图片作为附件'}
+                  </span>
+                </span>
+              </label>
+              <div className="mt-2">
+                <SaveSelect
+                  value={form.topicId || ''}
+                  onChange={(v) => onFormChange({ topicId: v })}
+                  disabled={saving || optionsLoading || !form.nodeId || options.topics.length === 0}
+                  options={[
+                    { value: '', label: '不归入专题（仅存为手边表单）' },
+                    ...options.topics.map((t) => ({ value: t.id, label: t.title })),
+                  ]}
+                />
+              </div>
+            </div>
           </div>
-        </div>
 
-        <div className="mt-4">
-          <label className="text-xs font-medium text-gray-600">阶段目录 <span className="text-red-500">*</span></label>
-          <select
-            value={form.nodeId}
-            onChange={(e) => onFormChange({ nodeId: e.target.value, topicId: '' })}
-            disabled={saving || optionsLoading}
-            className="mt-1.5 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:bg-gray-50"
-          >
-            {optionsLoading && <option value="">目录加载中…</option>}
-            {!optionsLoading && options.nodes.length === 0 && <option value="">暂无可用目录</option>}
-            {options.nodes.map((n) => {
-              const parent = options.nodes.find((p) => p.id === n.parent_id)
-              return <option key={n.id} value={n.id}>{parent ? `${parent.name} / ${n.name}` : n.name}</option>
-            })}
-          </select>
-        </div>
-
-        {/* 所属专题目录（可选）：选中后把勾选的分析文字写成该专题下的一篇笔记 */}
-        <div className="mt-4">
-          <label className="text-xs font-medium text-gray-600">
-            所属专题目录 <span className="font-normal text-gray-400">（可选）</span>
-          </label>
-          <select
-            value={form.topicId || ''}
-            onChange={(e) => onFormChange({ topicId: e.target.value })}
-            disabled={saving || optionsLoading || !form.nodeId || options.topics.length === 0}
-            className="mt-1.5 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:bg-gray-50"
-          >
-            <option value="">不归入专题（仅存为手边表单）</option>
-            {options.topics.map((t) => (
-              <option key={t.id} value={t.id}>{t.title}</option>
-            ))}
-          </select>
-          <p className="mt-1 text-[11px] text-gray-400">
-            {options.topics.length === 0
-              ? '该阶段目录下暂无专题，可先在知识库中创建专题'
-              : '选中后会把勾选的分析文字写成该专题下的一篇笔记，图片作为附件'}
-          </p>
-        </div>
-
-        <div className="mt-4">
-          <label className="text-xs font-medium text-gray-600">业务场景分类</label>
-          <select
-            value={form.category}
-            onChange={(e) => onFormChange({ category: e.target.value })}
-            disabled={saving || optionsLoading}
-            className="mt-1.5 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:bg-gray-50"
-          >
-            {options.categories.map((c) => (
-              <option key={c.id || c.name} value={c.name}>{c.name}</option>
-            ))}
-            {!options.categories.some((c) => c.name === '其他分类') && (
-              <option value="其他分类">其他分类</option>
-            )}
-          </select>
-        </div>
-
-        <div className="mt-4">
-          <label className="text-xs font-medium text-gray-600">资源名称 <span className="text-red-500">*</span></label>
+        <div className="mt-[26px]">
+          <label className="flex h-4 items-center text-xs font-medium text-gray-600">资源名称 <span className="text-red-500">*</span></label>
           <input
             type="text"
             value={form.name}
             onChange={(e) => onFormChange({ name: e.target.value })}
             disabled={saving}
             placeholder="请输入资源名称"
-            className="mt-1.5 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:bg-gray-50"
+            className="mt-2 h-10 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:bg-gray-50"
           />
         </div>
 
-        <label className="mt-4 inline-flex cursor-pointer select-none items-center gap-2">
+        <label className="mt-[26px] inline-flex cursor-pointer select-none items-center gap-2">
           <input
             type="checkbox"
             checked={form.isP0}
@@ -7351,7 +8168,7 @@ function ImageSaveModal({
         </label>
 
         {/* 保存内容：按片段勾选，未勾选的片段不写入 search_text */}
-        <div className="mt-4">
+        <div className="mt-[26px]">
           <div className="flex items-center justify-between gap-2">
             <label className="text-xs font-medium text-gray-600">保存内容</label>
             <div className="flex items-center gap-2 text-[11px] font-medium text-blue-600">
@@ -7362,8 +8179,9 @@ function ImageSaveModal({
               <button type="button" onClick={() => onSegmentQuick('clear')} disabled={saving} className="transition hover:text-blue-700 disabled:opacity-50">清空</button>
             </div>
           </div>
-          <div className="mt-1.5 space-y-1.5 rounded-lg border border-gray-200 p-2.5">
-            {SAVE_SEGMENT_ITEMS.map((item) => {
+          {/* 保存内容固定最大高度，超出在内部滚动，避免弹窗被无限撑高 */}
+          <div className="scrollbar-thin mt-1.5 max-h-[200px] space-y-1.5 overflow-y-auto overscroll-contain rounded-lg border border-gray-200 p-2.5">
+            {segmentItems.map((item) => {
               if (item.key === 'latest' && !hasLatestQa) return null
               const checked = item.key === 'image' ? true : !!segments[item.key]
               return (
@@ -7393,18 +8211,20 @@ function ImageSaveModal({
 
         {!!error && (
           errorCancelled ? (
-            <div className="mt-4 rounded-lg bg-gray-50 px-3 py-2 text-xs leading-5 text-gray-500">
+            <div className="mt-[26px] rounded-lg bg-gray-50 px-3 py-2 text-xs leading-5 text-gray-500">
               <p>{error}</p>
             </div>
           ) : (
-            <div className="mt-4 rounded-lg bg-red-50 px-3 py-2 text-xs leading-5 text-red-600">
+            <div className="mt-[26px] rounded-lg bg-red-50 px-3 py-2 text-xs leading-5 text-red-600">
               <p>{error}</p>
               <p className="mt-0.5 text-red-400">图片、AI 概览和表单已保留，可重试或取消后继续提问。</p>
             </div>
           )
         )}
+        </div>
 
-        <div className="mt-5 flex justify-end gap-2">
+        {/* 底部按钮固定在弹窗底部，不随主体滚动 */}
+        <div className="flex shrink-0 justify-end gap-2 border-t border-gray-100 px-5 py-4">
           <button
             type="button"
             onClick={onClose}
@@ -7495,6 +8315,14 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   const [expandedDirLists, setExpandedDirLists] = useState({})
   // 图片消息：完整识别内容展开状态（按消息 id 记录，默认收起，只展示精简概览）
   const [expandedImageFull, setExpandedImageFull] = useState({})
+  // 图片识别 Tab：文档会话上下文（解析成功的正文 + 摘要），与 imageContext 互斥
+  const [docContext, setDocContext] = useState(null)
+  const [docUploadHint, setDocUploadHint] = useState('')
+  // 知识问答 Tab：待发送的文档附件（解析中 / 已解析 / 未解析正文）
+  const [qaAttachment, setQaAttachment] = useState(null)
+  const qaAttachInputRef = useRef(null)
+  // 文档消息原始 File（仅内存，用于解析失败后重试；刷新后失效）
+  const docFileCacheRef = useRef({})
   // 来源卡片：图片「重新解析」状态（按附件 id 记录已解析 / 解析中）
   const [retriedSourceIds, setRetriedSourceIds] = useState({})
   const [retryingSourceIds, setRetryingSourceIds] = useState({})
@@ -7813,7 +8641,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     const requestHistory = targetMessages
       .filter((m) => (m.role === 'user' || m.role === 'ai') && String(m.content || '').trim())
       .slice(-RAG_HISTORY_LIMIT)
-      .map((m) => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.content }))
+      .map((m) => ({ role: m.role === 'user' ? 'user' : 'assistant', content: String(m.content || '').slice(0, 800) }))
 
     const attachTemporaryImagePreview = (results) => {
       const previewUrl = ctx?.previewUrl
@@ -7827,6 +8655,12 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
 
     let user_id = ''
     try { user_id = (await getCurrentUserId()) || '' } catch { user_id = '' }
+
+    // 文档附件上下文：正文按上限截断后拼进提问（纯前端注入，后端 RAG 逻辑不变）
+    const attachmentText = String(ctx?.text || '').trim().slice(0, DOC_PROMPT_LIMIT)
+    const questionForModel = attachmentText
+      ? `【用户上传的附件《${ctx.fileName || '未命名文档'}》内容节选】\n${attachmentText}\n\n【用户问题】${text}`
+      : text
 
     // 记录首字到达前的 messages 长度，便于精确替换「最后一条 AI 消息」
     let aiMsgIndex = -1 // -1 表示尚未上屏
@@ -7857,7 +8691,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getAuthToken()}` },
         body: JSON.stringify({
-          question: text,
+          question: questionForModel,
           user_id,
           platform: currentPlatform,
           stream: true,
@@ -8281,8 +9115,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     setImageMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)))
   }
 
-  // 图片格式 / 大小校验：仅 JPG / PNG / WebP，且不超过 10MB
-  const MAX_IMAGE_MB = 10
+  // 图片格式 / 大小校验：仅 JPG / PNG / WebP，且不超过 20MB（与文档附件口径一致）
+  const MAX_IMAGE_MB = ATTACH_MAX_MB
   const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp']
   const validateImageFile = (file) => {
     const type = String(file?.type || '').toLowerCase()
@@ -8370,6 +9204,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       // 压缩缩略图仅用于历史回放：原图 base64 过大，不写入 localStorage
       const thumbnail = await makeThumbnail(dataUrl)
       sessionThumbRef.current = thumbnail
+      setDocContext(null) // 图片与文档上下文互斥，以最新上传内容为准
       // 图片会话上下文：概览 + 完整识别（后续追问与入库都用它，不再把整张图塞进每轮文本请求）
       setImageContext({ fileName, fileType, previewUrl: dataUrl, file, summary, description, contextText, messageId: id })
       // 对话区默认只展示精简概览，完整识别内容放进折叠区（入库仍用完整 description）
@@ -8393,10 +9228,140 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     }
   }
 
+  // 图片识别 Tab：上传文档 → 复用本地解析链路生成正文，结果进入对话流
+  const handleDocFile = async (file) => {
+    if (!file) return
+    if (isAnalyzing) {
+      setDocUploadHint('小知正在处理上一条内容，请稍后再试')
+      return
+    }
+    const invalid = validateDocUploadFile(file)
+    if (invalid) {
+      setDocUploadHint(invalid)
+      notify?.(invalid)
+      return
+    }
+    setDocUploadHint('')
+    const id = `temp-doc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    docFileCacheRef.current[id] = file
+    const fileName = file.name || '未命名文档'
+    const fileType = fileExtOf(fileName)
+    startAnalyzing()
+    setImageMessages((prev) => [...prev,
+      { role: 'user', id: `${id}-user`, kind: 'doc-question', content: '', fileName, fileType },
+      {
+        role: 'ai', id, kind: 'doc-chat', docStatus: 'parsing', fileName, fileType, file,
+        content: '小知正在解析文档…', results: [],
+      },
+    ])
+    try {
+      if (!canExtractText(fileName)) throw Object.assign(new Error(EXTRACT_FAIL_TEXT.UNSUPPORTED_LEGACY), { reason: 'UNSUPPORTED_LEGACY' })
+      const detail = await extractResourceTextDetailed(file)
+      if (!detail.ok || !String(detail.text || '').trim()) {
+        throw Object.assign(new Error(EXTRACT_FAIL_TEXT[detail.reason] || EXTRACT_FAIL_TEXT.PARSE_ERROR), { reason: detail.reason || 'PARSE_ERROR' })
+      }
+      const text = detail.text
+      const summary = buildDocSummary(text)
+      setImageContext(null) // 文档与图片上下文互斥，以最新上传内容为准
+      setDocContext({ fileName, fileType, text, summary, messageId: id })
+      patchImageMessage(id, {
+        docStatus: 'ready',
+        content: summary,
+        fullText: text,
+        docStats: detail.stats || null,
+        docTruncated: text.length > DOC_PREVIEW_LIMIT,
+        docErrorReason: '',
+      })
+    } catch (err) {
+      console.warn('[AI文档识别] 正文解析失败:', err?.message || err)
+      const reason = err?.reason || 'PARSE_ERROR'
+      patchImageMessage(id, {
+        docStatus: 'error',
+        content: err?.message || EXTRACT_FAIL_TEXT.PARSE_ERROR,
+        docErrorReason: reason,
+      })
+    } finally {
+      settleAnalyzing()
+    }
+  }
+
+  // 文档解析失败/无正文后重试：复用同一条消息，重新抽一次正文
+  const retryDocUnderstanding = async (msgId) => {
+    const target = imageMessages.find((m) => m.id === msgId)
+    if (!target || isAnalyzing) return
+    const fileName = target.fileName || ''
+    if (!canExtractText(fileName)) {
+      notify?.(EXTRACT_FAIL_TEXT.UNSUPPORTED_LEGACY)
+      return
+    }
+    patchImageMessage(msgId, { docStatus: 'parsing', content: '小知正在重新解析文档…' })
+    startAnalyzing()
+    try {
+      const stored = docFileCacheRef.current[msgId]
+      if (!stored) throw Object.assign(new Error('原文件已过期，请重新上传'), { reason: 'PARSE_ERROR' })
+      const detail = await extractResourceTextDetailed(stored)
+      if (!detail.ok || !String(detail.text || '').trim()) {
+        throw Object.assign(new Error(EXTRACT_FAIL_TEXT[detail.reason] || EXTRACT_FAIL_TEXT.PARSE_ERROR), { reason: detail.reason || 'PARSE_ERROR' })
+      }
+      const text = detail.text
+      const summary = buildDocSummary(text)
+      setDocContext({ fileName, fileType: fileExtOf(fileName), text, summary, messageId: msgId })
+      patchImageMessage(msgId, {
+        docStatus: 'ready',
+        content: summary,
+        fullText: text,
+        docStats: detail.stats || null,
+        docTruncated: text.length > DOC_PREVIEW_LIMIT,
+        docErrorReason: '',
+      })
+    } catch (err) {
+      patchImageMessage(msgId, {
+        docStatus: 'error',
+        content: err?.message || EXTRACT_FAIL_TEXT.PARSE_ERROR,
+        docErrorReason: err?.reason || 'PARSE_ERROR',
+      })
+    } finally {
+      settleAnalyzing()
+    }
+  }
+
+  // 知识问答 Tab：选择文档附件 → 解析后挂在输入框上方，发送时注入提问
+  const handleQaAttachSelect = async (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    const invalid = validateDocUploadFile(file)
+    if (invalid) {
+      notify?.(invalid)
+      return
+    }
+    const base = { fileName: file.name || '未命名文档', fileType: fileExtOf(file.name), size: file.size }
+    setQaAttachment({ ...base, status: 'parsing', text: '', errorReason: '' })
+    try {
+      if (!canExtractText(file.name)) {
+        setQaAttachment({ ...base, status: 'empty', text: '', errorReason: 'UNSUPPORTED_LEGACY' })
+        return
+      }
+      const text = await extractResourceText(file)
+      setQaAttachment({
+        ...base,
+        status: String(text || '').trim() ? 'ready' : 'empty',
+        text: text || '',
+        errorReason: String(text || '').trim() ? '' : 'NO_TEXT_LAYER',
+      })
+    } catch (err) {
+      console.warn('[知识问答附件] 解析失败:', err?.message || err)
+      setQaAttachment({ ...base, status: 'empty', text: '', errorReason: 'PARSE_ERROR' })
+    }
+  }
+
   const handleImageSelect = async (e) => {
     const file = e.target.files?.[0]
     e.target.value = ''
-    if (file) await handleImageFile(file)
+    if (!file) return
+    // 同一入口同时收图片与文档：文档走本地解析，图片走 VLM
+    if (isDocUploadFile(file)) await handleDocFile(file)
+    else await handleImageFile(file)
   }
 
   // 识别失败后重试：复用同一条消息与同一份图片数据
@@ -8450,10 +9415,11 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   // 「存入知识库」弹窗：create 首次存入 / update 更新同一条 / copy 另存为新条目
   // 数据取自该条图片消息，避免多张图片时串用最新一张
   const openImageSave = (msg, mode = 'create') => {
-    if (!msg?.description) return
-    // 从历史恢复的会话只有概览/文字，原图已过期时无法重新入库，给出明确提示而不是无反应
+    const isDocMsg = msg?.kind === 'doc-chat'
+    if (!msg?.description && !msg?.fullText) return
+    // 从历史恢复的会话只有概览/文字，原文件已过期时无法重新入库，给出明确提示而不是无反应
     if (!msg?.file) {
-      notify?.('原图已过期，请重新上传图片后再存入知识库')
+      notify?.(isDocMsg ? '原附件已过期，请重新上传文档后再存入知识库' : '原图已过期，请重新上传图片后再存入知识库')
       return
     }
     if (mode === 'create' && msg.saved) return
@@ -8477,7 +9443,9 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
         ? (String(msg.fileName || '').replace(/\.[^.]+$/, '') || msg.fileName || '图片资料')
         : (saved?.name || String(msg.fileName || '').replace(/\.[^.]+$/, '') || '图片资料'),
       isP0: mode === 'create' ? false : !!saved?.isP0,
-      segments: mode === 'create' ? { ...DEFAULT_SAVE_SEGMENTS } : { ...(saved?.segments || DEFAULT_SAVE_SEGMENTS) },
+      segments: mode === 'create'
+        ? { ...(isDocMsg ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS) }
+        : { ...(saved?.segments || (isDocMsg ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS)) },
     })
     setImageSaveOptions({ nodes: [], categories: [], topics: [] })
     setImageSaveError('')
@@ -8619,8 +9587,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     const workspace = workspaces.find((w) => w.id === imageSaveForm.workspaceId)
     const node = imageSaveOptions.nodes.find((n) => n.id === imageSaveForm.nodeId)
     const resourceName = imageSaveForm.name.trim()
-    if (!image || image.imageStatus !== 'ready' || !image.file || !image.description) {
-      setImageSaveError('图片识别结果不可用，请重新选择图片')
+    if (!image || (image.kind === 'doc-chat' ? (image.docStatus !== 'ready' || !image.file || !image.fullText) : (image.imageStatus !== 'ready' || !image.file || !image.description))) {
+      setImageSaveError('识别结果不可用，请重新上传后再存入')
       return
     }
     if (imageSaveMode === 'create' && image.saved) return
@@ -8641,14 +9609,27 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       return
     }
 
-    // 按勾选片段拼检索正文：未勾选的内容不写库
-    const segments = imageSaveForm.segments || DEFAULT_SAVE_SEGMENTS
+    // 按勾选片段拼检索正文：未勾选的内容不写库（图片与文档走各自的拼接规则）
+    const isDoc = image.kind === 'doc-chat'
+    // 专题笔记摘要：图片取概览主题句，文档取正文前 120 字
+    const articleTheme = isDoc
+      ? String(image.fullText || '').slice(0, 120)
+      : splitImageSummary(image.summary || image.content).theme
+    const segments = imageSaveForm.segments || (isDoc ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS)
     const latestQa = collectLatestImageQa(image.id)
-    const { theme, analysis } = splitImageSummary(image.summary || image.content)
-    const searchText = buildImageSearchText(
-      { ...segments, latest: !!segments.latest && !!latestQa },
-      { theme, analysis, full: image.description, qa: latestQa },
-    )
+    let searchText = ''
+    if (isDoc) {
+      searchText = buildDocSearchText(
+        { ...segments, latest: !!segments.latest && !!latestQa },
+        { summary: String(image.fullText || '').slice(0, 300), full: image.fullText, qa: latestQa },
+      )
+    } else {
+      const { theme, analysis } = splitImageSummary(image.summary || image.content)
+      searchText = buildImageSearchText(
+        { ...segments, latest: !!segments.latest && !!latestQa },
+        { theme, analysis, full: image.description, qa: latestQa },
+      )
+    }
     if (!String(searchText || '').trim()) {
       setImageSaveError('至少保留一个文本片段，否则该图片无法被检索')
       return
@@ -8667,8 +9648,9 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       const payload = {
         topicId: selectedTopic.id,
         title: resourceName,
-        content: searchText,
-        summary: theme || String(searchText).slice(0, 120),
+        // 专题笔记正文与资源 search_text 同源；超长文档截到 5 万字，避免文章页渲染过重
+        content: String(searchText || '').slice(0, 50000),
+        summary: articleTheme || String(searchText).slice(0, 120),
         tags: imageSaveForm.isP0 ? 'P0' : null,
         wordCount: String(searchText).length,
         attachmentPath: path,
@@ -8909,10 +9891,21 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     }
 
     // 知识问答 Tab：只带文字历史，不带任何图片上下文
-    setQaMessages((prev) => [...prev, { role: 'user', content: text }])
+    const attText = String(qaAttachment?.text || '').trim().slice(0, DOC_PROMPT_LIMIT)
+    // 附件正文随提问一起提交（纯前端注入，不改后端 RAG 逻辑）
+    const questionForModel = attText
+      ? `【用户上传的附件《${qaAttachment.fileName}》内容节选】\n${attText}\n\n【用户问题】${text}`
+      : text
+    if (qaAttachment && !attText) notify?.('该附件未解析正文，将仅按文件名与问题检索')
+    setQaMessages((prev) => [...prev, {
+      role: 'user',
+      content: text,
+      attachment: qaAttachment ? { fileName: qaAttachment.fileName, fileType: qaAttachment.fileType, status: qaAttachment.status } : null,
+    }])
+    setQaAttachment(null)
     setQaInput('')
     recordHistory(text, 'free')
-    runThinkingFlow(() => buildRetrievalAnswer(text, null))
+    runThinkingFlow(() => buildRetrievalAnswer(questionForModel, null))
   }
 
   // 图片识别 Tab 的追问 / 存入意图
@@ -8924,10 +9917,13 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     if (isSaveIntent(text)) {
       setImageMessages((prev) => [...prev, { role: 'user', content: text }])
       setImageInput('')
-      const target = [...imageMessages].reverse().find((m) => m.kind === 'image-chat' && m.imageStatus === 'ready')
-      if (!target?.description) {
+      const target = [...imageMessages].reverse().find((m) => (
+        (m.kind === 'image-chat' && m.imageStatus === 'ready')
+        || (m.kind === 'doc-chat' && m.docStatus === 'ready')
+      ))
+      if (!target?.description && !target?.fullText) {
         setImageMessages((prev) => [...prev, {
-          role: 'ai', kind: 'image-hint', content: '请先上传一张图片并完成识别，再存入知识库。', results: [],
+          role: 'ai', kind: 'image-hint', content: '请先上传图片或文档并完成解析，再存入知识库。', results: [],
         }])
         return
       }
@@ -8954,19 +9950,31 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     }
 
     // 2) 尚无图片上下文：提示先上传，不发起检索
-    if (!imageContext?.description) {
+    if (!imageContext?.description && !docContext?.text) {
       setImageMessages((prev) => [...prev,
         { role: 'user', content: text },
-        { role: 'ai', kind: 'image-hint', content: '请先在上方上传图片，我会基于图片内容回答你的追问。', results: [] },
+        { role: 'ai', kind: 'image-hint', content: '请先在上方上传图片或文档，我会基于内容回答你的追问。', results: [] },
       ])
       setImageInput('')
       return
     }
 
-    // 3) 正常追问：携带当前图片上下文 + 本 Tab 最近历史
+    // 3) 正常追问：携带当前上下文（图片优先，其次文档）+ 本 Tab 最近历史
     setImageMessages((prev) => [...prev, { role: 'user', content: text }])
     setImageInput('')
     recordHistory(text, 'free', 'image')
+    if (!imageContext?.description && docContext?.text) {
+      // 文档会话追问：正文随提问注入，不产生临时图片来源卡片
+      if (docContext.text.length > DOC_PROMPT_LIMIT) {
+        setImageMessages((prev) => [...prev, {
+          role: 'ai', kind: 'image-hint',
+          content: `附件正文共 ${docContext.text.length} 字，本次仅前 ${DOC_PROMPT_LIMIT} 字参与作答。`,
+          results: [],
+        }])
+      }
+      runThinkingFlow(() => buildRetrievalAnswer(text, { fileName: docContext.fileName, fileType: docContext.fileType, text: docContext.text }))
+      return
+    }
     runThinkingFlow(() => buildRetrievalAnswer(text, {
       previewUrl: imageContext.previewUrl,
       source: {
@@ -8988,10 +9996,12 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     if (!open || activeTab !== 'image') return
     const onPaste = (e) => {
       const files = Array.from(e.clipboardData?.files || [])
-      const file = files.find((f) => String(f.type || '').startsWith('image/'))
-      if (!file) return
+      const img = files.find((f) => String(f.type || '').startsWith('image/'))
+      const doc = files.find((f) => isDocUploadFile(f))
+      if (!img && !doc) return
       e.preventDefault()
-      handleImageFile(file)
+      if (img) handleImageFile(img)
+      else handleDocFile(doc)
     }
     document.addEventListener('paste', onPaste)
     return () => document.removeEventListener('paste', onPaste)
@@ -9001,8 +10011,11 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   const handleDrop = (e) => {
     if (activeTab !== 'image') return
     e.preventDefault()
-    const file = Array.from(e.dataTransfer?.files || []).find((f) => String(f.type || '').startsWith('image/'))
-    if (file) handleImageFile(file)
+    const files = Array.from(e.dataTransfer?.files || [])
+    const img = files.find((f) => String(f.type || '').startsWith('image/'))
+    const doc = files.find((f) => isDocUploadFile(f))
+    if (img) handleImageFile(img)
+    else if (doc) handleDocFile(doc)
   }
 
   const handleKeyDown = (e) => {
@@ -9107,49 +10120,35 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   // 附件图标：按真实文件后缀取图标与配色（与附件列表保持一致）
   const resourceIconMeta = (r) => {
     const ext = String(r.fileName || r.title || '').split('.').pop().toLowerCase()
-    if (ext === 'docx') return { Icon: WordFileIcon, cls: 'text-blue-600', bg: 'bg-blue-50' }
-    if (ext === 'xlsx') return { Icon: ExcelFileIcon, cls: 'text-emerald-600', bg: 'bg-emerald-50' }
-    if (ext === 'md' || ext === 'txt') return { Icon: MdFileIcon, cls: 'text-gray-600', bg: 'bg-gray-100' }
+    const meta = FILE_TYPE_META[ext]
+    if (meta) return { Icon: meta.Icon, cls: meta.iconClass, bg: meta.badgeClass.split(' ')[0] }
     return { Icon: FileIcon, cls: 'text-sky-600', bg: 'bg-sky-50' }
   }
 
-  // 图片「重新解析」：取原图 → 调后端 VLM → 回写 kb_stage_resources.search_text
-  const retryDescribeImage = async (r) => {
+  // 「重新解析」：取回原文件 → 按格式抽取正文（图片走 VLM，文档走本地解析）→ 回写 kb_stage_resources.search_text
+  const retryExtractSource = async (r) => {
     if (!r?.id || retryingSourceIds[r.id]) return
     setRetryingSourceIds((prev) => ({ ...prev, [r.id]: true }))
     try {
       const fileResp = await fetch(`/api/files/${r.id}?token=${encodeURIComponent(getAuthToken())}`)
       if (!fileResp.ok) throw new Error(`读取文件失败（HTTP ${fileResp.status}）`)
       const blob = await fileResp.blob()
-      const base64 = await new Promise((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onerror = () => reject(reader.error || new Error('读取图片失败'))
-        reader.onload = () => {
-          const s = String(reader.result || '')
-          resolve(s.includes(',') ? s.slice(s.indexOf(',') + 1) : s)
-        }
-        reader.readAsDataURL(blob)
-      })
-      const descResp = await fetch('/api/ai/describe-image', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getAuthToken()}` },
-        body: JSON.stringify({ base64, mimeType: blob.type || 'image/png' }),
-      })
-      const desc = await descResp.json().catch(() => null)
-      if (!desc?.ok || !desc?.text) throw new Error(desc?.error || '图片理解失败')
+      const fileName = r.fileName || r.title || 'file'
+      const extracted = await extractResourceTextDetailed(new File([blob], fileName, { type: blob.type || '' }))
+      if (!extracted.text) throw new Error(EXTRACT_FAIL_TEXT[extracted.reason] || '该文件没有可解析的正文')
       const upResp = await fetch('/api/db/kb_stage_resources/update', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getAuthToken()}` },
         body: JSON.stringify({
-          values: { search_text: `[图片] ${String(desc.text).trim()}` },
+          values: { search_text: text },
           filters: [{ op: 'eq', column: 'id', value: r.id }],
         }),
       })
       if (!upResp.ok) throw new Error(`写入检索正文失败（HTTP ${upResp.status}）`)
       setRetriedSourceIds((prev) => ({ ...prev, [r.id]: true }))
-      notify?.('图片已解析，可用于检索')
+      notify?.('正文已解析，可用于检索')
     } catch (e) {
-      console.warn('[retryDescribeImage] 失败:', e?.message || e)
+      console.warn('[retryExtractSource] 失败:', e?.message || e)
       notify?.(`解析失败：${e?.message || '请稍后重试'}`)
     } finally {
       setRetryingSourceIds((prev) => {
@@ -9222,18 +10221,27 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
                 <span className="mt-1.5 inline-block rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-blue-600">
                   {r.category || '其他分类'}
                 </span>
+                {/* 真实类型：表格 / 图片 / 演示 / 文档 / 附件（按文件扩展名判断，不统一显示为附件） */}
+                <span className="ml-1 mt-1.5 inline-block rounded bg-gray-100 px-1.5 py-0.5 text-[10px] font-medium text-gray-500">
+                  {resourceTypeLabel(r.fileName || r.title)}
+                </span>
                 {/* 仅文件名/标题命中、没有可解析正文的附件：明确标注 + 提供单张重新解析入口 */}
                 {r.hasContent === false && !retriedSourceIds[r.id] && (
-                  <span className="ml-1 mt-1.5 inline-block rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-600">
+                  <span
+                    className="ml-1 mt-1.5 inline-block rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-600"
+                    title={canExtractText(r.fileName || r.title)
+                      ? '未解析正文：可能为扫描件或解析失败，可点击「重新解析」重试'
+                      : '老版 doc/ppt 格式不支持正文解析，仅作附件保存'}
+                  >
                     未解析正文
                   </span>
                 )}
-                {r.hasContent === false && !retriedSourceIds[r.id] && (
+                {r.hasContent === false && !retriedSourceIds[r.id] && canExtractText(r.fileName || r.title) && (
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation()
-                      retryDescribeImage(r)
+                      retryExtractSource(r)
                     }}
                     disabled={!!retryingSourceIds[r.id]}
                     className="ml-1 mt-1.5 inline-block rounded border border-blue-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-blue-600 transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
@@ -9549,7 +10557,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
                 <ImageTabWelcome
                   onPick={() => imageInputRef.current?.click()}
                   disabled={isAnalyzing}
-                  hint={imageUploadHint}
+                  hint={docUploadHint || imageUploadHint}
                 />
               ) : (
                 <QaWelcomePanel questions={quickQuestions} onAsk={handleQuickQuestion} disabled={isAnalyzing} />
@@ -9589,10 +10597,126 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
                               <span className="max-w-[150px] truncate text-xs font-medium text-gray-600">{m.fileName || '图片'}</span>
                             </button>
                           )}
+                          {!!m.attachment && (
+                            <span
+                              className={`flex items-center gap-1.5 rounded-xl border px-2 py-1 text-xs ${
+                                m.attachment.status === 'ready'
+                                  ? 'border-blue-100 bg-blue-50/70 text-gray-600'
+                                  : 'border-amber-200 bg-amber-50 text-amber-700'
+                              }`}
+                              title={m.attachment.status === 'ready' ? '已解析正文，回答基于该附件' : '未解析正文，仅按文件名与问题检索'}
+                            >
+                              <FileIcon className="h-3.5 w-3.5" />
+                              <span className="max-w-[170px] truncate">{m.attachment.fileName}</span>
+                              <span>{m.attachment.status === 'ready' ? '已解析' : m.attachment.status === 'parsing' ? '解析中' : '未解析正文'}</span>
+                            </span>
+                          )}
                           {!!String(m.content || '').trim() && (
                             <div className="whitespace-pre-wrap rounded-2xl rounded-br-sm bg-blue-600 px-3.5 py-2.5 text-sm text-white shadow-sm">
                               {m.content}
                             </div>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  }
+
+                  // 文档消息：解析中 / 摘要（可展开完整正文）/ 未解析正文 + 重试
+                  if (m.kind === 'doc-chat') {
+                    const isParsing = m.docStatus === 'parsing'
+                    const isErr = m.docStatus === 'error'
+                    const bodyText = expandedImageFull[m.id] ? (m.fullText || m.content) : (m.content || '')
+                    return (
+                      <div key={i} className="flex justify-start">
+                        <div className="w-full max-w-[92%] rounded-2xl rounded-bl-sm border border-gray-100 bg-white px-3.5 py-3 shadow-sm">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <XiaozhiSpark />
+                            <span className="text-xs font-medium text-blue-600">{isParsing ? '小知正在解析文档…' : '小知回答'}</span>
+                            <span className="rounded bg-gray-100 px-1.5 py-0.5 text-[10px] font-medium text-gray-500">{resourceTypeLabel(m.fileName)}</span>
+                            {!isParsing && !isErr && !!m.fullText && (
+                              <>
+                                <span className="text-[11px] text-gray-400">{String(m.fullText).length} 字</span>
+                                {!!m.docStats?.pages && (
+                                  <span className={`text-[11px] ${m.docStats.emptyPages ? 'text-amber-600' : 'text-gray-400'}`}>
+                                    共 {m.docStats.pages} 页{m.docStats.emptyPages ? `，${m.docStats.emptyPages} 页无文本层（可能为扫描件，未 OCR）` : ''}
+                                  </span>
+                                )}
+                                {m.docTruncated && (
+                                  <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-600">已截断</span>
+                                )}
+                              </>
+                            )}
+                          </div>
+                          {isParsing ? (
+                            <div className="mt-1.5 flex items-center gap-2 text-sm text-gray-500">
+                              <span className="flex items-center gap-1">
+                                <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-gray-400" />
+                                <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-gray-400" style={{ animationDelay: '0.15s' }} />
+                                <span className="kb-typing-dot h-1.5 w-1.5 rounded-full bg-gray-400" style={{ animationDelay: '0.3s' }} />
+                              </span>
+                              小知正在解析文档…
+                            </div>
+                          ) : isErr ? (
+                            <div className="mt-1.5">
+                              <span className="mb-1 inline-block rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-600">未解析正文</span>
+                              <p className="text-sm text-gray-600">{m.content || EXTRACT_FAIL_TEXT.PARSE_ERROR}</p>
+                              {canExtractText(m.fileName) && (
+                                <button
+                                  type="button"
+                                  onClick={() => retryDocUnderstanding(m.id)}
+                                  className="mt-2 rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
+                                >
+                                  重新解析
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <>
+                              <div
+                                className="mt-1.5 space-y-1.5 overflow-hidden"
+                                style={expandedImageFull[m.id] ? undefined : { maxHeight: '10.5rem' }}
+                              >
+                                {String(bodyText || '').split(/\n+/).map((s) => s.trim()).filter(Boolean).map((p, k) => (
+                                  <p key={k} className="whitespace-pre-wrap text-sm leading-relaxed text-gray-700">{renderInlineMarkdown(p)}</p>
+                                ))}
+                              </div>
+                              {String(m.fullText || '').length > 300 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedImageFull((prev) => ({ ...prev, [m.id]: !prev[m.id] }))}
+                                  className="mt-1.5 text-xs font-medium text-blue-600 transition hover:text-blue-700"
+                                >
+                                  {expandedImageFull[m.id] ? '收起' : `展开完整内容（${String(m.fullText || '').length} 字）`}
+                                </button>
+                              )}
+                              {/* 与图片一致：继续提问 + 存入知识库 */}
+                              <div className="mt-2.5 flex items-center gap-2 border-t border-gray-100 pt-2">
+                                <button
+                                  type="button"
+                                  onClick={() => { inputRef.current?.focus() }}
+                                  className="rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-600 transition hover:border-blue-300 hover:text-blue-600"
+                                >
+                                  继续提问
+                                </button>
+                                {m.saved ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleViewSavedImage(m)}
+                                    className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-600 transition hover:bg-emerald-100"
+                                  >
+                                    已存入 · 查看
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => openImageSave(m, 'create')}
+                                    className="rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-blue-700"
+                                  >
+                                    存入知识库
+                                  </button>
+                                )}
+                              </div>
+                            </>
                           )}
                         </div>
                       </div>
@@ -10059,22 +11183,83 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
               <div className="px-1 pb-2">
                 <AIChatTabs activeTab={activeTab} onChange={switchTab} />
               </div>
+              {/* 知识问答 Tab：待发送的文档附件 */}
+              {activeTab === 'qa' && !!qaAttachment && (
+                <div className="mb-2 flex items-center gap-2 px-1">
+                  <span
+                    className={`flex min-w-0 items-center gap-1.5 rounded-xl border px-2 py-1 text-xs ${
+                      qaAttachment.status === 'ready'
+                        ? 'border-blue-100 bg-blue-50/70 text-gray-600'
+                        : 'border-amber-200 bg-amber-50 text-amber-700'
+                    }`}
+                    title={qaAttachment.status === 'ready' ? '已解析正文，回答将基于该附件' : (EXTRACT_FAIL_TEXT[qaAttachment.errorReason] || '未解析正文')}
+                  >
+                    <FileIcon className="h-3.5 w-3.5 shrink-0" />
+                    <span className="max-w-[160px] truncate">{qaAttachment.fileName}</span>
+                    <span className="shrink-0">
+                      {qaAttachment.status === 'parsing'
+                        ? '解析中…'
+                        : qaAttachment.status === 'ready'
+                          ? `已解析 ${String(qaAttachment.text || '').length} 字`
+                          : (canExtractText(qaAttachment.fileName) ? '未解析正文·重试' : '未解析正文')}
+                    </span>
+                  </span>
+                  {qaAttachment.status === 'empty' && canExtractText(qaAttachment.fileName) && (
+                    <button
+                      type="button"
+                      onClick={() => qaAttachInputRef.current?.click()}
+                      className="shrink-0 rounded-lg border border-blue-200 bg-white px-2 py-1 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
+                    >
+                      重新选择
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setQaAttachment(null)}
+                    className="shrink-0 rounded-lg px-1.5 py-1 text-xs text-gray-400 transition hover:text-gray-600"
+                    title="移除附件"
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
               <div className="flex items-center gap-2">
                 <input
                   ref={imageInputRef}
                   type="file"
-                  accept="image/jpeg,image/png,image/webp"
+                  accept={DOC_UPLOAD_ACCEPT}
                   onChange={handleImageSelect}
                   className="hidden"
                 />
-                {/* 上传入口：图片 Tab 且已有图片后显示，用于继续换图 */}
-                {activeTab === 'image' && !!imageContext?.description && (
+                <input
+                  ref={qaAttachInputRef}
+                  type="file"
+                  accept={QA_DOC_ACCEPT}
+                  onChange={handleQaAttachSelect}
+                  className="hidden"
+                />
+                {/* 知识问答 Tab：文档附件入口（左侧回形针） */}
+                {activeTab === 'qa' && (
+                  <button
+                    type="button"
+                    onClick={() => qaAttachInputRef.current?.click()}
+                    disabled={isAnalyzing || qaAttachment?.status === 'parsing'}
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-gray-200 bg-white text-gray-500 transition hover:border-blue-300 hover:text-blue-600 disabled:cursor-not-allowed disabled:bg-gray-50 disabled:text-gray-300"
+                    title="上传文档作为附件（PDF/Word/Excel/PPT/TXT/MD/CSV，最大 20MB）"
+                  >
+                    <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                    </svg>
+                  </button>
+                )}
+                {/* 上传入口：图片 Tab 且已有图片/文档后显示，用于继续换文件 */}
+                {activeTab === 'image' && (!!imageContext?.description || !!docContext?.text) && (
                   <button
                     type="button"
                     onClick={() => imageInputRef.current?.click()}
                     disabled={isAnalyzing}
                     className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-gray-200 bg-white text-gray-500 transition hover:border-blue-300 hover:text-blue-600 disabled:cursor-not-allowed disabled:bg-gray-50 disabled:text-gray-300"
-                    title="继续上传图片"
+                    title="继续上传图片或文档"
                   >
                     <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
                       <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
@@ -10088,12 +11273,14 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={handleKeyDown}
-                  disabled={isAnalyzing || (activeTab === 'image' && !imageContext?.description)}
+                  disabled={isAnalyzing || (activeTab === 'image' && !imageContext?.description && !docContext?.text)}
                   placeholder={
                     activeTab === 'image'
                       ? (isAnalyzing
-                        ? '小知正在理解图片…'
-                        : imageContext?.description ? '针对这张图片继续提问…' : '请先上传图片')
+                        ? '小知正在处理…'
+                        : imageContext?.description
+                          ? '针对这张图片继续提问…'
+                          : docContext?.text ? '针对这份文档继续提问…' : '请先上传图片或文档')
                       : (isAnalyzing ? '小知正在检索...' : '输入你想要问的问题')
                   }
                   className="min-w-0 flex-1 rounded-xl border border-gray-200 bg-white px-3.5 py-2.5 text-sm outline-none transition placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 disabled:cursor-not-allowed disabled:bg-gray-50"
@@ -10239,6 +11426,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
           setImageSaveForm((prev) => ({ ...prev, segments: next }))
         }}
         hasLatestQa={!!saveLatestQa}
+        sourceType={imageMessages.find((m) => m.id === imageSaveTargetId)?.kind === 'doc-chat' ? 'doc' : 'image'}
         mode={imageSaveMode}
         workspaceLabel={
           workspaces.find((w) => w.id === imageSaveForm.workspaceId)?.name
@@ -10266,6 +11454,10 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
 export default function App() {
   const routerNavigate = useNavigate()
   const location = useLocation()
+  // 最新地址栏路径：navigate 可能在异步确认/后退拦截后被调用，闭包里的 location 会过期
+  const pathnameRef = useRef(location.pathname)
+  pathnameRef.current = location.pathname
+  const confirm = useConfirm()
   const [view, setView] = useState('overview')
   const [search, setSearch] = useState('')
   // 多端知识库平台（B端 / C端 / 小程序端），默认 B端；优先读取 localStorage 持久化的上次选择
@@ -10330,8 +11522,24 @@ export default function App() {
   const [user, setUser] = useState(null) // 当前登录用户（Supabase Auth session.user）
   const [authReady, setAuthReady] = useState(false) // 是否已完成会话恢复/初始检查
   const [workspaces, setWorkspaces] = useState([]) // kb_workspaces 表动态工作空间列表
+  // 工作空间是否已完成过一次真实拉取：用于区分「还在加载中（[] 只是初始值）」与「确实没有工作空间」，
+  // 避免冷启动/深链时把尚未加载完的空列表误判为无工作空间而弹回总览
+  const [workspacesLoaded, setWorkspacesLoaded] = useState(false)
   const [sidebarRefreshSignal, setSidebarRefreshSignal] = useState(0) // 文章/附件变化时 +1，触发 Sidebar 重新拉角标
   const mainRef = useRef(null)
+  // 文章编辑页离开守卫：ArticleView 编辑时写入 { isEditing, isDirty, isSaving }，卸载/退出编辑后清空
+  const leaveGuardRef = useRef(null)
+  // 用户已确认「放弃修改并退出」后放行一次跳转，避免守卫重复弹窗
+  const bypassLeaveGuardRef = useRef(false)
+  // 统一离开确认弹窗：true = 放弃修改继续离开
+  const confirmLeave = () =>
+    confirm({
+      title: '有未保存的修改',
+      desc: '离开后，当前修改将不会保存。',
+      confirmText: '放弃修改并退出',
+      cancelText: '继续编辑',
+      variant: 'danger',
+    })
   // 当前自定义节点的元信息（由 NodeDetailView 拉取后回传，供顶栏显示真实名称）
   const [currentNodeMeta, setCurrentNodeMeta] = useState(null)
 
@@ -10341,39 +11549,53 @@ export default function App() {
   // === URL ↔ view 双向同步 ===
 
   // 1) URL → view（浏览器前进/后退或直接输入 URL 时）
-  useEffect(() => {
-    const path = location.pathname
-    const params = location.search
-    // 解析路径：/stage/00, /topic/00/01, /article/00/01/1
-    if (path === '/' || path === '/overview') {
-      setView('overview')
-    } else if (path === '/admin') {
-      setView('admin')
-    } else if (path === '/admin/users') {
-      setView('admin-users')
-    } else if (path === '/profile') {
-      setView('profile')
-    } else if (path.startsWith('/stage/')) {
-      const stageId = path.split('/')[2]
-      setView(`stage:${stageId}`)
-    } else if (path.startsWith('/topic/')) {
+  //    有未保存修改时统一拦截：先还原地址栏，再弹统一确认，确认后才切换视图
+  const urlToView = (path) => {
+    if (path === '/' || path === '/overview') return 'overview'
+    if (path === '/admin') return 'admin'
+    if (path === '/admin/users') return 'admin-users'
+    if (path === '/profile') return 'profile'
+    if (path === '/forms') return 'forms'
+    if (path === '/p0') return 'p0'
+    if (path === '/pending') return 'pending'
+    if (path === '/recent') return 'recent'
+    if (path.startsWith('/stage/')) return `stage:${path.split('/')[2]}`
+    if (path.startsWith('/topic/')) {
       const parts = path.split('/').filter(Boolean) // ['topic', '00', '01']
-      if (parts.length >= 3) setView(`topic:${parts[1]}:${parts[2]}`)
-    } else if (path.startsWith('/article/')) {
-      const parts = path.split('/').filter(Boolean) // ['article', '00', '01', '1']
-      if (parts.length >= 4) setView(`article:${parts[1]}:${parts[2]}:${parts[3]}`)
-    } else if (path.startsWith('/node/')) {
-      const nodeId = path.split('/')[2]
-      setView(`node:${nodeId}`)
-    } else if (path === '/forms') {
-      setView('forms')
-    } else if (path === '/p0') {
-      setView('p0')
-    } else if (path === '/pending') {
-      setView('pending')
-    } else if (path === '/recent') {
-      setView('recent')
+      return parts.length >= 3 ? `topic:${parts[1]}:${parts[2]}` : null
     }
+    if (path.startsWith('/article/')) {
+      const parts = path.split('/').filter(Boolean) // ['article', '00', '01', '1']
+      return parts.length >= 4 ? `article:${parts[1]}:${parts[2]}:${parts[3]}` : null
+    }
+    if (path.startsWith('/node/')) return `node:${path.split('/')[2]}`
+    return null
+  }
+
+  useEffect(() => {
+    const target = urlToView(location.pathname)
+    if (!target) return
+    const guard = leaveGuardRef.current
+    if (guard && guard.isEditing && target !== view) {
+      if (guard.isSaving) {
+        setAppToast('正在保存，请稍候')
+        routerNavigate(viewToUrl(view))
+        return
+      }
+      if (guard.isDirty) {
+        // 先把地址栏还原到当前文章，保证视图与 URL 一致
+        routerNavigate(viewToUrl(view))
+        ;(async () => {
+          const ok = await confirmLeave()
+          if (ok) {
+            bypassLeaveGuardRef.current = true
+            navigate(target)
+          }
+        })()
+        return
+      }
+    }
+    setView(target)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [location.pathname])
 
@@ -10448,14 +11670,26 @@ export default function App() {
     runQueuedStorageCleanup()
   }, [user])
 
-  // 路由守卫：未登录 → /login；已登录访问 /login → /
+  // 路由守卫：未登录 → /login（暂存深链，登录后回跳）；已登录 → 消费回跳目标或回总览
   useEffect(() => {
     if (!isSupabaseConfigured || !authReady) return
-    if (!user && !isLoginPath) {
+    if (!user) {
+      if (isLoginPath) return
+      // 未登录访问深链：先记住目标路径，登录成功后原路返回（普通页面不覆盖、不清除，交给时效控制）
+      if (isAppRoutePath(location.pathname)) {
+        saveReturnTo(`${location.pathname}${location.search || ''}`)
+      }
       routerNavigate('/login', { replace: true })
-    } else if (user && isLoginPath) {
-      routerNavigate('/', { replace: true })
+      return
     }
+    // 已登录：只要还存在未消费的回跳目标就回到该页面（只回跳一次）。
+    // 不依赖当前是否停在 /login——登录流程可能把地址重置成 /，此时同样要回跳。
+    const target = consumeReturnTo()
+    if (target) {
+      routerNavigate(target, { replace: true })
+      return
+    }
+    if (isLoginPath) routerNavigate('/', { replace: true })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isSupabaseConfigured, authReady, user, isLoginPath])
 
@@ -10511,6 +11745,7 @@ export default function App() {
       if (wsRows) {
         wsRowsCache = wsRows
         setWorkspaces(wsRows) // null=请求失败，保留旧值不覆盖；[]=真删空，同步清空
+        setWorkspacesLoaded(true) // 已完成一次真实拉取（含「确实为空」）
       } else {
         wsRowsCache = workspaces // 失败时用当前 state 兜底写缓存
       }
@@ -10568,6 +11803,8 @@ export default function App() {
           objectPath: r.storage_path || '',
           view: 'forms',
           downloadable: !!r.file_url,
+          // 供「手边表单」等列表标注「未解析正文」
+          hasContent: !!String(r.search_text || '').trim(),
           source: 'kb_stage_resources',
         }))
       setUploadedForms(stageResourceEntries)
@@ -10626,8 +11863,14 @@ export default function App() {
   // Loading 永不复位。这里把它和页面可见性生命周期接上：切走即中断、切回即复位并静默刷新一次。
   useEffect(() => {
     if (!user) return
+    // 刷新 / 关闭页面时浏览器自己会中断在途请求，此时再主动 abort 只会多出一批 net::ERR_ABORTED 日志
+    let unloading = false
+    const markUnloading = () => { unloading = true }
+    window.addEventListener('pagehide', markUnloading)
+    window.addEventListener('beforeunload', markUnloading)
     const onVisibility = () => {
       if (document.hidden) {
+        if (unloading) return
         // 切走：主动中止在途 Supabase 请求，并让旧 token 失效，晚回包直接丢弃
         abortAllRequests()
         switchLockRef.current++
@@ -10636,6 +11879,7 @@ export default function App() {
       } else {
         // 切回：先兜底复位所有遮罩（后台期间 8s 定时器可能被浏览器节流而延迟触发），
         // 再静默刷新当前端数据；5 分钟内有缓存时直接秒出，不发网络请求
+        unloading = false
         setSwitchLoading(false)
         setIsInitialLoading(false)
         setUploadedFormsLoading(false)
@@ -10643,7 +11887,11 @@ export default function App() {
       }
     }
     document.addEventListener('visibilitychange', onVisibility)
-    return () => document.removeEventListener('visibilitychange', onVisibility)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('pagehide', markUnloading)
+      window.removeEventListener('beforeunload', markUnloading)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentPlatform, user])
 
@@ -10658,6 +11906,7 @@ export default function App() {
     setOverviewStats(null)
     setDynamicCategories([])
     setWorkspaces([])
+    setWorkspacesLoaded(false)
   }
 
   // 把持久缓存快照直接灌回状态（二次登录秒出；快照含 workspaces，避免误判为引导页）
@@ -10699,6 +11948,8 @@ export default function App() {
             .forEach((k) => localStorage.removeItem(k))
         } catch {}
       }
+      // 拉取成功（含「确实为空」）才算工作空间就绪；请求失败保持 false，避免误弹回总览
+      if (!wsLoadFailed) setWorkspacesLoaded(true)
       let target = null
       // 1) 优先按用户偏好 active_workspace_id（workspace_id）定位工作空间
       if (pref?.active_workspace_id && wsList.some((w) => w.id === pref.active_workspace_id)) {
@@ -10772,6 +12023,8 @@ export default function App() {
           objectPath: r.storage_path || '',
           view: 'forms',
           downloadable: !!r.file_url,
+          // 供「手边表单」等列表标注「未解析正文」
+          hasContent: !!String(r.search_text || '').trim(),
           source: 'kb_stage_resources',
         }))
       setUploadedForms(stageResourceEntries)
@@ -10898,12 +12151,28 @@ export default function App() {
     setOverviewStats(null)
     setDynamicCategories([])
     setUser(null)
+    // 主动退出：清掉未登录深链的回跳目标，避免下次登录被带到别人/旧的页面
+    clearReturnTo()
     // 4) 清空 treeStore（Zustand）里的目录树 + 其内部缓存
     useTreeStore.getState().resetAll()
     routerNavigate('/login', { replace: true })
   }
 
-  const navigate = (v, category) => {
+  const navigate = async (v, category) => {
+    // 统一离开守卫：面包屑 / 左侧菜单 / 文档链接 / 退出登录等所有跳转都先过这里
+    const bypassGuard = bypassLeaveGuardRef.current
+    bypassLeaveGuardRef.current = false
+    const guard = leaveGuardRef.current
+    if (!bypassGuard && guard && guard.isEditing && v !== view) {
+      if (guard.isSaving) {
+        setAppToast('正在保存，请稍候')
+        return
+      }
+      if (guard.isDirty) {
+        const ok = await confirmLeave()
+        if (!ok) return
+      }
+    }
     if (v === 'logout') {
       handleLogout()
       return
@@ -10915,14 +12184,34 @@ export default function App() {
     if (v === 'forms') setFormsCategory(typeof category === 'string' ? category : null)
     else setFormsCategory(null)
     setView(v)
-    // 同步 URL（不重复 push，如果 URL 已经相同则跳过）
+    // 同步 URL（不重复 push，如果 URL 已经相同则跳过；用 ref 取最新路径，避免异步场景闭包过期）
     const url = viewToUrl(v)
-    if (location.pathname !== url) {
+    if (pathnameRef.current !== url) {
       routerNavigate(url)
     }
   }
 
   const goOverview = () => navigate('overview')
+
+  // 左侧搜索：从「无关键词」切到「有关键词」会卸载文章编辑页，同样走统一离开守卫
+  const handleSearch = async (next) => {
+    const nextText = String(next || '')
+    const enteringSearch = nextText.trim().length > 0 && search.trim().length === 0
+    if (enteringSearch) {
+      const guard = leaveGuardRef.current
+      if (guard && guard.isEditing) {
+        if (guard.isSaving) {
+          setAppToast('正在保存，请稍候')
+          return
+        }
+        if (guard.isDirty) {
+          const ok = await confirmLeave()
+          if (!ok) return
+        }
+      }
+    }
+    setSearch(nextText)
+  }
 
   // 删除工作空间成功后：清空残留状态、回退/切换激活端、切回总览切断子路由（由管理中心删除流程调用）
   const handleWorkspaceDeleted = async (deletedPlatform) => {
@@ -10945,6 +12234,7 @@ export default function App() {
       // 2) 刷新工作空间列表（currentWorkspace 立即重算；侧边栏下拉同步更新）
       const rows = (await fetchWorkspaces()) || []
       setWorkspaces(rows)
+      setWorkspacesLoaded(true)
       // 3) 删除的是当前激活端：回退到剩余首个工作空间（触发 [currentPlatform] effect 重新加载）
       if (isCurrentDeleted && rows.length > 0 && rows[0]?.platform) {
         _setCurrentPlatform(rows[0].platform)
@@ -10966,12 +12256,14 @@ export default function App() {
   // 注意：管理中心（view === 'admin'）是无工作空间时唯一需要进入的页面，
   // 它本身就是用来创建第一个端的入口，因此绝不能被这个守卫弹回总览。
   useEffect(() => {
-    if (!authReady || isInitialLoading) return
+    // 工作空间列表尚未完成首次真实拉取时（冷启动/深链首帧）不做判断，
+    // 否则会把「加载中的空数组」误当成「确实没有工作空间」，把深链页面弹回总览
+    if (!authReady || isInitialLoading || !workspacesLoaded) return
     if (workspaces.length === 0 && view !== 'overview' && view !== 'admin' && view !== 'admin-users') {
       navigate('overview')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workspaces.length, view, authReady, isInitialLoading])
+  }, [workspaces.length, workspacesLoaded, view, authReady, isInitialLoading])
 
   // 顶栏标题：node:xxx 时优先用 NodeDetailView 拉取到的真实节点名，未拉到前留空（内容区已有 LoadingDots）
   // 搜索时留空，因为 SearchView 内部已渲染「搜索结果」标题，避免重复
@@ -11035,6 +12327,8 @@ export default function App() {
               useTreeStore.getState().invalidateTreeCache(currentPlatform)
             }
             refreshOverviewStatsSilent()
+            // 资源可能勾选了 P0 必查：刷新 P0 自查自动汇入与侧边栏角标
+            setSidebarRefreshSignal((n) => n + 1)
           }}
           onResourceDeleted={({ id, nodeId }) => {
             setUploadedForms((prev) => prev.filter((f) => f.id !== id))
@@ -11043,6 +12337,7 @@ export default function App() {
               useTreeStore.getState().invalidateTreeCache(currentPlatform)
             }
             refreshOverviewStatsSilent()
+            setSidebarRefreshSignal((n) => n + 1)
           }}
           onResourceCategoriesChanged={refreshOverviewStatsSilent}
           onTopicsChanged={refreshOverviewStatsSilent}
@@ -11124,6 +12419,7 @@ export default function App() {
           onBack={() => navigate(backTarget)}
           onNavigate={navigate}
           notify={setAppToast}
+          onDataChanged={() => setSidebarRefreshSignal((n) => n + 1)}
         />
       )
     }
@@ -11141,6 +12437,9 @@ export default function App() {
           onBack={() => navigate(`topic:${stageNo}:${topicNo}`)}
           onNavigate={navigate}
           notify={setAppToast}
+          onDataChanged={() => setSidebarRefreshSignal((n) => n + 1)}
+          leaveGuardRef={leaveGuardRef}
+          confirmLeave={confirmLeave}
         />
       )
     }
@@ -11163,7 +12462,7 @@ export default function App() {
             activeView={view}
             onNavigate={navigate}
             search={search}
-            onSearch={setSearch}
+            onSearch={handleSearch}
             notify={setAppToast}
             formCount={uploadedForms.length}
             overviewStats={overviewStats}

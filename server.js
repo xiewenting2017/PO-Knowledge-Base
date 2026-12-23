@@ -364,13 +364,39 @@ app.post('/api/admin/users/:id/status', requireAdmin, async (req, res) => {
 // 本地文件存储 API（替代 Supabase Storage）
 // ============================================================
 
+// 知识库附件格式策略（与前端 accept 同一口径）：
+// - pdf/docx/doc/xlsx/xls/csv/md/txt/pptx/ppt 走正文解析（doc/ppt 仅作附件保存）
+// - 图片类覆盖封面图 / 正文图片 / 富文本插图的既有上传入口
+// - 其余格式允许作为附件上传（不解析正文），仅拦截可执行 / 脚本类文件
+const STORAGE_BLOCKED_EXTS = new Set([
+  'exe', 'com', 'bat', 'cmd', 'msi', 'scr', 'vbs', 'vbe', 'js', 'jse',
+  'ps1', 'sh', 'dll', 'jar', 'hta', 'reg', 'apk',
+])
+const STORAGE_UPLOAD_MAX_MB = 20
+
 const storageUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 50 * 1024 * 1024 }, // 50MB
+  limits: { fileSize: STORAGE_UPLOAD_MAX_MB * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const ext = (path.extname(normalizeFilename(file.originalname || '')) || '').replace(/^\./, '').toLowerCase()
+    if (STORAGE_BLOCKED_EXTS.has(ext)) {
+      return cb(new Error(`不支持上传可执行文件（.${ext}）`))
+    }
+    cb(null, true)
+  },
 })
 
 // 上传：POST /api/storage/upload  multipart: file + objectPath
-app.post('/api/storage/upload', storageUpload.single('file'), async (req, res) => {
+// multer 的错误（超限 / 格式不允许）需要在路由内转成 JSON，否则会落到默认 HTML 错误页
+app.post('/api/storage/upload', (req, res, next) => {
+  storageUpload.single('file')(req, res, (err) => {
+    if (!err) return next()
+    const msg = err.code === 'LIMIT_FILE_SIZE'
+      ? `文件不能超过 ${STORAGE_UPLOAD_MAX_MB}MB，请压缩后重试`
+      : (err.message || '文件上传失败')
+    return res.status(400).json({ error: msg })
+  })
+}, async (req, res) => {
   // 客户端在等待响应期间断开（超时 / 关闭弹窗 / 切后台）时，前端不会再去写数据库，
   // 此时刚写入存储的对象必须清理，否则会留下「存储有对象、库里无记录」的半条数据。
   let clientGone = false
@@ -436,9 +462,14 @@ const FILE_MIME_BY_EXT = {
   svg: 'image/svg+xml',
   bmp: 'image/bmp',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  doc: 'application/msword',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  xls: 'application/vnd.ms-excel',
+  csv: 'text/csv; charset=utf-8',
   md: 'text/markdown; charset=utf-8',
   txt: 'text/plain; charset=utf-8',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  ppt: 'application/vnd.ms-powerpoint',
 }
 // 把 kb_stage_resources 记录里的 storage_path / file_url 映射为真实物理文件路径：
 // 兼容相对路径、绝对 URL、/storage/attachments 前缀、中文/空格 URL 编码不一致、历史遗留目录等
@@ -815,6 +846,8 @@ async function ragRetrieve(user_id, platform, question) {
         fileName: r.file_name || r.name || '',   // 供前端在线预览取扩展名判断格式
         fileType: r.file_type || '',
         fileUrl: r.file_url || r.storage_path || '',
+        // 是否具备可检索正文：前端来源卡片据此标注「未解析正文」
+        hasContent: String(r.search_text || '').trim().length > 0,
         content: String(r.search_text || '').slice(0, 800),
         score,
       })
@@ -1322,8 +1355,8 @@ const upload = multer({
   storage,
   limits: { fileSize: 20 * 1024 * 1024 }, // 20MB
   fileFilter: (req, file, cb) => {
-    const ok = /\.(docx|xlsx|md)$/i.test(normalizeFilename(file.originalname))
-    cb(ok ? null : new Error('仅支持 .docx / .xlsx / .md'), ok)
+    const ok = /\.(docx|doc|xlsx|xls|csv|md|txt|pdf|pptx|ppt|png|jpe?g|webp)$/i.test(normalizeFilename(file.originalname))
+    cb(ok ? null : new Error('仅支持文档 / 表格 / PDF / PPT / 文本 / 图片格式'), ok)
   },
 })
 

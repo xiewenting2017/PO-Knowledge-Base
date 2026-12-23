@@ -35,9 +35,12 @@ export function loadP0Checklist(userId, platform) {
     // 移除遗留模块（双保险）
     groups = groups.filter((g) => !legacyKeys.has(g.key))
 
+    // 归类关系只保留指向当前仍存在模块的项，避免模块被删除后条目
+    // 同时不出现在模块与自动汇入中、却仍被顶部统计计入
+    const validGroupKeys = new Set(groups.map((g) => g.key))
     const assignments = parsed.assignments && typeof parsed.assignments === 'object' ? { ...parsed.assignments } : {}
     Object.keys(assignments).forEach((k) => {
-      if (legacyKeys.has(assignments[k])) delete assignments[k]
+      if (legacyKeys.has(assignments[k]) || !validGroupKeys.has(assignments[k])) delete assignments[k]
     })
 
     const customItems = Array.isArray(parsed.customItems)

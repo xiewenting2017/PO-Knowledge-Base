@@ -371,11 +371,21 @@ const storageUpload = multer({
 
 // 上传：POST /api/storage/upload  multipart: file + objectPath
 app.post('/api/storage/upload', storageUpload.single('file'), async (req, res) => {
+  // 客户端在等待响应期间断开（超时 / 关闭弹窗 / 切后台）时，前端不会再去写数据库，
+  // 此时刚写入存储的对象必须清理，否则会留下「存储有对象、库里无记录」的半条数据。
+  let clientGone = false
+  res.on('close', () => { if (!res.writableEnded) clientGone = true })
   try {
     if (!UPLOADS_ENABLED) return res.status(503).json({ error: '当前环境未启用文件上传' })
     if (!req.file) return res.status(400).json({ error: '未收到文件' })
     const objectPath = req.body?.objectPath || req.file.originalname
     const saved = await storageSave(objectPath, req.file.buffer, req.file.mimetype)
+    if (clientGone) {
+      try { await storageRemove(saved.path || objectPath) } catch (cleanupErr) {
+        console.warn('[storage] 客户端已断开，清理上传对象失败:', cleanupErr?.message)
+      }
+      return
+    }
     res.json(saved)
   } catch (e) {
     res.status(400).json({ error: e.message })
@@ -545,14 +555,16 @@ app.get('/api/files/:id', async (req, res) => {
 
 // ============ AI RAG 问答（DeepSeek / OpenAI 兼容协议） ============
 // 接口：POST /api/ai/rag-answer
-// 请求体：{ question: string, user_id: string, platform: string, stream?: boolean }
-//   - user_id + platform 共同锁定「当前用户 + 当前工作空间」，每次提问独立检索，不带历史上下文
+// 请求体：{ question: string, user_id: string, platform: string, stream?: boolean, sources?: 临时图片来源[],
+//          history?: {role:'user'|'assistant', content:string}[], imageContext?: {fileName, description} }
+//   - user_id + platform 共同锁定「当前用户 + 当前工作空间」
+//   - history / imageContext 为多轮对话可选字段：追问时按规则重写检索 query，并把 history 一并送 LLM
 //   - stream=true  ：SSE 流式返回（{type:'token'} / {type:'done'} / {type:'fallback'}）
 //   - stream=false ：一次性 JSON（评测脚本 rag-eval.mjs 使用）
 // 说明：API Key 只在后端 .env 中读取，绝不暴露给前端。
 // 行为：
 //   1) 服务端按 user_id+platform 检索 kb_articles + kb_stage_resources，top 5 片段，1s 内完成
-//   2) top 片段得分低于阈值（MIN_TOP_SCORE=6）或无命中 → 不调 LLM，直接返回「知识库中未找到相关信息」
+//   2) top 片段得分低于阈值（MIN_TOP_SCORE=6）或无命中 → 不调 LLM，直接返回「知识库中未找到相关信息」（有效临时图片除外）
 //   3) 拼 system prompt（强制只依据资料、每条结论标注 [n] 来源），调用 {LLM_BASE_URL}/chat/completions
 //      stream: true，整体 8s 超时（首字超时与总超时均受此约束）
 //   4) LLM 输出若未包含任何 [n] 引用，或引用编号超出 1..N → 强制替换为拒答文案；
@@ -692,6 +704,42 @@ function ragIsKeywordQuery(question) {
   return RAG_FILE_EXT_RE.test(noSpace) && noSpace.length <= 40      // 仅文件名：需求池.xlsx
 }
 
+// ---- 多轮对话：历史清洗 + 追问检索 query 重写（规则拼接，不额外调 LLM） ----
+const RAG_HISTORY_MAX = 10               // 最多接收 10 条历史
+const RAG_HISTORY_SEND = 6               // 送 LLM 的最近 6 条
+const RAG_HISTORY_ITEM_MAX_CHARS = 500   // 单条历史截断，避免 prompt 膨胀
+// 指代词 / 承接词：命中或问题过短即视为追问，需要结合上文检索
+const RAG_FOLLOWUP_WORDS = ['那', '这', '它', '上面', '刚才', '前面', '还有', '呢', '再', '继续']
+
+function ragNormalizeHistory(raw) {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && String(m.content || '').trim())
+    .map((m) => ({ role: m.role, content: String(m.content).trim().slice(0, RAG_HISTORY_ITEM_MAX_CHARS) }))
+    // 拒答句不含任何上下文信息，留在历史里会诱导模型继续拒答 → 直接丢弃
+    .filter((m) => !(m.role === 'assistant' && m.content.includes(RAG_NO_ANSWER_KEY)))
+    .slice(-RAG_HISTORY_MAX)
+}
+
+function ragIsFollowUp(question) {
+  const q = String(question || '').trim()
+  if (!q) return false
+  if (q.replace(/\s+/g, '').length <= 12) return true
+  return RAG_FOLLOWUP_WORDS.some((w) => q.includes(w))
+}
+
+// 追问时把「当前问题 + 上一轮用户问题 + 图片文件名」拼成检索 query，其余情况原样返回
+function ragRewriteQuery(question, history, imageContext) {
+  const q = String(question || '').trim()
+  if (!ragIsFollowUp(q) || !Array.isArray(history) || history.length === 0) return q
+  const lastUser = [...history].reverse().find((m) => m.role === 'user' && String(m.content || '').trim())
+  const parts = [q]
+  if (lastUser) parts.push(String(lastUser.content).trim())
+  const imgName = String(imageContext?.fileName || '').trim()
+  if (imgName && !parts.join(' ').includes(imgName)) parts.push(imgName)
+  return parts.join(' ')
+}
+
 // 服务端检索：kb_articles + kb_stage_resources，按 user_id+platform 过滤，返回 top 片段（含 score）
 async function ragRetrieve(user_id, platform, question) {
   const t0 = Date.now()
@@ -793,7 +841,7 @@ function ragValidateCitations(content, sourceCount) {
 
 // 把片段拼成 system prompt（[1]..[N] 编号，强制引用）
 // 参考资料只取片段正文，不再用 summary/title 兜底，避免「只有标题」被当成答案依据
-function ragBuildSystemPrompt(top, question) {
+function ragBuildSystemPrompt(top, question, { hasTemporaryImage = false, isFollowUp = false } = {}) {
   const contextText = top.map((s, i) => {
     const idx = i + 1
     const title = String(s?.title || '').trim()
@@ -803,10 +851,21 @@ function ragBuildSystemPrompt(top, question) {
   return [
     '你是产品知识库的问答助手。严格遵守以下规则：',
     '【最高优先级：无答案只输出一句话】',
-    '0. 先判断「参考资料」能否回答用户的问题：',
-    '   - 能回答（资料正文里有与问题直接相关、可支撑答案的内容）：只依据资料作答并标注 [n]，不要解释资料本身，也不要说明资料缺什么。',
-    '   - 不能回答（资料与问题无关，或只是出现了相同词、相近标题、摘要，正文里没有可支撑答案的内容）：必须且只能原样输出这一句：知识库中未找到相关信息。',
+    // 带图提问：图片即用户本次提供的资料，问题一律优先按「针对这张图片」理解，不再走「问知识库→没有就拒答」的判定
+    ...(hasTemporaryImage ? [
+      '0. 本次提问附带用户刚上传的图片，参考资料第 [1] 条就是这张图片的识别结果（概览 + 完整识别），属于用户自己提供的资料。',
+      '   - 用户的问题一律优先理解为「针对这张图片」的提问；即使句子里出现「知识库」「当前知识库」等字样，也不要当作查询知识库目录或文档，仍以第 [1] 条图片内容为准。',
+      '   - 你必须依据第 [1] 条图片内容作答并标注 [1]，本条规则下禁止输出「知识库中未找到相关信息」，禁止拒答。',
+      '   - 若图片内容没有直接覆盖问题细节，就先回答图片中与之最相关的内容，再用一句话说明未覆盖的部分，不得整段拒答。',
+    ] : [
+      '0. 先判断「参考资料」能否回答用户的问题：',
+      '   - 能回答（资料正文里有与问题直接相关、可支撑答案的内容）：只依据资料作答并标注 [n]，不要解释资料本身，也不要说明资料缺什么。',
+      '   - 不能回答（资料与问题无关，或只是出现了相同词、相近标题、摘要，正文里没有可支撑答案的内容）：必须且只能原样输出这一句：知识库中未找到相关信息。',
+    ]),
     '   判为「不能回答」时，禁止解释原因、禁止列举或引用相关资料、禁止推荐补充文档、禁止推测、禁止任何延伸说明，不得输出列表或来源推荐。',
+    ...(isFollowUp ? [
+      '   - 追问例外（优先于上一条）：当前问题是承接上文的追问时，只要参考资料里出现了追问对象（如「优先级」）的说明，就按「能回答」处理，用一句话说明资料覆盖到的做法并标注 [1]，不得输出拒答句。',
+    ] : []),
     '【内容规则】',
     '1. 只能依据下方「参考资料」回答，不允许使用参考资料以外的知识、常识或推测补充内容。',
     '2. 禁止推测、补全、编造，禁止把「看起来相关」的概念拼成答案。',
@@ -818,6 +877,11 @@ function ragBuildSystemPrompt(top, question) {
     '7. 最多 5 个要点；信息多时归类合并，不要超过 5 条。',
     '8. 只在关键结论或段落末尾标一次引用 [编号]，不要每个词后面都标。',
     '9. 不要输出 Markdown 表格、代码块、标题井号；除了 **加粗** 与 - 列表外，不要用其他 Markdown 语法。',
+    '【对话历史规则】',
+    '10. 若用户当前问题是追问（如「那负责人呢」），结合「对话历史」理解指代与上文；但事实依据仍只能来自下方「参考资料」，历史里助手的回答不得当作资料来源。',
+    ...(isFollowUp ? [
+      '11. 当前问题是承接上文的追问：若参考资料覆盖了追问点的部分内容（例如只列出字段、没有给出方法），按规则 4 用一句话说明覆盖到哪、未覆盖什么，并标注 [1]；不要直接输出「知识库中未找到相关信息」。',
+    ] : []),
     '',
     '【参考资料】',
     contextText,
@@ -825,7 +889,7 @@ function ragBuildSystemPrompt(top, question) {
 }
 
 // 调用 DeepSeek（OpenAI 兼容），支持 stream；通过 onToken 回调逐 token 吐出
-async function ragCallLlm({ apiKey, llmUrl, model, systemPrompt, question, stream, onToken, timeoutMs }) {
+async function ragCallLlm({ apiKey, llmUrl, model, systemPrompt, question, history, stream, onToken, timeoutMs }) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   let firstTokenAt = null
@@ -840,6 +904,7 @@ async function ragCallLlm({ apiKey, llmUrl, model, systemPrompt, question, strea
         model,
         messages: [
           { role: 'system', content: systemPrompt },
+          ...((history || []).slice(-RAG_HISTORY_SEND)),
           { role: 'user', content: question },
         ],
         temperature: 0.2,
@@ -909,15 +974,35 @@ const VLM_DEFAULT_MODEL = 'qwen3-vl-flash'
 const VLM_TIMEOUT_MS = 20000
 // 单张图片 base64 上限 8MB，超过直接拒绝，避免 VLM 侧超限
 const VLM_MAX_BASE64_LEN = 8 * 1024 * 1024
+// 一次调用输出两段：【概览】用于对话区展示（精简、有重点），【完整识别】用于入库检索与折叠查看
 const VLM_PROMPT = [
-  '描述这张图片，供知识库全文检索使用，要求：',
-  '1. 说明图片主体的内容与用途；',
-  '2. 原样抄录图片中所有可见文字，不要改写、翻译或省略；',
-  '3. 如果有表格，说明表头、行列结构以及每行的关键信息；',
-  '4. 如果有流程、箭头、层级关系，说明各节点及先后/从属关系；',
-  '5. 只描述看得见的内容，看不清或不确定的不要编造。',
-  '输出纯文本，不要 Markdown 表格、不要代码块、不要标题井号。',
+  '请阅读这张图片，严格按下面两段格式输出纯文本（不要 Markdown 表格、不要代码块、不要标题井号）：',
+  '',
+  '【概览】',
+  '1. 第一行用 1 句话概括图片主题；',
+  '2. 接着用 3-5 条「- 要点」写出核心信息，每条不超过 30 字；',
+  '3. 如能看出用户痛点或优化机会，用「- 痛点：」「- 优化：」各最多 3 条，每条不超过 30 字；',
+  '4. 概览部分禁止逐字抄录全文，只提炼重点；看不清或不确定的内容不要写，严禁编造。',
+  '',
+  '【完整识别】',
+  '5. 原样抄录图片中所有可见文字，不要改写、翻译或省略（供知识库全文检索使用）；',
+  '6. 如果有表格，说明表头、行列结构以及每行的关键信息；',
+  '7. 如果有流程、箭头、层级关系，说明各节点及先后/从属关系；',
+  '8. 只描述看得见的内容，看不清或不确定的不要编造。',
 ].join('\n')
+
+// 按标记把模型输出切成「概览 / 完整识别」；模型没按格式输出时兜底：前 6 行当概览，全文当完整识别
+function vlmSplitSummary(rawText) {
+  const raw = String(rawText || '').trim()
+  if (raw.includes('【完整识别】')) {
+    const [head, ...rest] = raw.split('【完整识别】')
+    const summary = head.replace('【概览】', '').trim()
+    const detail = rest.join('【完整识别】').trim()
+    if (summary && detail) return { summary, detail }
+  }
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+  return { summary: lines.slice(0, 6).join('\n'), detail: raw }
+}
 
 // 调用 VLM 描述图片；任何异常都不抛出，统一返回 { ok:false, error }
 async function vlmDescribeImage({ base64, mimeType }) {
@@ -964,14 +1049,18 @@ async function vlmDescribeImage({ base64, mimeType }) {
       return { ok: false, error: 'VLM_FAILED', httpStatus: resp.status }
     }
     const data = await resp.json()
-    const text = String(data?.choices?.[0]?.message?.content || '').trim()
+    const rawText = String(data?.choices?.[0]?.message?.content || '').trim()
     clearTimeout(timer)
-    if (!text) {
+    if (!rawText) {
       console.warn('[ai/describe-image] VLM 返回空内容:', { model, 耗时ms: Date.now() - t0 })
       return { ok: false, error: 'EMPTY_RESULT' }
     }
-    console.log('[ai/describe-image] VLM 成功:', { model, 字数: text.length, 耗时ms: Date.now() - t0 })
-    return { ok: true, text, model }
+    // text 仍为完整识别内容（入库 search_text / 检索召回语义不变），summary 为对话区默认展示的精简概览
+    const { summary, detail } = vlmSplitSummary(rawText)
+    console.log('[ai/describe-image] VLM 成功:', {
+      model, 总字数: rawText.length, 概览字数: summary.length, 完整字数: detail.length, 耗时ms: Date.now() - t0,
+    })
+    return { ok: true, text: detail, summary, model }
   } catch (e) {
     clearTimeout(timer)
     const isTimeout = e?.name === 'AbortError'
@@ -991,7 +1080,7 @@ app.post('/api/ai/describe-image', async (req, res) => {
       return res.status(413).json({ ok: false, error: 'IMAGE_TOO_LARGE' })
     }
     const r = await vlmDescribeImage({ base64, mimeType })
-    return res.json(r.ok ? { ok: true, text: r.text, model: r.model } : { ok: false, error: r.error })
+    return res.json(r.ok ? { ok: true, text: r.text, summary: r.summary, model: r.model } : { ok: false, error: r.error })
   } catch (e) {
     console.error('[ai/describe-image] 异常:', e?.message || e)
     return res.json({ ok: false, error: 'VLM_FAILED' })
@@ -1006,16 +1095,65 @@ app.post('/api/ai/rag-answer', async (req, res) => {
     const user_id = String(req?.authUser?.id || req?.body?.user_id || '').trim()
     const platform = String(req?.body?.platform || '').trim()
     const wantStream = req?.body?.stream === true
+    // 多轮对话：history 只取 role/content，imageContext 只取文件名 + VLM 描述；缺省即等价单轮问答
+    const history = ragNormalizeHistory(req?.body?.history)
+    const imageContext = {
+      fileName: String(req?.body?.imageContext?.fileName || '').trim().slice(0, 255),
+      description: String(req?.body?.imageContext?.description || '').trim().slice(0, 4000),
+    }
+    const isFollowUp = ragIsFollowUp(question) && history.length > 0
+
+    // 仅接收 AI 助手本次上传的临时图片；后端重建字段，不信任客户端传入的检索结果或持久化文件信息
+    const rawTemporaryImage = Array.isArray(req?.body?.sources)
+      ? req.body.sources.find((s) => s?.sourceType === 'temporary-image' && s?.temporary === true && String(s?.content || '').trim())
+      : null
+    let temporaryImage = null
+    if (rawTemporaryImage) {
+      const fileName = String(rawTemporaryImage.fileName || rawTemporaryImage.title || '上传图片').trim().slice(0, 255)
+      temporaryImage = {
+        type: 'resource',
+        sourceType: 'temporary-image',
+        temporary: true,
+        id: String(rawTemporaryImage.id || `temp-image-${Date.now()}`).trim().slice(0, 120),
+        title: fileName,
+        summary: fileName,
+        category: '临时图片',
+        fileName,
+        fileType: String(rawTemporaryImage.fileType || '').trim().slice(0, 100),
+        fileUrl: '',
+        content: String(rawTemporaryImage.content || '').trim().slice(0, 4000),
+        score: RAG_MIN_TOP_SCORE,
+      }
+    } else if (imageContext.description) {
+      // 同一会话内对图片的追问（本轮没再传图）：沿用上一次的临时描述，保证 [1] 引用仍指向该图片
+      temporaryImage = {
+        type: 'resource',
+        sourceType: 'temporary-image',
+        temporary: true,
+        id: `temp-image-session`,
+        title: imageContext.fileName || '上传图片',
+        summary: imageContext.fileName || '上传图片',
+        category: '临时图片',
+        fileName: imageContext.fileName || '上传图片',
+        fileType: '',
+        fileUrl: '',
+        content: imageContext.description,
+        score: RAG_MIN_TOP_SCORE,
+      }
+    }
 
     if (!question) return res.status(400).json({ error: '缺少 question' })
     if (!user_id || !platform) {
       return res.status(400).json({ error: '缺少 user_id 或 platform（每次提问必须按当前用户+工作空间独立检索）' })
     }
 
-    // 1) 服务端检索（1s 内完成）
-    const { top, allCount, elapsed: retrieveMs } = await ragRetrieve(user_id, platform, question)
+    // 1) 服务端检索（1s 内完成）；追问时用重写后的 query 检索；临时图片仅加入本次上下文，不参与检索评分、不写数据库
+    const retrievalQuery = ragRewriteQuery(question, history, imageContext)
+    const { top: retrievedTop, allCount, elapsed: retrieveMs } = await ragRetrieve(user_id, platform, retrievalQuery)
+    const top = temporaryImage ? [temporaryImage, ...retrievedTop].slice(0, RAG_TOP_K) : retrievedTop
     console.log('[ai/rag-answer] 检索:', {
-      user_id, platform, question, 片段数: top.length, 命中总数: allCount, 检索耗时ms: retrieveMs,
+      user_id, platform, question, 检索query: retrievalQuery, 追问: isFollowUp, 历史条数: history.length,
+      片段数: top.length, 命中总数: allCount, 检索耗时ms: retrieveMs, 临时图片: !!temporaryImage,
     })
 
     // 2) 纯附件检索模式：不调 LLM，直接返回命中的附件卡片
@@ -1025,7 +1163,7 @@ app.post('/api/ai/rag-answer', async (req, res) => {
     const resourceHits = top.filter((s) => s.type === 'resource')
     const hasUsableBody = top.some(ragHasBody)
     const attachmentOnlyHits = resourceHits.length > 0 && !hasUsableBody
-    if (resourceHits.length > 0 && (ragIsKeywordQuery(question) || attachmentOnlyHits)) {
+    if (!temporaryImage && resourceHits.length > 0 && (ragIsKeywordQuery(question) || attachmentOnlyHits)) {
       console.log('[ai/rag-answer] 纯附件检索模式', {
         question, 附件命中: resourceHits.length, 仅附件命中: attachmentOnlyHits,
       })
@@ -1044,7 +1182,7 @@ app.post('/api/ai/rag-answer', async (req, res) => {
     //    附件（kb_stage_resources）的 search_text 可能为空，只有标题/文件名时不得作为回答依据
     //    sources 为空，或 sources 的 content / search_text 全部为空 → 一律只返回固定文案，不做任何延伸
     const usable = top.filter(ragHasBody)
-    if (top.length === 0 || top[0].score < RAG_MIN_TOP_SCORE || usable.length === 0) {
+    if ((!temporaryImage && (top.length === 0 || top[0].score < RAG_MIN_TOP_SCORE)) || usable.length === 0) {
       console.log('[ai/rag-answer] 无有效正文/低相关 → 直接未找到', {
         topScore: top[0]?.score || 0, 片段数: top.length, 有正文片段数: usable.length,
       })
@@ -1074,7 +1212,7 @@ app.post('/api/ai/rag-answer', async (req, res) => {
       return res.json(payload)
     }
 
-    const systemPrompt = ragBuildSystemPrompt(usable, question)
+    const systemPrompt = ragBuildSystemPrompt(usable, question, { hasTemporaryImage: !!temporaryImage, isFollowUp })
 
     // SSE 响应头（流式分支）
     if (wantStream) {
@@ -1086,7 +1224,7 @@ app.post('/api/ai/rag-answer', async (req, res) => {
     let firstTokenAt = null
     const llmT0 = Date.now()
     const r = await ragCallLlm({
-      apiKey, llmUrl, model, systemPrompt, question,
+      apiKey, llmUrl, model, systemPrompt, question, history,
       stream: wantStream,
       onToken: (delta) => {
         if (firstTokenAt === null) firstTokenAt = Date.now()
@@ -1111,7 +1249,7 @@ app.post('/api/ai/rag-answer', async (req, res) => {
     }
 
     // 3) 引用校验：无引用或超出范围 → 强制拒答
-    //    拒答时仍返回命中片段作为来源卡片，用户可自行查看相关资料里有什么
+    //    拒答时不回传任何来源卡片（未找到就只显示未找到，不挂无关资料）
     const valid = ragValidateCitations(r.content, usable.length)
     let finalContent = r.content
     let refused = false
@@ -1126,7 +1264,13 @@ app.post('/api/ai/rag-answer', async (req, res) => {
       refused = true
       console.warn('[ai/rag-answer] 输出含拒答句 → 收敛为固定文案', { 原文长度: String(r.content || '').length })
     }
-    const finalSources = usable
+    // 5) 来源收敛：只回传正文里真正出现过的 [n] 对应片段，避免挂出未引用文章造成「乱加附件」
+    //    临时图片同属 [1] 等编号来源，与文章走同一套过滤规则；拒答时不展示任何来源卡片
+    const citedIndexes = new Set(valid.nums.filter((n) => n >= 1 && n <= usable.length))
+    const finalSources = refused ? [] : usable.filter((_, idx) => citedIndexes.has(idx + 1))
+    console.log('[ai/rag-answer] 来源收敛:', {
+      全部片段数: usable.length, 引用编号: [...citedIndexes], 展示来源数: finalSources.length,
+    })
 
     const totalMs = Date.now() - tTotal0
     console.log('[ai/rag-answer] 完成:', {

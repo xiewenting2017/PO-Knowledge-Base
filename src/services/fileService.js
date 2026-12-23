@@ -5,16 +5,19 @@
 
 const TOKEN_KEY = 'kb_local_auth_token'
 const REQUEST_TIMEOUT_MS = 8000
+// 上传是写操作：图片可能较大且要经后端转存到存储层，8 秒容易被误判超时并中断，
+// 从而出现「客户端已 abort、存储对象已写入、数据库没有记录」的半条数据。
+const UPLOAD_TIMEOUT_MS = 60000
 
 // 获取本地登录 token
 function getToken() {
   try { return localStorage.getItem(TOKEN_KEY) || '' } catch { return '' }
 }
 
-// 带超时的 fetch
-function fetchWithTimeout(input, init = {}) {
+// 带超时的 fetch（超时时间可按调用传入）
+function fetchWithTimeout(input, init = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   return fetch(input, { ...init, signal: controller.signal }).finally(() => clearTimeout(timer))
 }
 
@@ -37,7 +40,19 @@ export async function uploadFile(objectPath, file) {
   form.append('objectPath', objectPath)
   const token = getToken()
   const headers = token ? { Authorization: `Bearer ${token}` } : {}
-  const resp = await fetchWithTimeout('/api/storage/upload', { method: 'POST', headers, body: form })
+  const resp = await fetchWithTimeout(
+    '/api/storage/upload',
+    { method: 'POST', headers, body: form },
+    UPLOAD_TIMEOUT_MS,
+  ).catch((err) => {
+    // 上传只有超时会 abort，这里转成明确的超时错误，避免把 AbortError 当成「操作取消」静默掉
+    if (err?.name === 'AbortError') {
+      const timeoutErr = new Error(`图片上传超时（${UPLOAD_TIMEOUT_MS / 1000} 秒），请检查网络后重试`)
+      timeoutErr.name = 'TimeoutError'
+      throw timeoutErr
+    }
+    throw err
+  })
   let data = null
   try { data = await resp.json() } catch {}
   if (!resp.ok) throw new Error(friendlyError(data?.error ? new Error(data.error) : null, '上传失败'))

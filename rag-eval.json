@@ -1,0 +1,112 @@
+{
+  "meta": {
+    "description": "RAG 全局问答评测集：20 个真实问题，含期望答案要点（expected_keypoints，任一命中即算内容命中）、期望来源（expected_sources，任一命中即算来源正确）、以及若干应拒答题（expected_refusal=true）。user_id/platform 对应库内「米修 / B端知识库」。",
+    "user_id": "d925d9336d55242789aeee6a15e3c518",
+    "platform": "B端知识库",
+    "pass_threshold": 0.85
+  },
+  "cases": [
+    {
+      "question": "行业洞察第一步应该先看什么？",
+      "expected_keypoints": ["钱", "价值链条", "付费方", "利润"],
+      "expected_sources": ["行业洞察"]
+    },
+    {
+      "question": "谁付钱为什么很重要？",
+      "expected_keypoints": ["付费", "买单", "定位全盘皆错", "B 端企业", "C 端消费者"],
+      "expected_sources": ["行业洞察"]
+    },
+    {
+      "question": "利润卡在哪是什么意思？",
+      "expected_keypoints": ["利润", "定价权", "话语权", "规则制定权"],
+      "expected_sources": ["行业洞察"]
+    },
+    {
+      "question": "存量市场和增量市场有什么区别？",
+      "expected_keypoints": ["存量", "增量", "已被满足", "尚未被满足", "增速"],
+      "expected_sources": ["行业洞察"]
+    },
+    {
+      "question": "行业生命周期分哪几个阶段？",
+      "expected_keypoints": ["导入期", "成长期", "成熟期", "衰退期"],
+      "expected_sources": ["行业洞察"]
+    },
+    {
+      "question": "波特五力是哪五种力量？",
+      "expected_keypoints": ["现有竞争者", "潜在进入者", "替代品", "供应商", "购买者"],
+      "expected_sources": ["波特五力分析清单"]
+    },
+    {
+      "question": "潜在进入者主要看什么？",
+      "expected_keypoints": ["进入壁垒", "跨界", "巨头入局", "门槛"],
+      "expected_sources": ["波特五力分析清单"]
+    },
+    {
+      "question": "替代品威胁怎么衡量？",
+      "expected_keypoints": ["替代品", "转换成本", "性价比", "降维打击"],
+      "expected_sources": ["波特五力分析清单"]
+    },
+    {
+      "question": "供应商议价能力看哪些指标？",
+      "expected_keypoints": ["供应商", "集中度", "议价能力", "卡脖子", "前向一体化"],
+      "expected_sources": ["波特五力分析清单"]
+    },
+    {
+      "question": "购买者议价能力怎么判断？",
+      "expected_keypoints": ["购买者", "客户集中度", "大客户", "议价", "后向一体化"],
+      "expected_sources": ["波特五力分析清单"]
+    },
+    {
+      "question": "产品定位要先想清楚哪三个前提？",
+      "expected_keypoints": ["目标用户", "核心问题", "差异化", "三个前提"],
+      "expected_sources": ["产品定位"]
+    },
+    {
+      "question": "STP 是什么意思？",
+      "expected_keypoints": ["市场细分", "目标市场", "定位", "Segmentation", "Targeting"],
+      "expected_sources": ["产品定位"]
+    },
+    {
+      "question": "价值主张应该包含什么？",
+      "expected_keypoints": ["价值主张", "收益", "差异", "功能罗列", "一句话"],
+      "expected_sources": ["产品定位"]
+    },
+    {
+      "question": "定位陈述模板怎么写？",
+      "expected_keypoints": ["目标用户", "核心需求", "产品品类", "关键收益", "差异点"],
+      "expected_sources": ["产品定位"]
+    },
+    {
+      "question": "需求池表格里有哪些核心列？",
+      "expected_keypoints": ["需求编号", "需求名称", "优先级", "用户故事", "预期收益", "需求估值"],
+      "expected_sources": ["需求池"]
+    },
+    {
+      "question": "用户故事一般怎么写？",
+      "expected_keypoints": ["角色", "完成什么动作", "达成什么目的", "作为"],
+      "expected_sources": ["需求池"]
+    },
+    {
+      "question": "产品路线图的战略主题怎么写？",
+      "expected_keypoints": ["战略目标", "主题", "Theme", "业务主题", "MVP"],
+      "expected_sources": ["产品路线图"]
+    },
+    {
+      "question": "路线图里的关键里程碑指什么？",
+      "expected_keypoints": ["里程碑", "Milestones", "时间点", "核心成果", "上线"],
+      "expected_sources": ["产品路线图"]
+    },
+    {
+      "question": "怎么制作一盘番茄炒蛋？",
+      "expected_refusal": true,
+      "expected_keypoints": [],
+      "expected_sources": []
+    },
+    {
+      "question": "今天股市行情怎么样？",
+      "expected_refusal": true,
+      "expected_keypoints": [],
+      "expected_sources": []
+    }
+  ]
+}

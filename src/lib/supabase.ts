@@ -644,12 +644,14 @@ export async function fetchDeletedNodes() {
   return data || []
 }
 
-export async function insertTreeNode(payload) {
+export async function insertTreeNode(payload, platform = null) {
   const uid = await getCurrentUserId()
   if (!uid) throw new Error('登录已过期，请重新登录')
-  const wsId = payload.workspaceId || null
+  const { workspaceId, ...rest } = payload
+  const wsId = workspaceId || null
+  // platform 默认取当前端；显式传入时用于「刚创建、尚未切换完成」的工作空间，避免节点写到旧端
   const { data, error } = await local.from('kb_tree_nodes')
-    .insert({ ...payload, platform: currentPlatform, workspace_id: wsId, user_id: uid }).select().single()
+    .insert({ ...rest, platform: platform || currentPlatform, workspace_id: wsId, user_id: uid }).select().single()
   if (error) throw new Error(friendlyError(error, '新增节点失败'))
   return data
 }

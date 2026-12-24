@@ -78,6 +78,7 @@ import {
   searchKnowledgeBase,
   getCurrentUserId,
   fetchTreeNodes,
+  insertTreeNode,
   fetchTopicsByStage,
   fetchStageStats,
   fetchOverviewStats,
@@ -6756,7 +6757,7 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
       const deletedPlatform = deleteTarget.platform
       setDeleteTarget(null)
       // 删除成功后：强制清空全局状态 + 切断子路由 + 全屏锁（内部已刷新全局工作空间列表）
-      await onWorkspaceDeleted?.(deletedPlatform)
+      await onWorkspaceDeleted?.(deletedPlatform, deleteTarget.id)
       // 无论删除的是否为当前激活端，都刷新管理中心大盘。
       // 工作空间列表已由全局 globalWorkspaces 驱动（onWorkspaceDeleted 内部已刷新全局），无需再单独 loadWorkspaces。
       loadDashboard()
@@ -7938,20 +7939,22 @@ const IMAGE_FOLLOW_UPS = ['图里的关键结论有哪些？', '帮我整理成�
 
 // ===== 存入知识库：可保存片段 =====
 // 默认：图片 + 概览 + 核心分析 + 最新问答；完整识别全文默认不勾
-const DEFAULT_SAVE_SEGMENTS = { image: true, overview: true, analysis: true, latest: true, full: false }
+const DEFAULT_SAVE_SEGMENTS = { image: true, overview: true, analysis: true, latest: true, full: false, expansion: false }
 const SAVE_SEGMENT_ITEMS = [
   { key: 'image', label: '图片原图', hint: '识别所用的原始图片，必存' },
   { key: 'overview', label: 'AI 图片概览', hint: '一句话主题' },
   { key: 'analysis', label: '核心分析（要点 / 痛点 / 优化机会）', hint: '概览中的分点结论' },
   { key: 'latest', label: '最新问答内容', hint: '在这张图之后的最新一轮追问与回答' },
+  { key: 'expansion', label: '扩展建议（非知识库内容 / 通用经验）', hint: 'AI 补充的通用经验，保存后带「非知识库内容」标记' },
   { key: 'full', label: '完整识别全文', hint: 'VLM 逐区域长描述，默认不写入' },
 ]
 // 文档附件入库：默认写入完整解析正文（图片场景默认不写全文）
-const DEFAULT_DOC_SAVE_SEGMENTS = { image: true, overview: true, latest: true, full: true }
+const DEFAULT_DOC_SAVE_SEGMENTS = { image: true, overview: true, latest: true, full: true, expansion: false }
 const SAVE_SEGMENT_ITEMS_DOC = [
   { key: 'image', label: '附件原文件', hint: '上传的原始文档，必存' },
   { key: 'overview', label: '内容摘要', hint: '解析后自动生成的前段摘要' },
   { key: 'latest', label: '最新问答内容', hint: '在这份文档之后的最新一轮追问与回答' },
+  { key: 'expansion', label: '扩展建议（非知识库内容 / 通用经验）', hint: 'AI 补充的通用经验，保存后带「非知识库内容」标记' },
   { key: 'full', label: '完整解析正文', hint: '从文档中提取的全部文字，默认写入' },
 ]
 // 文档附件 search_text 拼接
@@ -7963,24 +7966,29 @@ function buildDocSearchText(segments, parts) {
     const q = parts.qa.question ? `Q: ${parts.qa.question}\n` : ''
     blocks.push(`【最新问答】\n${q}A: ${parts.qa.answer}`)
   }
+  if (segments.expansion && parts.qa?.expansion) blocks.push(`【扩展建议/非知识库内容】\n${parts.qa.expansion}`)
   return blocks.join('\n\n')
 }
 
 // 知识问答附件入库：附件原文件 + 问答摘要 + 最新回答（默认全勾）
-const DEFAULT_QA_SAVE_SEGMENTS = { image: true, summary: true, latest: true }
+const DEFAULT_QA_SAVE_SEGMENTS = { image: true, summary: true, full: true, latest: true, expansion: false }
 const SAVE_SEGMENT_ITEMS_QA = [
   { key: 'image', label: '附件原文件', hint: '上传的原始附件，必存' },
   { key: 'summary', label: '问答摘要', hint: '基于该附件生成的回答摘要' },
+  { key: 'full', label: '完整解析正文', hint: '从文档中提取的全部文字，默认写入' },
   { key: 'latest', label: '最新回答', hint: '这份附件之后的最新一轮提问与回答' },
+  { key: 'expansion', label: '扩展建议（非知识库内容 / 通用经验）', hint: 'AI 补充的通用经验，保存后带「非知识库内容」标记' },
 ]
 // 知识问答附件 search_text 拼接
 function buildQaSearchText(segments, parts) {
   const blocks = []
   if (segments.summary && parts.summary) blocks.push(`【问答摘要】\n${parts.summary}`)
+  if (segments.full && parts.full) blocks.push(`【附件正文】\n${parts.full}`)
   if (segments.latest && parts.qa?.answer) {
     const q = parts.qa.question ? `Q: ${parts.qa.question}\n` : ''
     blocks.push(`【最新问答】\n${q}A: ${parts.qa.answer}`)
   }
+  if (segments.expansion && parts.qa?.expansion) blocks.push(`【扩展建议/非知识库内容】\n${parts.qa.expansion}`)
   return blocks.join('\n\n')
 }
 
@@ -8010,6 +8018,7 @@ function buildImageSearchText(segments, parts) {
     blocks.push(`【最新问答】\n${q}A: ${parts.qa.answer}`)
   }
   if (segments.full && parts.full) blocks.push(`【完整识别】\n${parts.full}`)
+  if (segments.expansion && parts.qa?.expansion) blocks.push(`【扩展建议/非知识库内容】\n${parts.qa.expansion}`)
   return blocks.join('\n\n')
 }
 
@@ -8078,11 +8087,27 @@ function SaveSelect({ value, options, onChange, disabled }) {
 // 图片「存入知识库」弹窗（工作区只读；保存内容可按片段勾选；支持新建 / 更新 / 另存）
 function ImageSaveModal({
   open, onClose, form, onFormChange, options, optionsLoading, error, errorCancelled, saving, onConfirm, canConfirm,
-  segments, onSegmentToggle, onSegmentQuick, hasLatestQa, workspaceLabel, mode = 'create', sourceType = 'image',
+  segments, onSegmentToggle, onSegmentQuick, hasLatestQa, hasExpansion = false, workspaceLabel, mode = 'create', sourceType = 'image',
+  setupBusy = false, onQuickSetupAndSave, onCreateNode,
 }) {
+  // 无工作区 / 无目录时的行内新建目录输入状态（弹窗不关闭，创建完成后自动回填继续入库）
+  const [nodeInputOpen, setNodeInputOpen] = useState(false)
+  const [nodeName, setNodeName] = useState('')
   if (!open) return null
   const isDocSave = sourceType === 'doc'
   const isQaSave = sourceType === 'qa'
+  // 一个工作区都没有 / 有工作区但没有任何阶段目录：两种情况给出不同的空状态与操作入口
+  const noWorkspace = (options.workspaceCount ?? options.workspaces?.length ?? 0) === 0
+  const noNodes = !optionsLoading && !noWorkspace && options.nodes.length === 0
+  const submitNodeName = async () => {
+    const name = nodeName.trim()
+    if (!name || setupBusy) return
+    const ok = await onCreateNode?.(name)
+    if (ok) {
+      setNodeInputOpen(false)
+      setNodeName('')
+    }
+  }
   const segmentItems = isQaSave ? SAVE_SEGMENT_ITEMS_QA : isDocSave ? SAVE_SEGMENT_ITEMS_DOC : SAVE_SEGMENT_ITEMS
   const MODE_TEXT = {
     create: { title: '存入知识库', desc: isDocSave || isQaSave ? '确认保存位置后，才会上传附件并写入知识库' : '确认保存位置后，才会上传图片并写入知识库', confirm: '确认存入' },
@@ -8121,51 +8146,147 @@ function ImageSaveModal({
 
         {/* 可滚动主体：弹窗限高 80vh，只有这里和「保存内容」内部滚动，页面不跟随滚动 */}
         <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-2 pt-4">
-          {/* 上半部分两列：左列 工作区 / 业务场景分类，右列 阶段目录 / 所属专题目录；小屏折回单列 */}
+          {/* 冷启动（无任何工作区）：只保留一键创建卡片，工作区/目录/分类/专题/资源名称全部隐藏 */}
+          {noWorkspace && (
+            <div className="kb-save-card-in rounded-lg border border-dashed border-blue-200 bg-blue-50/50 px-3.5 py-3.5">
+              <p className="text-sm font-medium text-gray-700">你还没有可用的知识库结构</p>
+              <p className="mt-1 text-xs leading-5 text-gray-500">
+                当前未检测到工作区与目录，系统将为你一键创建默认结构并保存：
+                <span className="kb-structure-item" style={{ animationDelay: '0ms' }}>我的知识库</span>
+                {' / '}
+                <span className="kb-structure-item" style={{ animationDelay: '160ms' }}>默认目录</span>
+                {' / '}
+                <span className="kb-structure-item" style={{ animationDelay: '320ms' }}>其他分类</span>
+                （不归入专题）。创建后可随时改名，或手动新建目录与分类。
+              </p>
+              <button
+                type="button"
+                onClick={onQuickSetupAndSave}
+                disabled={saving || setupBusy}
+                className="mt-3 w-full rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white transition-all duration-150 hover:-translate-y-0.5 hover:bg-blue-700 hover:shadow-md active:translate-y-0 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:translate-y-0 disabled:hover:shadow-none"
+              >
+                {setupBusy ? '创建中…' : '一键创建并存入'}
+              </button>
+            </div>
+          )}
+
+          {/* 已有工作区：显示完整字段 */}
+          {!noWorkspace && (
           <div className="grid grid-cols-1 gap-x-4 gap-y-[26px] md:grid-cols-2">
             <div>
               <label className="flex h-4 items-center text-xs font-medium text-gray-600">知识库 / 工作区</label>
-              <div className="mt-2 flex h-10 items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-700">
-                <span className="min-w-0 flex-1 truncate">{workspaceLabel || '未选择工作空间'}</span>
-                <span className="shrink-0 text-[11px] text-gray-400">默认当前工作区</span>
+              <div className={`mt-2 flex h-10 items-center gap-2 rounded-lg border px-3 py-2 text-sm ${noWorkspace ? 'border-dashed border-gray-300 bg-white text-gray-400' : 'border-gray-200 bg-gray-50 text-gray-700'}`}>
+                <span className="min-w-0 flex-1 truncate">{noWorkspace ? '尚未创建知识库' : (workspaceLabel || '未选择工作空间')}</span>
+                {!noWorkspace && <span className="shrink-0 text-[11px] text-gray-400">默认当前工作区</span>}
               </div>
             </div>
 
             <div>
               <label className="flex h-4 items-center text-xs font-medium text-gray-600">阶段目录 <span className="text-red-500">*</span></label>
               <div className="mt-2">
-                <SaveSelect
-                  value={form.nodeId}
-                  onChange={(v) => onFormChange({ nodeId: v, topicId: '' })}
-                  disabled={saving || optionsLoading}
-                  options={
-                    optionsLoading
-                      ? [{ value: '', label: '目录加载中…' }]
-                      : options.nodes.length === 0
-                        ? [{ value: '', label: '暂无可用目录' }]
-                        : options.nodes.map((n) => {
-                            const parent = options.nodes.find((p) => p.id === n.parent_id)
-                            return { value: n.id, label: parent ? `${parent.name} / ${n.name}` : n.name }
-                          })
-                  }
-                />
+                {noWorkspace ? (
+                  <div className="flex h-10 items-center rounded-lg border border-dashed border-gray-300 bg-white px-3 text-sm text-gray-400">默认目录</div>
+                ) : (
+                  <SaveSelect
+                    value={form.nodeId}
+                    onChange={(v) => onFormChange({ nodeId: v, topicId: '' })}
+                    disabled={saving || optionsLoading}
+                    options={
+                      optionsLoading
+                        ? [{ value: '', label: '目录加载中…' }]
+                        : options.nodes.length === 0
+                          ? [{ value: '', label: '当前知识库还没有目录（确认时自动创建默认目录）' }]
+                          : options.nodes.map((n) => {
+                              const parent = options.nodes.find((p) => p.id === n.parent_id)
+                              return { value: n.id, label: parent ? `${parent.name} / ${n.name}` : n.name }
+                            })
+                    }
+                  />
+                )}
               </div>
+              {/* 空状态：有工作区但没有目录 → 行内新建目录 / 使用默认目录（确认时也会自动补齐） */}
+              {noNodes && (
+                <div className="mt-2 rounded-lg border border-dashed border-gray-200 bg-gray-50 px-3 py-3">
+                  <p className="text-xs leading-5 text-gray-500">当前知识库还没有目录，可先新建；直接点「确认」会自动创建「默认目录」</p>
+                  {nodeInputOpen ? (
+                    <div className="mt-2 flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={nodeName}
+                        onChange={(e) => setNodeName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') { e.preventDefault(); submitNodeName() }
+                          if (e.key === 'Escape') { setNodeInputOpen(false); setNodeName('') }
+                        }}
+                        disabled={saving || setupBusy}
+                        maxLength={20}
+                        placeholder="请输入目录名称"
+                        autoFocus
+                        className="h-8 min-w-0 flex-1 rounded-lg border border-gray-200 bg-white px-2.5 text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100 disabled:bg-gray-50"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => { setNodeInputOpen(false); setNodeName('') }}
+                        disabled={saving || setupBusy}
+                        className="h-8 shrink-0 rounded-lg border border-gray-200 bg-white px-2.5 text-xs text-gray-600 transition hover:bg-gray-50 disabled:opacity-50"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        onClick={submitNodeName}
+                        disabled={saving || setupBusy || !nodeName.trim()}
+                        className="h-8 shrink-0 rounded-lg bg-blue-600 px-2.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {setupBusy ? '创建中…' : '确定'}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="mt-2 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setNodeInputOpen(true)}
+                        disabled={saving || setupBusy}
+                        className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        新建目录
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onCreateNode?.('默认目录')}
+                        disabled={saving || setupBusy}
+                        className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs text-gray-600 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {setupBusy ? '创建中…' : '使用默认目录'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div>
               <label className="flex h-4 items-center text-xs font-medium text-gray-600">业务场景分类</label>
               <div className="mt-2">
-                <SaveSelect
-                  value={form.category}
-                  onChange={(v) => onFormChange({ category: v })}
-                  disabled={saving || optionsLoading}
-                  options={[
-                    ...options.categories.map((c) => ({ value: c.name, label: c.name })),
-                    ...(options.categories.some((c) => c.name === '其他分类')
-                      ? []
-                      : [{ value: '其他分类', label: '其他分类' }]),
-                  ]}
-                />
+                {noWorkspace ? (
+                  <div className="flex h-10 items-center rounded-lg border border-dashed border-gray-300 bg-white px-3 text-sm text-gray-400">其他分类</div>
+                ) : (
+                  <SaveSelect
+                    value={form.category}
+                    onChange={(v) => onFormChange({ category: v })}
+                    disabled={saving || optionsLoading}
+                    options={
+                      options.categories.length === 0
+                        ? [{ value: '其他分类', label: '其他分类' }]
+                        : [
+                            ...options.categories.map((c) => ({ value: c.name, label: c.name })),
+                            ...(options.categories.some((c) => c.name === '其他分类')
+                              ? []
+                              : [{ value: '其他分类', label: '其他分类' }]),
+                          ]
+                    }
+                  />
+                )}
               </div>
             </div>
 
@@ -8186,19 +8307,25 @@ function ImageSaveModal({
                 </span>
               </label>
               <div className="mt-2">
-                <SaveSelect
-                  value={form.topicId || ''}
-                  onChange={(v) => onFormChange({ topicId: v })}
-                  disabled={saving || optionsLoading || !form.nodeId || options.topics.length === 0}
-                  options={[
-                    { value: '', label: '不归入专题（仅存为手边表单）' },
-                    ...options.topics.map((t) => ({ value: t.id, label: t.title })),
-                  ]}
-                />
+                {noWorkspace ? (
+                  <div className="flex h-10 items-center rounded-lg border border-dashed border-gray-300 bg-white px-3 text-sm text-gray-400">不归入专题（仅存为手边表单）</div>
+                ) : (
+                  <SaveSelect
+                    value={form.topicId || ''}
+                    onChange={(v) => onFormChange({ topicId: v })}
+                    disabled={saving || optionsLoading || !form.nodeId || options.topics.length === 0}
+                    options={[
+                      { value: '', label: '不归入专题（仅存为手边表单）' },
+                      ...options.topics.map((t) => ({ value: t.id, label: t.title })),
+                    ]}
+                  />
+                )}
               </div>
             </div>
           </div>
+          )}
 
+        {!noWorkspace && (
         <div className="mt-[26px]">
           <label className="flex h-4 items-center text-xs font-medium text-gray-600">资源名称 <span className="text-red-500">*</span></label>
           <input
@@ -8210,6 +8337,7 @@ function ImageSaveModal({
             className="mt-2 h-10 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 disabled:bg-gray-50"
           />
         </div>
+        )}
 
         <label className="mt-[26px] inline-flex cursor-pointer select-none items-center gap-2">
           <input
@@ -8239,6 +8367,7 @@ function ImageSaveModal({
           <div className="scrollbar-thin mt-1.5 max-h-[200px] space-y-1.5 overflow-y-auto overscroll-contain rounded-lg border border-gray-200 p-2.5">
             {segmentItems.map((item) => {
               if (item.key === 'latest' && !hasLatestQa) return null
+              if (item.key === 'expansion' && !hasExpansion) return null
               const checked = item.key === 'image' ? true : !!segments[item.key]
               return (
                 <label
@@ -8261,10 +8390,10 @@ function ImageSaveModal({
             })}
           </div>
           {isQaSave
-            ? (!segments.summary && !(segments.latest && hasLatestQa) && (
+            ? (!segments.summary && !segments.full && !(segments.latest && hasLatestQa) && !(segments.expansion && hasExpansion) && (
                 <p className="mt-1.5 text-[11px] text-red-500">至少保留一个文本片段，否则该附件无法被检索。</p>
               ))
-            : (!segments.overview && !segments.analysis && !(segments.latest && hasLatestQa) && !segments.full && (
+            : (!segments.overview && !segments.analysis && !(segments.latest && hasLatestQa) && !(segments.expansion && hasExpansion) && !segments.full && (
                 <p className="mt-1.5 text-[11px] text-red-500">至少保留一个文本片段，否则该图片无法被检索。</p>
               ))}
         </div>
@@ -8293,6 +8422,8 @@ function ImageSaveModal({
           >
             取消
           </button>
+          {/* 冷启动时只保留「取消」：主操作已在上方一键创建卡片里，避免双重按钮 */}
+          {!noWorkspace && (
           <button
             type="button"
             onClick={onConfirm}
@@ -8301,6 +8432,7 @@ function ImageSaveModal({
           >
             {saving ? '保存中…' : modeText.confirm}
           </button>
+          )}
         </div>
       </div>
     </div>,
@@ -8308,8 +8440,54 @@ function ImageSaveModal({
   )
 }
 
-function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) {
-  const { currentPlatform, currentWorkspace, workspaces } = usePlatform()
+// 存入成功后的引导卡片：展示保存路径 + 去改名 / 新建 / 继续提问（知识问答与图片识别共用）
+function SaveGuideCard({ label, onGoRename, onGoCreate, onContinue }) {
+  return (
+    <div className="flex justify-start">
+      <div className="w-full max-w-[92%] rounded-2xl rounded-bl-sm border border-gray-100 bg-white px-3.5 py-3 shadow-sm">
+        <div className="flex items-center gap-1.5">
+          <XiaozhiSpark />
+          <span className="text-xs font-medium text-blue-600">小知</span>
+        </div>
+        <p className="mt-1.5 flex items-start gap-1.5 whitespace-pre-wrap text-sm leading-relaxed text-gray-700">
+          <span className="kb-check-pop mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-emerald-50 text-emerald-600">
+            <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={3} strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          </span>
+          <span>已存入：{label}</span>
+        </p>
+        <p className="mt-1 text-[11px] text-gray-400">本次保存已完成，可随时再去改名或新建，不影响已存入内容。</p>
+        <div className="kb-guide-in mt-2 flex flex-wrap items-center gap-2 border-t border-gray-100 pt-2" style={{ animationDelay: '120ms' }}>
+          <button
+            type="button"
+            onClick={onGoRename}
+            className="rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
+          >
+            去修改目录名称
+          </button>
+          <button
+            type="button"
+            onClick={onGoCreate}
+            className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-600 transition hover:border-blue-300 hover:text-blue-600"
+          >
+            新建目录/分类
+          </button>
+          <button
+            type="button"
+            onClick={onContinue}
+            className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700"
+          >
+            继续提问
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, workspacesLoaded, aiReset }) {
+  const { currentPlatform, currentWorkspace, workspaces, createWorkspace } = usePlatform()
   const [open, setOpen] = useState(false)
   // 「显示 AI 知识助手」偏好：从本地 userPreferences 读取，控制右下角悬浮入口显隐。
   // 监听 storage 变化（同一账号在其他标签页保存/关闭）时同步刷新。
@@ -8369,10 +8547,15 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   const setInput = activeTab === 'qa' ? setQaInput : setImageInput
   // 统一分析态：知识问答检索 / 图片识别 / 追问回答期间为 true，结束后恢复
   const [isAnalyzing, setIsAnalyzing] = useState(false)
+  // 请求在途锁：ref 用于同一 tick 内同步防重复提交（状态读取有延迟），aiSending 仅驱动按钮/输入禁用
+  const aiInFlightRef = useRef(false)
+  const [aiSending, setAiSending] = useState(false)
   // 长回答折叠：按「Tab:index」记录哪些已展开（默认折叠，>6 段才显示「展开全文」按钮）
   const [expandedAnswers, setExpandedAnswers] = useState({})
   // 目录列表折叠：按「Tab:index」记录哪些已展开（默认折叠，>8 条才显示「查看全部」按钮）
   const [expandedDirLists, setExpandedDirLists] = useState({})
+  // 扩展回答：按「Tab:index」记录哪些回答正在生成【扩展建议】（默认不生成，需用户点击）
+  const [expandingAnswers, setExpandingAnswers] = useState({})
   // 图片消息：完整识别内容展开状态（按消息 id 记录，默认收起，只展示精简概览）
   const [expandedImageFull, setExpandedImageFull] = useState({})
   // 知识问答 Tab：待发送的附件（解析中 / 已解析 / 未解析正文，支持文档与图片）
@@ -8416,6 +8599,18 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   const [imageSaveCancelled, setImageSaveCancelled] = useState(false)
   const [imageSaving, setImageSaving] = useState(false)
   const imageSavingRef = useRef(false)
+  // 失败后重新打开弹窗时，保留失败原因：重新拉取目录/分类的 effect 不再清空错误文案
+  const restoreSaveErrorRef = useRef(false)
+  // 入库前置准备（创建默认知识库 / 新建目录）进行中：防止重复点击
+  const [saveSetupBusy, setSaveSetupBusy] = useState(false)
+  // 一键创建并存入：默认结构回填后置 true，由 effect 在表单就绪后触发一次真正入库
+  const quickSavePendingRef = useRef(false)
+  // 默认结构创建中（同步锁，防同一 tick 内重复点击造成重复建库/建目录）
+  const saveSetupRef = useRef(false)
+  // 一键创建默认结构后待引导的节点：入库成功时派发一次左侧目录引导（不参与入库逻辑）
+  const structGuidePendingRef = useRef(null)
+  // 一键创建默认结构时新建/复用的工作区：workspaces 上下文刷新晚一拍时作为兜底，避免被误判为「已删除」
+  const quickSetupWorkspaceRef = useRef(null)
   const [robotState, setRobotState] = useState('idle') // 'idle' 待机 / 'thinking' 思考 / 'answered' 回复完成
   // 趴框视频：按 robotState 切换动画；thinking/answered 素材若尚未加载成功，自动回退，避免机器人消失或黑屏
   const PERCH_VIDEO = {
@@ -8741,8 +8936,12 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     const t0 = Date.now()
     const timer = setTimeout(() => {
       if (aiMsgIndex < 0) {
-        // 首字未到即超时：直接上屏兜底
-        applyMessages((prev) => [...prev, { role: 'ai', content: '抱歉，小知思考超时了，你可以换个关键词再试一次。' }])
+        // 首字未到即超时：先上屏兜底，并记录该消息下标；
+        // 之后若首字 / done 才到达，一律就地覆盖这一条，保证一次响应只有一条助手消息
+        applyMessages((prev) => {
+          aiMsgIndex = prev.length
+          return [...prev, { role: 'ai', content: '抱歉，小知思考超时了，你可以换个关键词再试一次。', ragAnswer: true }]
+        })
         setIsAnalyzing(false)
         setRobotState('answered')
         scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
@@ -8794,7 +8993,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
             if (aiMsgIndex < 0) {
               applyMessages((prev) => {
                 aiMsgIndex = prev.length
-                return [...prev, { role: 'ai', content: '' }]
+                return [...prev, { role: 'ai', content: '', ragAnswer: true }]
               })
               setIsAnalyzing(false)
               setRobotState('answered')
@@ -8810,11 +9009,11 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
             const finalResults = attachTemporaryImagePreview(evt.sources || [])
             if (aiMsgIndex < 0) {
               // 无 token（如直接拒答）：直接上屏
-              applyMessages((prev) => [...prev, { role: 'ai', content: finalContent, results: finalResults }])
+              applyMessages((prev) => [...prev, { role: 'ai', content: finalContent, results: finalResults, ragAnswer: true }])
               setIsAnalyzing(false)
               setRobotState('answered')
             } else {
-              patchLastAiMessage({ content: finalContent, results: finalResults })
+              patchLastAiMessage({ content: finalContent, results: finalResults, ragAnswer: true })
             }
             console.log('[AI RAG] done，总耗时ms:', Date.now() - t0, { 片段数: finalResults.length, refused: evt.refused })
             scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
@@ -8825,9 +9024,9 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
             const fbContent = evt.content || '知识库中未找到相关信息。'
             const fbResults = attachTemporaryImagePreview(evt.sources || [])
             if (aiMsgIndex < 0) {
-              applyMessages((prev) => [...prev, { role: 'ai', content: fbContent, results: fbResults }])
+              applyMessages((prev) => [...prev, { role: 'ai', content: fbContent, results: fbResults, ragAnswer: true }])
             } else {
-              patchLastAiMessage({ content: fbContent, results: fbResults })
+              patchLastAiMessage({ content: fbContent, results: fbResults, ragAnswer: true })
             }
             setIsAnalyzing(false)
             setRobotState('answered')
@@ -8844,16 +9043,88 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       console.warn('[AI RAG] SSE 调用失败，降级为纯检索卡片:', e?.message || e)
       // 降级：退回原有关键词检索卡片（后端不可用时不白屏）
       const results = await searchKnowledgeBase(text, currentPlatform, currentWorkspace?.id)
-      if (!results || results.length === 0) {
-        return { content: EMPTY_RESULT_MSG, results: [] }
+      let content = EMPTY_RESULT_MSG
+      if (results && results.length > 0) {
+        const hasDir = results.some((r) => r.type === 'dir')
+        const hasDoc = results.some((r) => r.type !== 'dir')
+        if (hasDir && !hasDoc) content = '找到以下相关目录/资料：'
+        else if (hasDir && hasDoc) content = `为你找到 ${results.length} 条相关内容（含相关目录/资料）：`
+        else content = `为你找到 ${results.length} 条相关内容：`
       }
-      const hasDir = results.some((r) => r.type === 'dir')
-      const hasDoc = results.some((r) => r.type !== 'dir')
-      let lead
-      if (hasDir && !hasDoc) lead = '找到以下相关目录/资料：'
-      else if (hasDir && hasDoc) lead = `为你找到 ${results.length} 条相关内容（含相关目录/资料）：`
-      else lead = `为你找到 ${results.length} 条相关内容：`
-      return { content: lead, results }
+      const finalResults = results || []
+      // 已经流式上屏过回答：就地覆盖，避免再追加一条助手消息
+      if (aiMsgIndex >= 0) {
+        patchLastAiMessage({ content, results: finalResults, ragAnswer: true })
+        setIsAnalyzing(false)
+        setRobotState('answered')
+        scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
+        return { __streamed: true, results: [] }
+      }
+      return { content, results: finalResults }
+    }
+  }
+
+  // 「扩展回答」：用户点击后带 expand=true 重新请求，只生成【扩展建议】通用经验段。
+  // 知识库段与来源卡片保持原样不动；扩展内容单独存在消息的 expansion 字段，不进入 results。
+  const handleExpandAnswer = async (index, msg, targetTab = activeTab) => {
+    const key = `${targetTab}:${index}`
+    if (!msg || msg.expansion) return
+    if (expandingAnswers[key] || isAnalyzing || aiInFlightRef.current) return
+    const list = targetTab === 'qa' ? qaMessages : imageMessages
+    const applyMessages = targetTab === 'qa' ? setQaMessages : setImageMessages
+    // 该条回答对应的用户提问：向前找到最近一条用户消息
+    let questionText = ''
+    for (let j = index - 1; j >= 0; j -= 1) {
+      if (list[j]?.role === 'user') { questionText = String(list[j].content || '').trim(); break }
+    }
+    if (!questionText) {
+      notify?.('未找到对应的提问，无法生成扩展建议')
+      return
+    }
+    setExpandingAnswers((prev) => ({ ...prev, [key]: true }))
+    try {
+      let user_id = ''
+      try { user_id = (await getCurrentUserId()) || '' } catch { user_id = '' }
+      const history = list
+        .slice(0, index)
+        .filter((m) => (m.role === 'user' || m.role === 'ai') && String(m.content || '').trim())
+        .slice(-6)
+        .map((m) => ({ role: m.role === 'user' ? 'user' : 'assistant', content: String(m.content || '').slice(0, 800) }))
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 12000)
+      const resp = await fetch('/api/ai/rag-answer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getAuthToken()}` },
+        body: JSON.stringify({
+          question: questionText,
+          user_id,
+          platform: currentPlatform,
+          stream: false,
+          expand: true,
+          kbAnswer: String(msg.content || '').slice(0, 1500),
+          ...(history.length ? { history } : {}),
+        }),
+        signal: controller.signal,
+      })
+      clearTimeout(timer)
+      if (!resp.ok) throw new Error(`expand ${resp.status}`)
+      const data = await resp.json()
+      if (!data?.expansion) throw new Error(data?.expansionFallback ? '扩展建议生成失败' : '扩展内容为空')
+      applyMessages((prev) => prev.map((m, idx) => (
+        (m === msg || (idx === index && m?.role === 'ai' && !m.kind))
+          ? { ...m, expansion: data.expansion, expansionLabel: data.expansionLabel || '非知识库内容，仅供参考' }
+          : m
+      )))
+      console.log('[AI扩展] 生成成功，字数:', String(data.expansion).length)
+    } catch (e) {
+      console.warn('[AI扩展] 生成失败:', e?.message || e)
+      notify?.('扩展建议生成失败，请稍后重试')
+    } finally {
+      setExpandingAnswers((prev) => {
+        const next = { ...prev }
+        delete next[key]
+        return next
+      })
     }
   }
 
@@ -8894,6 +9165,100 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     activeHistoryTabRef.current = 'qa'
     sessionThumbRef.current = ''
   }, [historyKey])
+
+  // 确认已无任何工作区时：清空历史询问残留（这些历史都属于已删除的工作区），
+  // 必须等 workspacesLoaded 为 true 才清，避免首屏加载中（空数组）误删真实历史。
+  useEffect(() => {
+    if (!workspacesLoaded || workspaces.length > 0) return
+    setHistory([])
+    setShowHistory(false)
+    activeHistoryTsRef.current = 0
+    activeHistoryTabRef.current = 'qa'
+    sessionThumbRef.current = ''
+    try {
+      Object.keys(localStorage)
+        .filter((k) => k.startsWith('kb_ai_history_'))
+        .forEach((k) => localStorage.removeItem(k))
+    } catch {}
+  }, [workspacesLoaded, workspaces.length])
+
+  // ===== 会话按工作空间隔离 =====
+  // 删除工作空间 / 切换工作空间时，AI 会话不能跨空间串数据：
+  // - 删除：丢弃被删空间的会话缓存；若删的是当前所在空间，立即回到空白初始态
+  // - 切换：旧会话存入内存缓存，新空间有缓存则恢复，否则空白
+  const wsSessionCacheRef = useRef(new Map())
+  const prevSessionWsIdRef = useRef('')
+  // 会话回到初始空白态（消息 / 临时图片上下文 / 待存入数据 / 入库弹窗）
+  const resetAiSessionState = () => {
+    setQaMessages([])
+    setImageMessages([])
+    setQaInput('')
+    setImageInput('')
+    setQaAttachment(null)
+    docFileCacheRef.current = {}
+    setImageContext(null)
+    setImageUploadHint('')
+    setPreviewResource(null)
+    setExpandedAnswers({})
+    setExpandedDirLists({})
+    setExpandedImageFull({})
+    setRetriedSourceIds({})
+    setRetryingSourceIds({})
+    sessionThumbRef.current = ''
+    activeHistoryTsRef.current = 0
+    activeHistoryTabRef.current = 'qa'
+    setImageSaveTargetId('')
+    saveTargetMsgRef.current = null
+    setSaveModalOpen(false)
+    setImageSaveForm({ workspaceId: '', nodeId: '', topicId: '', category: '其他分类', name: '', isP0: false, segments: { ...DEFAULT_SAVE_SEGMENTS } })
+    setImageSaveOptions({ nodes: [], categories: [] })
+    setImageSaveError('')
+    setImageSaveCancelled(false)
+  }
+
+  // 删除信号：必须在「切换空间」effect 之前执行，此时 prevSessionWsIdRef 还指向被删空间
+  useEffect(() => {
+    const deletedId = aiReset?.id || ''
+    if (!deletedId) return
+    wsSessionCacheRef.current.delete(deletedId)
+    if (deletedId === prevSessionWsIdRef.current || deletedId === (currentWorkspace?.id || '')) {
+      resetAiSessionState()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aiReset?.epoch])
+
+  // 切换工作空间：保存旧空间会话 → 恢复新空间会话（无缓存则空白）
+  useEffect(() => {
+    const nextId = currentWorkspace?.id || ''
+    const prevId = prevSessionWsIdRef.current
+    if (nextId === prevId) return
+    // 一键创建并存入进行中：新建出来的工作区就是本次入库目标，
+    // 此时若按「切换空间」重置会话，会连带关掉入库弹窗并中断这次保存
+    if (saveSetupRef.current) {
+      prevSessionWsIdRef.current = nextId
+      return
+    }
+    if (prevId) {
+      wsSessionCacheRef.current.set(prevId, {
+        qa: qaMessages,
+        image: imageMessages,
+        qaInput,
+        imageInput,
+        imageContext,
+      })
+    }
+    prevSessionWsIdRef.current = nextId
+    const cached = nextId ? wsSessionCacheRef.current.get(nextId) : null
+    resetAiSessionState()
+    if (cached) {
+      setQaMessages(cached.qa || [])
+      setImageMessages(cached.image || [])
+      setQaInput(cached.qaInput || '')
+      setImageInput(cached.imageInput || '')
+      setImageContext(cached.imageContext || null)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentWorkspace?.id])
 
   // tab：记录来源（qa 知识问答 / image 图片识别）；kind：图片识别里区分「上传识别」与「追问」
   // extra：条目级快照信息（缩略图、图片上下文、标题等）；返回该条目的 ts，供后续同步使用
@@ -9054,6 +9419,10 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   // targetTab：回答写入哪个 Tab 的消息列表。默认当前 Tab；从历史重问时显式传 'qa'，
   // 避免 setActiveTab 异步生效前拿到旧 Tab 的 setter，导致答案写进另一个列表（表现为助手回答空白）。
   const runThinkingFlow = (buildAnswer, targetTab = activeTab) => {
+    // 同步锁：一次提问只允许一路请求在途，避免同一 tick 内重复提交
+    if (aiInFlightRef.current) return
+    aiInFlightRef.current = true
+    setAiSending(true)
     const applyMessages = targetTab === 'qa' ? setQaMessages : setImageMessages
     startAnalyzing()
     console.log('[AI状态] → thinking')
@@ -9084,8 +9453,22 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       .catch((err) => {
         // 查询异常或超时：给出兜底提示并恢复输入（回 idle，解除输入框/快捷按钮禁用）
         console.warn('[AI状态] 查询异常/超时 → idle', err?.message || err)
-        applyMessages((prev) => [...prev, { role: 'ai', content: '抱歉，检索暂时不可用或超时，请稍后再试。' }])
+        // 已经流式上屏过回答时不再追加新消息，只就地覆盖最后一条助手回答
+        applyMessages((prev) => {
+          const last = prev[prev.length - 1]
+          const content = '抱歉，检索暂时不可用或超时，请稍后再试。'
+          if (last && last.role === 'ai' && !last.kind) {
+            const next = prev.slice()
+            next[next.length - 1] = { ...last, content, results: [] }
+            return next
+          }
+          return [...prev, { role: 'ai', content }]
+        })
         settleAnalyzing()
+      })
+      .finally(() => {
+        aiInFlightRef.current = false
+        setAiSending(false)
       })
   }
 
@@ -9236,7 +9619,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   // 选图即发起一次识别：用户气泡 + 助手「理解中」占位都直接进入对话流，输入区不再有独立图片卡片
   const handleImageFile = async (file) => {
     if (!file) return
-    if (isAnalyzing) {
+    if (isAnalyzing || aiInFlightRef.current) {
       setImageUploadHint('小知正在处理上一条内容，请稍后再试')
       return
     }
@@ -9251,6 +9634,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     const id = `temp-image-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const fileName = file.name || '上传图片'
     const fileType = file.type || 'image/png'
+    aiInFlightRef.current = true
+    setAiSending(true)
     startAnalyzing()
     try {
       const dataUrl = await readFileAsDataUrl(file)
@@ -9291,6 +9676,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
         ? prev.map((m) => (m.id === id ? { ...m, imageStatus: 'error', content: message } : m))
         : [...prev, { role: 'ai', id, kind: 'image-chat', imageStatus: 'error', fileName, fileType, content: message, results: [] }]))
     } finally {
+      aiInFlightRef.current = false
+      setAiSending(false)
       settleAnalyzing()
     }
   }
@@ -9383,7 +9770,9 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   // 识别失败后重试：复用同一条消息与同一份图片数据
   const retryImageUnderstanding = async (msgId) => {
     const target = imageMessages.find((m) => m.id === msgId)
-    if (!target?.file || !target?.imageUrl || isAnalyzing) return
+    if (!target?.file || !target?.imageUrl || isAnalyzing || aiInFlightRef.current) return
+    aiInFlightRef.current = true
+    setAiSending(true)
     startAnalyzing()
     patchImageMessage(msgId, { imageStatus: 'describing', content: '小知正在理解图片…' })
     try {
@@ -9404,6 +9793,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       console.warn('[AI图片识别] 重新识别失败:', err?.message || err)
       patchImageMessage(msgId, { imageStatus: 'error', content: err?.message || '图片理解失败，请重试' })
     } finally {
+      aiInFlightRef.current = false
+      setAiSending(false)
       settleAnalyzing()
     }
   }
@@ -9421,12 +9812,17 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     if (startIdx < 0) return null
     let question = ''
     let answer = ''
+    let expansion = ''
     for (let i = startIdx + 1; i < list.length; i += 1) {
       const m = list[i]
       if (m.role === 'user' && String(m.content || '').trim()) question = String(m.content).trim()
-      else if (m.role === 'ai' && !m.kind && String(m.content || '').trim()) answer = String(m.content).trim()
+      else if (m.role === 'ai' && !m.kind && String(m.content || '').trim()) {
+        answer = String(m.content).trim()
+        // 扩展建议与知识库回答分开保存，入库时单独成段（带「非知识库内容」前缀）
+        expansion = String(m.expansion || '').trim()
+      }
     }
-    return answer ? { question, answer } : null
+    return answer ? { question, answer, expansion } : null
   }
 
   // 知识问答附件之后的第一条助手回答，作为「问答摘要」（没有回答时回退到附件正文前 300 字）
@@ -9468,6 +9864,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     const defaultSegments = isQaMsg ? DEFAULT_QA_SAVE_SEGMENTS : isDocMsg ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS
     const defaultName = String(msg.fileName || '').replace(/\.[^.]+$/, '') || msg.fileName || (isDocMsg ? '附件资料' : '图片资料')
     saveTargetMsgRef.current = msg
+    // 每次打开弹窗都重置一键存入的待执行标记，避免上次残留导致本次打开即被自动提交/关闭
+    quickSavePendingRef.current = false
     setSaveSourceTab(tab)
     setSaveSourceType(isQaMsg ? 'qa' : isDocMsg ? 'doc' : 'image')
     setImageSaveMode(mode)
@@ -9484,9 +9882,155 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       segments: mode === 'create' ? { ...defaultSegments } : { ...(saved?.segments || defaultSegments) },
     })
     setImageSaveOptions({ nodes: [], categories: [], topics: [] })
+    // 有工作区时立即进入加载态，避免首帧误闪「还没有目录」空状态
+    setImageSaveOptionsLoading(!!workspace?.id)
     setImageSaveError('')
     setImageSaveCancelled(false)
     setSaveModalOpen(true)
+  }
+
+  // 入库前置创建的目录同步到左侧目录树：失效缓存 + 乐观追加，避免侧边栏看不到新目录
+  const syncCreatedNodeToTree = (node, workspace) => {
+    if (!node?.id) return
+    const treeStore = useTreeStore.getState()
+    treeStore.invalidateTreeCache(workspace?.platform || currentPlatform)
+    treeStore.optimisticAppendNode(node)
+  }
+
+  // 默认入库结构命名：工作区「我的知识库」/ 目录「默认目录」(优先复用未分类) / 分类「其他分类」
+  const DEFAULT_WORKSPACE_NAME = '我的知识库'
+  const DEFAULT_NODE_NAME = '默认目录'
+  const DEFAULT_NODE_ALIAS = '未分类'
+  const DEFAULT_CATEGORY_NAME = '其他分类'
+
+  // 一键补齐默认入库结构（幂等）：先查后建，命中即复用，重复点击不会重复创建
+  const ensureDefaultSaveStructure = async (presetWorkspace = null) => {
+    // 1) 工作区：按 name / platform 匹配复用，没有才创建「我的知识库」
+    let workspace = presetWorkspace
+      || workspaces.find((w) => w.name === DEFAULT_WORKSPACE_NAME || w.platform === DEFAULT_WORKSPACE_NAME)
+      || null
+    if (!workspace?.id) {
+      workspace = await createWorkspace({
+        platform: DEFAULT_WORKSPACE_NAME,
+        name: DEFAULT_WORKSPACE_NAME,
+        description: '默认知识库',
+      })
+      if (!workspace?.id) throw new Error('创建知识库失败，请稍后重试')
+    }
+    // 2) 阶段目录：优先「默认目录」，其次复用已有「未分类」，都没有才新建
+    const nodeRows = (await fetchTreeNodes(workspace.platform, workspace.id)) || []
+    let node = nodeRows.find((n) => n.name === DEFAULT_NODE_NAME)
+      || nodeRows.find((n) => n.name === DEFAULT_NODE_ALIAS)
+      || null
+    if (!node) {
+      try {
+        node = await insertTreeNode({
+          parent_id: null,
+          name: DEFAULT_NODE_NAME,
+          node_type: 'dir',
+          sort_order: 999,
+          workspaceId: workspace.id,
+        }, workspace.platform)
+      } catch (err) {
+        // 并发重复点击时可能刚被创建：重新读一次，命中即复用
+        const retried = (await fetchTreeNodes(workspace.platform, workspace.id)) || []
+        node = retried.find((n) => n.name === DEFAULT_NODE_NAME) || retried.find((n) => n.name === DEFAULT_NODE_ALIAS) || null
+        if (!node) throw err
+      }
+      if (node) syncCreatedNodeToTree(node, workspace)
+    }
+    // 3) 业务分类：复用「其他分类」，缺失才创建
+    let categories = (await fetchCategories(workspace.id, workspace.platform)) || []
+    let category = categories.find((c) => c.name === DEFAULT_CATEGORY_NAME) || null
+    if (!category) {
+      try {
+        category = await insertCategory({
+          name: DEFAULT_CATEGORY_NAME,
+          platform: workspace.platform,
+          workspaceId: workspace.id,
+          sortOrder: 999,
+        })
+      } catch (err) {
+        const retried = (await fetchCategories(workspace.id, workspace.platform)) || []
+        category = retried.find((c) => c.name === DEFAULT_CATEGORY_NAME) || null
+        if (!category) throw err
+      }
+      if (category) categories = [...categories.filter((c) => c.name !== DEFAULT_CATEGORY_NAME), category]
+    }
+    return { workspace, node, category, nodes: nodeRows, categories }
+  }
+
+  // 一键创建并存入：补齐默认结构 → 回填表单 → 由 pendingQuickSave effect 继续当前入库
+  const handleQuickSetupAndSave = async () => {
+    if (saveSetupRef.current || saveSetupBusy || imageSavingRef.current) return
+    saveSetupRef.current = true
+    setSaveSetupBusy(true)
+    setImageSaveError('')
+    setImageSaveCancelled(false)
+    try {
+      const { workspace, node, category, nodes, categories } = await ensureDefaultSaveStructure()
+      setImageSaveOptions({
+        nodes: node ? [node, ...nodes.filter((n) => n.id !== node.id)] : nodes,
+        categories,
+        topics: [],
+      })
+      setImageSaveForm({
+        ...imageSaveForm,
+        workspaceId: workspace.id,
+        nodeId: node?.id || '',
+        topicId: '',
+        category: category?.name || DEFAULT_CATEGORY_NAME,
+      })
+      quickSavePendingRef.current = true
+      quickSetupWorkspaceRef.current = workspace
+      // 记录本次新建/复用的默认目录：入库成功后据此派发左侧目录引导
+      structGuidePendingRef.current = node?.id
+        ? { nodeId: node.id, workspaceId: workspace.id, name: node.name || DEFAULT_NODE_NAME }
+        : null
+    } catch (err) {
+      console.error('[AI图片入库] 一键创建默认结构失败:', err)
+      setImageSaveError(`一键创建失败：${err?.message || '请稍后重试'}`)
+    } finally {
+      saveSetupRef.current = false
+      setSaveSetupBusy(false)
+    }
+  }
+
+  // 有工作区但无目录：行内新建目录 / 使用默认目录，创建后自动回填阶段目录并继续入库
+  const handleCreateSaveNode = async (name) => {
+    if (saveSetupRef.current || saveSetupBusy) return false
+    const workspace = workspaces.find((w) => w.id === imageSaveForm.workspaceId)
+    if (!workspace) {
+      setImageSaveError('请先在弹窗内创建知识库')
+      return false
+    }
+    saveSetupRef.current = true
+    setSaveSetupBusy(true)
+    setImageSaveError('')
+    try {
+      const node = await insertTreeNode({
+        parent_id: null,
+        name: String(name || '').trim() || '默认目录',
+        node_type: 'dir',
+        sort_order: 999,
+        workspaceId: workspace.id,
+      }, workspace.platform)
+      syncCreatedNodeToTree(node, workspace)
+      setImageSaveOptions((prev) => ({
+        ...prev,
+        nodes: [...prev.nodes.filter((n) => n.id !== node.id), node],
+        topics: [],
+      }))
+      setImageSaveForm((prev) => ({ ...prev, nodeId: node.id, topicId: '' }))
+      notify?.(`已新建目录「${node.name}」`)
+      return true
+    } catch (err) {
+      setImageSaveError(`新建目录失败：${err.message}`)
+      return false
+    } finally {
+      saveSetupRef.current = false
+      setSaveSetupBusy(false)
+    }
   }
 
   // 按「上次保存的片段选择 + 当前最新问答」重算正文，用于判断是否有未保存的新分析
@@ -9499,7 +10043,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     if (msg?.kind === 'doc-chat' && sourceTab === 'qa') {
       return buildQaSearchText(
         { ...seg, latest: !!seg.latest && !!qa },
-        { summary: collectQaSummary(msg.id), qa },
+        { summary: collectQaSummary(msg.id), full: msg.fullText, qa },
       )
     }
     // 文档附件：内容摘要 + 最新问答 + 完整解析正文
@@ -9569,7 +10113,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     }
     let cancelled = false
     setImageSaveOptionsLoading(true)
-    setImageSaveError('')
+    // 失败后重新打开弹窗时保留失败原因，等用户改动表单再清空
+    if (!restoreSaveErrorRef.current) setImageSaveError('')
     Promise.all([
       fetchTreeNodes(workspace.platform, workspace.id),
       fetchCategories(workspace.id, workspace.platform),
@@ -9599,7 +10144,11 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
         if (!cancelled) setImageSaveError(`目录或分类加载失败：${err?.message || '请稍后重试'}`)
       })
       .finally(() => {
-        if (!cancelled) setImageSaveOptionsLoading(false)
+        if (!cancelled) {
+          setImageSaveOptionsLoading(false)
+          // 只保护「重新打开弹窗」这一轮，后续再拉取恢复正常清空
+          restoreSaveErrorRef.current = false
+        }
       })
     return () => { cancelled = true }
   }, [saveModalOpen, imageSaveForm.workspaceId, workspaces, activeView, currentWorkspace?.id])
@@ -9652,12 +10201,29 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     }])
   }
 
+  // 入库成功后的引导消息（两个 Tab 都进对话区）：展示保存路径 + 去改名 / 新建 / 继续提问
+  const appendSaveGuide = (label, { nodeId = '', workspaceId = '' } = {}) => {
+    const guide = {
+      role: 'ai',
+      id: `save-guide-${Date.now()}`,
+      kind: 'save-guide',
+      content: label,
+      guideNodeId: nodeId,
+      guideWorkspaceId: workspaceId,
+      results: [],
+    }
+    if (saveSourceTab === 'qa') setQaMessages((prev) => [...prev, guide])
+    else setImageMessages((prev) => [...prev, guide])
+  }
+
   const handleImageSave = async () => {
     if (imageSavingRef.current) return
     // 目标消息按来源 Tab 查找，找不到时退回打开弹窗时记录的引用
     const image = messagesOfTab(saveSourceTab).find((m) => m.id === imageSaveTargetId) || saveTargetMsgRef.current
     const workspace = workspaces.find((w) => w.id === imageSaveForm.workspaceId)
-    const node = imageSaveOptions.nodes.find((n) => n.id === imageSaveForm.nodeId)
+      // 一键创建后 workspaces 上下文可能晚一拍：兜底使用刚创建/复用的工作区，避免误报「请选择工作区」
+      || (quickSetupWorkspaceRef.current?.id === imageSaveForm.workspaceId ? quickSetupWorkspaceRef.current : null)
+    let node = imageSaveOptions.nodes.find((n) => n.id === imageSaveForm.nodeId)
     const resourceName = imageSaveForm.name.trim()
     if (!image || (image.kind === 'doc-chat' ? (image.docStatus !== 'ready' || !image.file || !image.fullText) : (image.imageStatus !== 'ready' || !image.file || !image.description))) {
       setImageSaveError('识别结果不可用，请重新上传后再存入')
@@ -9671,6 +10237,27 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     if (!workspace) {
       setImageSaveError('请选择知识库 / 工作区')
       return
+    }
+    if (!node) {
+      // 有工作区但没有目录（或目录已被删除）：自动补齐「默认目录」后继续，不卡住确认
+      try {
+        const ensured = await ensureDefaultSaveStructure(workspace)
+        node = ensured.node
+        setImageSaveOptions({
+          nodes: node ? [node, ...ensured.nodes.filter((n) => n.id !== node.id)] : ensured.nodes,
+          categories: ensured.categories,
+          topics: imageSaveOptions.topics || [],
+        })
+        setImageSaveForm((prev) => ({
+          ...prev,
+          nodeId: node?.id || '',
+          category: prev.category || ensured.category?.name || DEFAULT_CATEGORY_NAME,
+        }))
+      } catch (err) {
+        console.error('[AI图片入库] 自动创建默认目录失败:', err)
+        setImageSaveError(`自动创建默认目录失败：${err?.message || '请稍后重试'}`)
+        return
+      }
     }
     if (!node) {
       setImageSaveError('请选择有效的阶段目录')
@@ -9697,7 +10284,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
     if (isQa) {
       searchText = buildQaSearchText(
         { ...segments, latest: !!segments.latest && !!latestQa },
-        { summary: collectQaSummary(image.id), qa: latestQa },
+        { summary: collectQaSummary(image.id), full: image.fullText, qa: latestQa },
       )
     } else if (isDoc) {
       searchText = buildDocSearchText(
@@ -9715,11 +10302,15 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       setImageSaveError('至少保留一个文本片段，否则该图片无法被检索')
       return
     }
+    // 本次是否写入了扩展建议：入库后用于在会话卡片上标注「含扩展建议（非知识库内容）」
+    const includesExpansion = !!(segments.expansion && latestQa?.expansion)
 
     imageSavingRef.current = true
     setImageSaving(true)
     setImageSaveError('')
     setImageSaveCancelled(false)
+    // 校验已全部通过：立即收起弹窗，保存过程只保留轻量提示，不整屏挂着一个弹窗
+    setSaveModalOpen(false)
     const selectedTopic = imageSaveOptions.topics.find((t) => t.id === imageSaveForm.topicId) || null
     const baseLabel = `${workspace.name || workspace.platform} / ${node.name} / ${imageSaveForm.category || '其他分类'}`
     const savedLabel = selectedTopic ? `${baseLabel} / 专题：${selectedTopic.title}` : baseLabel
@@ -9745,6 +10336,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       const created = await insertKbArticle(payload)
       return created?.id || ''
     }
+    // 保存失败需要把弹窗重新打开（恢复勾选与表单内容）；成功后不复原
+    let reopenModalOnFail = false
     try {
       // 更新：只改这一条资源的正文与元信息，不重传文件、不新增记录
       if (imageSaveMode === 'update') {
@@ -9785,7 +10378,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
           },
           saveError: '',
         })
-        appendSaveHint(`已更新：${savedLabel}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`)
+        appendSaveHint(`已更新：${savedLabel}${includesExpansion ? '（含扩展建议，非知识库内容）' : ''}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`)
         setImageSaveTargetId('')
         setSaveModalOpen(false)
         try {
@@ -9890,7 +10483,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
       if (imageSaveMode === 'copy') {
         // 另存只新增记录，不改变原资源的「已存入」指向
         patchSaveTargetMessage(image.id, { saveError: '' })
-        appendSaveHint(`已另存为：${savedLabel}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`)
+        appendSaveHint(`已另存为：${savedLabel}${includesExpansion ? '（含扩展建议，非知识库内容）' : ''}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`)
       } else {
         // 入库结果写回该条消息（含内容签名，用于判断后续是否有新分析）
         patchSaveTargetMessage(image.id, {
@@ -9914,10 +10507,22 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
           },
           saveError: '',
         })
-        appendSaveHint(`已存入：${savedLabel}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`)
+        appendSaveHint(`已存入：${savedLabel}${includesExpansion ? '（含扩展建议，非知识库内容）' : ''}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`)
+        // 存入成功后的引导：提示保存路径 + 去改名 / 新建 / 继续提问（先存入，结构可后整理）
+        if (imageSaveMode === 'create') appendSaveGuide(savedLabel, { nodeId: node.id, workspaceId: workspace.id })
       }
       setImageSaveTargetId('')
       setSaveModalOpen(false)
+      // 一键创建并存入成功：弹窗关闭后派发一次左侧目录引导（指向新建的默认目录）
+      if (structGuidePendingRef.current) {
+        const guideDetail = structGuidePendingRef.current
+        structGuidePendingRef.current = null
+        window.setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('kb-guide-new-default-node', { detail: guideDetail }))
+        }, 300)
+      }
+      // 存入成功（非另存为）：收起 AI 助手面板，把注意力交给左侧新建的目录与引导
+      if (imageSaveMode !== 'copy') setOpen(false)
       try {
         onImageSaved?.({ entry, platform: workspace.platform, workspaceId: workspace.id, nodeId: node.id })
       } catch (refreshErr) {
@@ -9929,6 +10534,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
         console.warn('[AI图片入库] 保存已取消:', err)
         setImageSaveCancelled(true)
         setImageSaveError('操作已取消，图片和表单已保留，可再次点击「确认存入」')
+        reopenModalOnFail = true
       } else {
         console.error('[AI图片入库] 保存失败:', err)
         const failMsg = err?.message || '存入失败，请重试'
@@ -9936,16 +10542,66 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
         setImageSaveError(failMsg)
         // 失败原因也回到对话区，并保留该消息供重试（存储文件已回滚，不会写半条数据）
         if (image?.id) patchSaveTargetMessage(image.id, { saveError: failMsg })
+        reopenModalOnFail = true
       }
     } finally {
       imageSavingRef.current = false
       setImageSaving(false)
+      // 一键创建的工作区兜底只在本次入库期间有效，入库结束后恢复「已删除工作区」的正常清理
+      quickSetupWorkspaceRef.current = null
+      // 失败 / 取消：恢复弹窗，勾选与表单内容原样保留，可直接重试
+      if (reopenModalOnFail) {
+        restoreSaveErrorRef.current = true
+        setSaveModalOpen(true)
+      }
     }
   }
 
+  // 一键创建并存入：默认结构回填到 state 后再触发一次真正入库（此时读到的 workspace/node 才是新值）
+  useEffect(() => {
+    if (!quickSavePendingRef.current) return
+    if (!saveModalOpen) {
+      quickSavePendingRef.current = false
+      return
+    }
+    if (!imageSaveForm.workspaceId || !imageSaveForm.nodeId) return
+    quickSavePendingRef.current = false
+    handleImageSave()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [saveModalOpen, imageSaveForm.workspaceId, imageSaveForm.nodeId])
+
+  // 表单指向的工作区已被删除时：关闭弹窗并清掉旧工作区/目录/分类缓存
+  // 注意：完全没有工作区时不关弹窗，否则空状态（一键创建并存入）会被立刻关掉，表现为「弹窗一闪而过」
+  useEffect(() => {
+    // 一键创建并存入进行中（含刚回填工作区的同一帧）：工作区列表可能还没刷新，
+    // 此时不能按「工作区已删除」把弹窗关掉并清空表单，否则会吞掉这次入库
+    if (quickSavePendingRef.current || saveSetupBusy || imageSavingRef.current) return
+    if (imageSaveForm.workspaceId && quickSetupWorkspaceRef.current?.id === imageSaveForm.workspaceId) return
+    const staleFormWorkspace = !!imageSaveForm.workspaceId
+      && !workspaces.some((w) => w.id === imageSaveForm.workspaceId)
+    if (staleFormWorkspace) {
+      if (saveModalOpen) setSaveModalOpen(false)
+      setImageSaveTargetId('')
+      setImageSaveError('')
+      setImageSaveCancelled(false)
+      setImageSaveOptions({ nodes: [], categories: [], topics: [] })
+      setImageSaveForm((prev) => ({ ...prev, workspaceId: '', nodeId: '', topicId: '', category: '' }))
+    }
+    // 已无任何工作区：只清理残留的“上次入库目录”缓存，弹窗保持打开以展示空状态
+    if (workspaces.length === 0) {
+      try {
+        Object.keys(localStorage)
+          .filter((k) => k.startsWith('kb_ai_image_save_node_'))
+          .forEach((k) => localStorage.removeItem(k))
+      } catch {}
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspaces, imageSaveForm.workspaceId, saveModalOpen])
+
   const sendMessage = () => {
     const text = input.trim()
-    if (!text || isAnalyzing || imageProcessing) return
+    // aiInFlightRef 是同步锁：挡住同一 tick 内的重复提交（状态更新有延迟）
+    if (!text || isAnalyzing || imageProcessing || aiInFlightRef.current) return
 
     // 图片识别 Tab：统一走图片追问（含「存入知识库」操作意图识别，命中后不调 RAG）
     if (activeTab === 'image') {
@@ -9999,7 +10655,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   // 图片识别 Tab 的追问 / 存入意图
   const sendImageFollowUp = (rawText) => {
     const text = String(rawText || '').trim()
-    if (!text || isAnalyzing) return
+    if (!text || isAnalyzing || aiInFlightRef.current) return
 
     // 1) 操作意图：存入知识库 / 保存 / 归档 → 不发检索请求，直接打开入库弹窗
     if (isSaveIntent(text)) {
@@ -10088,6 +10744,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   }
 
   const handleKeyDown = (e) => {
+    // 中文输入法拼写中按 Enter 只是上屏候选词，不能当成发送，否则会发出「图」「图里的」这类半截问题
+    if (e.nativeEvent?.isComposing || e.keyCode === 229) return
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
       sendMessage()
@@ -10431,11 +11089,12 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
   const saveTargetMessage = messagesOfTab(saveSourceTab).find((m) => m.id === imageSaveTargetId) || saveTargetMsgRef.current || null
   const saveLatestQa = saveTargetMessage ? collectLatestQa(saveTargetMessage.id, saveSourceTab) : null
   const saveHasTextSegment = saveSourceType === 'qa'
-    ? !!(saveSegments.summary || (saveSegments.latest && saveLatestQa))
+    ? !!(saveSegments.summary || saveSegments.full || (saveSegments.latest && saveLatestQa) || (saveSegments.expansion && saveLatestQa?.expansion))
     : !!(
       saveSegments.overview
       || saveSegments.analysis
       || (saveSegments.latest && saveLatestQa)
+      || (saveSegments.expansion && saveLatestQa?.expansion)
       || saveSegments.full
     )
 
@@ -10456,7 +11115,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
               ? { left: robotPos.x, top: robotPos.y, right: 'auto', bottom: 'auto' }
               : { right: '24px', bottom: '24px' }),
           }}
-          className={`pointer-events-auto fixed z-[100] border-0 bg-transparent p-0 shadow-none ${
+          className={`pointer-events-none fixed z-[100] border-0 bg-transparent p-0 shadow-none ${
             dragging ? 'cursor-grabbing' : 'cursor-grab'
           }`}
         >
@@ -10474,7 +11133,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
             </div>
           </div>
 
-          <div className="kb-ai-float">
+          <div className="kb-ai-float pointer-events-none">
             <video
               src="/assets/images/ai-idle.webm"
               autoPlay
@@ -10482,10 +11141,15 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
               muted
               playsInline
               disablePictureInPicture
-              className="h-auto w-[117px] max-sm:w-[94px] object-contain"
+              className="pointer-events-none h-auto w-[117px] max-sm:w-[94px] object-contain"
               style={{ background: 'transparent', filter: 'drop-shadow(0 6px 16px rgba(37, 99, 235, 0.18))' }}
             />
           </div>
+          {/* 可交互命中层：只覆盖机器人本体，视频四周的透明区域不拦截下方按钮（点击/拖拽事件冒泡到按钮） */}
+          <span
+            aria-hidden="true"
+            className="pointer-events-auto absolute left-[12px] right-[12px] top-[34px] bottom-0"
+          />
         </button>
       )}
 
@@ -10872,7 +11536,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
                                       key={q}
                                       type="button"
                                       onClick={() => sendImageFollowUp(q)}
-                                      disabled={isAnalyzing}
+                                      disabled={isAnalyzing || aiSending}
                                       className="rounded-full border border-blue-100 bg-blue-50/60 px-2.5 py-1 text-[11px] font-medium text-blue-600 transition hover:border-blue-300 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
                                     >
                                       {q}
@@ -10955,6 +11619,25 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
 
                   // 图片识别 Tab 的追问回答 / 提示消息：底部固定 [继续提问] [存入知识库]，来源只显示当前临时图片
                   if (activeTab === 'image') {
+                    if (m.kind === 'save-guide') {
+                      return (
+                        <SaveGuideCard
+                          key={i}
+                          label={String(m.content || '')}
+                          onGoRename={() => {
+                            if (!m.guideNodeId) return
+                            onNavigate?.(`node:${m.guideNodeId}`)
+                            // 派发给侧边栏：直接打开该目录的重命名输入框
+                            window.dispatchEvent(new CustomEvent('kb-open-rename-node', { detail: { nodeId: m.guideNodeId } }))
+                          }}
+                          onGoCreate={() => {
+                            onNavigate?.('admin')
+                            notify?.('目录在左侧目录树右键新建，业务分类在管理中心「分类」新增')
+                          }}
+                          onContinue={() => inputRef.current?.focus()}
+                        />
+                      )
+                    }
                     if (m.kind === 'image-hint') {
                       return (
                         <div key={i} className="flex justify-start">
@@ -11068,6 +11751,27 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
                     )
                   }
 
+                  // 存入成功引导（知识问答 Tab）：与图片识别 Tab 使用同一张引导卡片
+                  if (m.kind === 'save-guide') {
+                    return (
+                      <SaveGuideCard
+                        key={i}
+                        label={String(m.content || '')}
+                        onGoRename={() => {
+                          if (!m.guideNodeId) return
+                          onNavigate?.(`node:${m.guideNodeId}`)
+                          // 派发给侧边栏：直接打开该目录的重命名输入框
+                          window.dispatchEvent(new CustomEvent('kb-open-rename-node', { detail: { nodeId: m.guideNodeId } }))
+                        }}
+                        onGoCreate={() => {
+                          onNavigate?.('admin')
+                          notify?.('目录在左侧目录树右键新建，业务分类在管理中心「分类」新增')
+                        }}
+                        onContinue={() => inputRef.current?.focus()}
+                      />
+                    )
+                  }
+
                   const prev = messages[i - 1]
                   const queryText = prev && prev.role === 'user' ? prev.content : ''
                   // RAG 拒答（正文即固定拒答句）时：不再渲染任何来源卡片，避免无关资料造成误导
@@ -11160,6 +11864,9 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
                         <div className="flex items-center gap-1.5">
                           <XiaozhiSpark />
                           <span className="text-xs font-medium text-blue-600">小知回答</span>
+                          {m.ragAnswer && (
+                            <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-600">基于知识库</span>
+                          )}
                         </div>
                         {/* 图片概览消息：缩略图 + 文件名 + 临时图片标识，点击缩略图可预览 */}
                         {(m.imageThumbnail || m.fileName) && (
@@ -11237,6 +11944,37 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
                               </span>
                             ))}
                           </div>
+                        )}
+                        {/* 扩展回答：与知识库依据、来源卡片严格分开；默认不生成，需用户点击 */}
+                        {m.ragAnswer && (
+                          m.expansion ? (
+                            <div className="mt-3.5 rounded-xl border border-dashed border-amber-200/60 bg-amber-50/30 p-4">
+                              <div className="flex items-baseline justify-between gap-2">
+                                <span className="text-xs font-semibold text-amber-700/90">扩展建议</span>
+                                <span className="shrink-0 text-[10px] font-normal text-amber-600/60">
+                                  {m.expansionLabel || '非知识库内容，仅供参考'}
+                                </span>
+                              </div>
+                              <div className="mt-2 space-y-2">
+                                {String(m.expansion).split(/\n+/).map((s) => s.trim()).filter(Boolean).map((p, k) => (
+                                  <p key={k} className="whitespace-pre-wrap text-xs leading-[1.6] text-gray-600">{renderInlineMarkdown(p)}</p>
+                                ))}
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-gray-100 pt-2">
+                              <span className="text-[11px] text-gray-400">需要更多思路？可补充一段通用经验</span>
+                              <button
+                                type="button"
+                                onClick={() => handleExpandAnswer(i, m)}
+                                disabled={!!expandingAnswers[`${activeTab}:${i}`] || isAnalyzing}
+                                title="生成非知识库内容的通用建议，仅供参考"
+                                className="rounded-lg border border-amber-200 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-700 transition hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-60"
+                              >
+                                {expandingAnswers[`${activeTab}:${i}`] ? '正在生成扩展建议…' : '扩展回答'}
+                              </button>
+                            </div>
+                          )
                         )}
                         {/* 知识问答：基于附件的回答底部提供「存入知识库」（附件原文件 + 问答摘要 + 最新回答） */}
                         {activeTab === 'qa' && (() => {
@@ -11397,7 +12135,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={handleKeyDown}
-                  disabled={isAnalyzing || (activeTab === 'image' && !imageContext?.description)}
+                  disabled={isAnalyzing || aiSending || (activeTab === 'image' && !imageContext?.description)}
                   placeholder={
                     activeTab === 'image'
                       ? (isAnalyzing
@@ -11414,7 +12152,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
                 <button
                   type="button"
                   onClick={sendMessage}
-                  disabled={!input.trim() || isAnalyzing || imageProcessing || (activeTab === 'qa' && qaAttachment?.status === 'parsing')}
+                  disabled={!input.trim() || isAnalyzing || aiSending || imageProcessing || (activeTab === 'qa' && qaAttachment?.status === 'parsing')}
                   className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#eef4ff] text-blue-600 transition hover:bg-blue-100 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-300"
                   title="发送"
                 >
@@ -11514,6 +12252,18 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
         </div>
       )}
 
+      {/* 保存轻提示：弹窗已收起，保存过程只保留这一条底部悬浮胶囊，不遮挡任何操作 */}
+      {imageSaving && createPortal(
+        <div
+          data-save-saving-hint
+          className="pointer-events-none fixed bottom-6 left-1/2 z-[140] flex -translate-x-1/2 items-center gap-2 rounded-full border border-blue-100 bg-white/95 px-4 py-2 text-[13px] text-gray-600 shadow-[0_8px_24px_rgba(37,99,235,0.16)] backdrop-blur"
+        >
+          <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-blue-100 border-t-blue-600" />
+          正在保存到知识库…
+        </div>,
+        document.body
+      )}
+
       {/* 图片确认入库：识别完成后才选择工作空间、目录与分类 */}
       <ImageSaveModal
         open={saveModalOpen}
@@ -11532,6 +12282,9 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
           topics: imageSaveOptions.topics || [],
         }}
         optionsLoading={imageSaveOptionsLoading}
+        setupBusy={saveSetupBusy}
+        onQuickSetupAndSave={handleQuickSetupAndSave}
+        onCreateNode={handleCreateSaveNode}
         error={imageSaveError}
         errorCancelled={imageSaveCancelled}
         saving={imageSaving}
@@ -11545,30 +12298,31 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved }) 
           }))
         }}
         onSegmentQuick={(mode) => {
+          const canExpand = !!saveLatestQa?.expansion
           let next
           if (saveSourceType === 'qa') {
-            // 知识问答附件：附件必存，问答摘要 / 最新回答按快捷项切换
+            // 知识问答附件：附件必存，问答摘要 / 最新回答按快捷项切换；扩展建议只在「全选」时带上
             next = mode === 'clear'
-              ? { image: true, summary: false, latest: false }
-              : { image: true, summary: true, latest: true }
-          } else if (mode === 'all') next = { image: true, overview: true, analysis: true, latest: true, full: true }
-          else if (mode === 'key') next = { image: true, overview: true, analysis: true, latest: true, full: false }
-          else next = { image: true, overview: false, analysis: false, latest: false, full: false }
+              ? { image: true, summary: false, full: false, latest: false, expansion: false }
+              : { image: true, summary: true, full: mode === 'all', latest: true, expansion: mode === 'all' && canExpand }
+          } else if (mode === 'all') next = { image: true, overview: true, analysis: true, latest: true, full: true, expansion: canExpand }
+          else if (mode === 'key') next = { image: true, overview: true, analysis: true, latest: true, full: false, expansion: false }
+          else next = { image: true, overview: false, analysis: false, latest: false, full: false, expansion: false }
           setImageSaveForm((prev) => ({ ...prev, segments: next }))
         }}
         hasLatestQa={!!saveLatestQa}
+        hasExpansion={!!saveLatestQa?.expansion}
         sourceType={saveSourceType}
         mode={imageSaveMode}
         workspaceLabel={
           workspaces.find((w) => w.id === imageSaveForm.workspaceId)?.name
           || currentWorkspace?.name
-          || currentPlatform
+          || ''
         }
         canConfirm={
           !imageSaving
           && !imageSaveOptionsLoading
           && !!imageSaveForm.workspaceId
-          && !!imageSaveForm.nodeId
           && !!imageSaveForm.name.trim()
           && saveHasTextSegment
         }
@@ -11621,6 +12375,8 @@ export default function App() {
   // 切换端时：进入加载中状态（带全屏遮罩）+ 请求锁（防止连续切换时旧请求回写）
   const [switchLoading, setSwitchLoading] = useState(false)
   const switchLockRef = useRef(0)
+  // AI 助手会话重置信号：工作空间被删除时递增 epoch，通知 AIChatWidget 丢弃该空间的会话
+  const [aiReset, setAiReset] = useState({ id: '', epoch: 0 })
   // 删除工作空间时的全屏锁：await 删除期间阻止切换工作空间/刷新等并发操作
   const [deletingWorkspace, setDeletingWorkspace] = useState(false)
   // 初始化数据加载（登录/切账号/会话恢复）：全局「加载中」状态，覆盖登录页与主界面
@@ -11662,6 +12418,9 @@ export default function App() {
   const leaveGuardRef = useRef(null)
   // 用户已确认「放弃修改并退出」后放行一次跳转，避免守卫重复弹窗
   const bypassLeaveGuardRef = useRef(false)
+  // 主动退出登录标记：登出过程中不把当前页面暂存为「登录后回跳目标」，
+  // 保证用户退出后再次登录统一进入总览（有数据→总览，无数据→总览的创建空间引导）
+  const loggingOutRef = useRef(false)
   // 统一离开确认弹窗：true = 放弃修改继续离开
   const confirmLeave = () =>
     confirm({
@@ -11805,7 +12564,15 @@ export default function App() {
   useEffect(() => {
     if (!isSupabaseConfigured || !authReady) return
     if (!user) {
-      if (isLoginPath) return
+      if (isLoginPath) {
+        loggingOutRef.current = false
+        return
+      }
+      // 主动退出登录：不暂存回跳目标，直接去登录页，登录后统一落在总览
+      if (loggingOutRef.current) {
+        routerNavigate('/login', { replace: true })
+        return
+      }
       // 未登录访问深链：先记住目标路径，登录成功后原路返回（普通页面不覆盖、不清除，交给时效控制）
       if (isAppRoutePath(location.pathname)) {
         saveReturnTo(`${location.pathname}${location.search || ''}`)
@@ -11813,6 +12580,7 @@ export default function App() {
       routerNavigate('/login', { replace: true })
       return
     }
+    loggingOutRef.current = false
     // 已登录：只要还存在未消费的回跳目标就回到该页面（只回跳一次）。
     // 不依赖当前是否停在 /login——登录流程可能把地址重置成 /，此时同样要回跳。
     const target = consumeReturnTo()
@@ -12186,6 +12954,7 @@ export default function App() {
     // 注意：不再写 has_seen_newbie_tip —— 新建工作空间下左侧本就没有知识库目录，
     // 此时正是需要「+ 新增知识库」引导气泡的时机。
     setCurrentPlatform(created?.platform || payload.platform, created?.id)
+    return created
   }
 
   // 静默刷新总览统计 + 分类（切回 forms 视图、管理中心增删分类后用，不阻塞、不清空旧数据）
@@ -12265,9 +13034,12 @@ export default function App() {
 
   // 右上角「退出登录」：调用 signOut 后跳登录页
   const handleLogout = async () => {
+    // 标记为主动退出：后续认证状态变化不再记录回跳目标
+    loggingOutRef.current = true
     try {
       await signOutUser()
     } catch (err) {
+      loggingOutRef.current = false
       setAppToast(`退出失败：${err.message}`)
       return
     }
@@ -12345,7 +13117,7 @@ export default function App() {
   }
 
   // 删除工作空间成功后：清空残留状态、回退/切换激活端、切回总览切断子路由（由管理中心删除流程调用）
-  const handleWorkspaceDeleted = async (deletedPlatform) => {
+  const handleWorkspaceDeleted = async (deletedPlatform, deletedWorkspaceId) => {
     setDeletingWorkspace(true)
     switchLockRef.current++ // 使删除前发起的在途请求全部失效，防止旧回包覆盖回写
     try {
@@ -12371,6 +13143,14 @@ export default function App() {
         _setCurrentPlatform(rows[0].platform)
         try { localStorage.setItem(PLATFORM_STORAGE_KEY, rows[0].platform) } catch {}
       }
+      // 3b) 已无任何工作空间：清掉残留的“上次激活工作空间”，避免旧平台值继续作为兜底展示
+      if (rows.length === 0) {
+        try { localStorage.removeItem(PLATFORM_STORAGE_KEY) } catch {}
+      }
+      // 3c) 被删工作空间的历史询问快照一并清掉，避免删除后历史列表残留旧会话
+      try { localStorage.removeItem(`kb_ai_history_${deletedPlatform}`) } catch {}
+      // 3d) 通知 AI 助手：丢弃被删工作空间的会话（删的是当前空间时立即回到空白初始态）
+      setAiReset((prev) => ({ id: deletedWorkspaceId || '', epoch: prev.epoch + 1 }))
       // 4) 删除的是当前激活端：切回总览，切断停留在被删空间下文章/目录等子路由
       if (isCurrentDeleted) navigate('overview')
       // 5) 清理已删除平台遗留的「幽灵目录节点」与「幽灵正文数据」
@@ -12654,6 +13434,8 @@ export default function App() {
           userId={user.id}
           notify={setAppToast}
           onImageSaved={handleAIImageSaved}
+          workspacesLoaded={workspacesLoaded}
+          aiReset={aiReset}
         />
       )}
 

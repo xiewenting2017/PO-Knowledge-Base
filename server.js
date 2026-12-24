@@ -587,7 +587,10 @@ app.get('/api/files/:id', async (req, res) => {
 // ============ AI RAG 问答（DeepSeek / OpenAI 兼容协议） ============
 // 接口：POST /api/ai/rag-answer
 // 请求体：{ question: string, user_id: string, platform: string, stream?: boolean, sources?: 临时图片来源[],
-//          history?: {role:'user'|'assistant', content:string}[], imageContext?: {fileName, description} }
+//          history?: {role:'user'|'assistant', content:string}[], imageContext?: {fileName, description},
+//          expand?: boolean, kbAnswer?: string }
+//   - expand=true  ：额外生成【扩展建议】通用经验段（默认关闭，仅用户显式触发）
+//   - kbAnswer     ：点击某条回答的「扩展回答」时传入该回答正文，后端只生成扩展段，不重复检索/生成知识库段
 //   - user_id + platform 共同锁定「当前用户 + 当前工作空间」
 //   - history / imageContext 为多轮对话可选字段：追问时按规则重写检索 query，并把 history 一并送 LLM
 //   - stream=true  ：SSE 流式返回（{type:'token'} / {type:'done'} / {type:'fallback'}）
@@ -904,6 +907,10 @@ function ragBuildSystemPrompt(top, question, { hasTemporaryImage = false, isFoll
     '2. 禁止推测、补全、编造，禁止把「看起来相关」的概念拼成答案。',
     '3. 每条关键结论后面必须标注对应来源编号 [1] [2] 等，编号必须来自下方参考资料的序号；即使只有一段参考资料，也必须在至少一个结论后标注 [1]。',
     '4. 若资料只能部分支撑问题、不足以回答具体做法：最多只用一句话说明资料未覆盖该问题，不得展开列举资料内容，不得凭空给出做法或建议。',
+    '【扩展建议段落】',
+    '- 参考资料里以「【扩展建议/非知识库内容】」开头的段落，是用户保存的通用经验，不属于知识库事实。',
+    '- 引用这部分内容时，必须在对应结论前标注「（扩展建议，非知识库内容）」，不得表述为知识库中的规定、流程或事实。',
+    '- 该段落与知识库正文冲突时，以知识库正文为准；它不能替代知识库依据，也不能单独作为「能回答」的理由。',
     '【排版规则】',
     '5. 只有在真正回答了问题时，才先用 1-2 句话给出结论/总览（一段正文，不用列表）。',
     '6. 只有真正回答了问题时，才用短列表分点，每点格式必须为「- **小标题**：简短说明」，每条不超过 40 字。',
@@ -919,6 +926,61 @@ function ragBuildSystemPrompt(top, question, { hasTemporaryImage = false, isFoll
     '【参考资料】',
     contextText,
   ].join('\n')
+}
+
+// ---- 扩展回答：知识库依据之外、由用户显式触发的通用经验补充 ----
+// 只在 expand=true 时生成；输出必须剥掉引用编号，且绝不进入 sources，避免混淆「知识库依据」
+const RAG_EXPANSION_LABEL = '非知识库内容，仅供参考'
+const RAG_EXPANSION_TIMEOUT_MS = 8000
+
+function ragBuildExpansionPrompt(kbAnswer) {
+  return [
+    '你是产品经理的问答助手。用户已经拿到一段「知识库回答」，现在请你补充一段【扩展建议】。',
+    '【扩展建议规则】',
+    '1. 这是脱离知识库的通用产品/业务经验补充，禁止声称来自知识库、文档或资料。',
+    '2. 严禁输出任何引用编号（如 [1]），严禁出现文件名、链接、资料来源；严禁编造具体数字与案例。',
+    '3. 不得与「知识库回答」冲突；若你的经验与回答不一致，以知识库回答为准，并说明差异点。',
+    '4. 当知识库回答为「知识库中未找到相关信息。」时，直接给通用经验建议，不要重复该句。',
+    '5. 排版：先用 1 句话总结补充方向，再用最多 4 条短列表，每点格式为「- **小标题**：简短说明」，每条不超过 40 字。',
+    '6. 不要输出 Markdown 表格、代码块、标题井号，也不要输出【扩展建议】这类标题。',
+    '',
+    '【知识库回答】',
+    String(kbAnswer || '').trim() || '知识库中未找到相关信息。',
+  ].join('\n')
+}
+
+// 生成扩展建议；任何失败都返回 { ok:false }，不影响知识库回答本身
+async function ragGenerateExpansion({ question, kbAnswer, history }) {
+  const apiKey = process.env.LLM_API_KEY
+  const baseUrl = (process.env.LLM_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, '')
+  const model = process.env.LLM_MODEL || 'deepseek-chat'
+  if (!apiKey) {
+    console.error('[ai/rag-answer] 扩展建议未生成：LLM_API_KEY 未配置')
+    return { ok: false, reason: 'LLM_KEY_MISSING' }
+  }
+  const t0 = Date.now()
+  const r = await ragCallLlm({
+    apiKey,
+    llmUrl: `${baseUrl}/chat/completions`,
+    model,
+    systemPrompt: ragBuildExpansionPrompt(kbAnswer),
+    question,
+    history: (history || []).slice(-2),
+    stream: false,
+    timeoutMs: RAG_EXPANSION_TIMEOUT_MS,
+  })
+  if (!r.ok) {
+    console.warn('[ai/rag-answer] 扩展建议失败:', { reason: r.reason, 耗时ms: Date.now() - t0 })
+    return { ok: false, reason: r.reason }
+  }
+  // 兜底净化：剥掉模型可能带出的标题/引用编号，扩展段不得伪造引用
+  const text = String(r.content || '')
+    .replace(/【扩展建议】/g, '')
+    .replace(/\[\d{1,2}\]/g, '')
+    .trim()
+  if (!text) return { ok: false, reason: 'EMPTY' }
+  console.log('[ai/rag-answer] 扩展建议完成:', { 字数: text.length, 耗时ms: Date.now() - t0 })
+  return { ok: true, text }
 }
 
 // 调用 DeepSeek（OpenAI 兼容），支持 stream；通过 onToken 回调逐 token 吐出
@@ -1128,6 +1190,9 @@ app.post('/api/ai/rag-answer', async (req, res) => {
     const user_id = String(req?.authUser?.id || req?.body?.user_id || '').trim()
     const platform = String(req?.body?.platform || '').trim()
     const wantStream = req?.body?.stream === true
+    // 扩展回答：默认关闭，仅用户点击「扩展回答」/打开开关时才生成
+    const wantExpand = req?.body?.expand === true
+    const kbAnswerInput = String(req?.body?.kbAnswer || '').trim().slice(0, 1500)
     // 多轮对话：history 只取 role/content，imageContext 只取文件名 + VLM 描述；缺省即等价单轮问答
     const history = ragNormalizeHistory(req?.body?.history)
     const imageContext = {
@@ -1176,6 +1241,30 @@ app.post('/api/ai/rag-answer', async (req, res) => {
     }
 
     if (!question) return res.status(400).json({ error: '缺少 question' })
+
+    // 0) 仅扩展模式：点击某条回答的「扩展回答」时，只生成【扩展建议】
+    //    知识库段与来源卡片沿用前端已展示内容，不重复检索、不重复生成，也不改动检索评分
+    if (wantExpand && kbAnswerInput) {
+      const exp = await ragGenerateExpansion({ question, kbAnswer: kbAnswerInput, history })
+      const payload = {
+        content: '',
+        sources: [],
+        fallback: false,
+        refused: false,
+        expansion: exp.ok ? exp.text : '',
+        expansionLabel: RAG_EXPANSION_LABEL,
+        ...(exp.ok ? {} : { expansionFallback: true }),
+      }
+      console.log('[ai/rag-answer] 仅扩展模式:', { 成功: exp.ok, reason: exp.reason || null, 历史条数: history.length })
+      if (wantStream) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+        res.setHeader('Cache-Control', 'no-cache')
+        res.write(`data: ${JSON.stringify({ type: 'done', ...payload })}\n\n`)
+        return res.end()
+      }
+      return res.json(payload)
+    }
+
     if (!user_id || !platform) {
       return res.status(400).json({ error: '缺少 user_id 或 platform（每次提问必须按当前用户+工作空间独立检索）' })
     }
@@ -1219,7 +1308,21 @@ app.post('/api/ai/rag-answer', async (req, res) => {
       console.log('[ai/rag-answer] 无有效正文/低相关 → 直接未找到', {
         topScore: top[0]?.score || 0, 片段数: top.length, 有正文片段数: usable.length,
       })
-      const payload = { content: RAG_NO_ANSWER_TEXT, sources: [], fallback: false, refused: true }
+      // 知识库段固定为拒答句；用户显式开启扩展时才额外生成通用建议（不带引用、不带来源）
+      let expansion = ''
+      let expansionFallback = false
+      if (wantExpand) {
+        const exp = await ragGenerateExpansion({ question, kbAnswer: RAG_NO_ANSWER_TEXT, history })
+        expansion = exp.ok ? exp.text : ''
+        expansionFallback = !exp.ok
+      }
+      const payload = {
+        content: RAG_NO_ANSWER_TEXT,
+        sources: [],
+        fallback: false,
+        refused: true,
+        ...(wantExpand ? { expansion, expansionLabel: RAG_EXPANSION_LABEL, expansionFallback } : {}),
+      }
       if (wantStream) {
         res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
         res.setHeader('Cache-Control', 'no-cache')
@@ -1316,11 +1419,20 @@ app.post('/api/ai/rag-answer', async (req, res) => {
       强制拒答: refused,
     })
 
+    // 6) 扩展建议：仅在用户显式开启时，在知识库段定稿后再生成，避免与知识库依据混淆
+    let expansion = ''
+    let expansionFallback = false
+    if (wantExpand) {
+      const exp = await ragGenerateExpansion({ question, kbAnswer: finalContent, history })
+      expansion = exp.ok ? exp.text : ''
+      expansionFallback = !exp.ok
+    }
+
     if (wantStream) {
-      res.write(`data: ${JSON.stringify({ type: 'done', content: finalContent, sources: finalSources, fallback: false, refused })}\n\n`)
+      res.write(`data: ${JSON.stringify({ type: 'done', content: finalContent, sources: finalSources, fallback: false, refused, ...(wantExpand ? { expansion, expansionLabel: RAG_EXPANSION_LABEL, expansionFallback } : {}) })}\n\n`)
       return res.end()
     }
-    return res.json({ content: finalContent, sources: finalSources, fallback: false, refused })
+    return res.json({ content: finalContent, sources: finalSources, fallback: false, refused, ...(wantExpand ? { expansion, expansionLabel: RAG_EXPANSION_LABEL, expansionFallback } : {}) })
   } catch (e) {
     console.error('[ai/rag-answer] 异常:', e)
     return res.status(500).json({ error: e?.message || 'rag-answer failed' })

@@ -156,3 +156,73 @@ body {
 .kb-tooltip-float {
   animation: kb-tooltip-float 2.5s ease-in-out infinite;
 }
+
+/* ===== 存入知识库：冷启动卡片轻量微动画（只做一次，不循环）===== */
+/* 卡片首次出现：淡入 + 轻微上移 180ms */
+@keyframes kb-save-card-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.kb-save-card-in {
+  animation: kb-save-card-in 0.18s ease-out both;
+}
+
+/* 默认结构名称依次轻微高亮（总时长约 640ms，不超过 1s） */
+@keyframes kb-structure-pulse {
+  0%   { background-color: transparent; color: inherit; }
+  40%  { background-color: rgba(37, 99, 235, 0.12); color: #1d4ed8; }
+  100% { background-color: transparent; color: inherit; }
+}
+.kb-structure-item {
+  border-radius: 4px;
+  padding: 0 2px;
+  animation: kb-structure-pulse 0.32s ease-in-out both;
+}
+
+/* 存入成功：对勾轻微弹出 */
+@keyframes kb-check-pop {
+  0%   { opacity: 0; transform: scale(0.8); }
+  100% { opacity: 1; transform: scale(1); }
+}
+.kb-check-pop {
+  animation: kb-check-pop 0.16s ease-out both;
+}
+
+/* 存入成功：引导按钮淡入上移 */
+@keyframes kb-guide-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.kb-guide-in {
+  animation: kb-guide-in 0.16s ease-out both;
+}
+
+/* 一键创建并存入：左侧新建目录高亮 2 次后自然停止 */
+@keyframes kb-node-guide-pulse {
+  0%, 100% { background-color: transparent; }
+  50%      { background-color: rgba(37, 99, 235, 0.14); }
+}
+.kb-node-guide-pulse {
+  animation: kb-node-guide-pulse 0.6s ease-in-out 2;
+}
+
+/* 引导气泡里的小手：持续向左轻移，提醒用户看左侧的默认目录 */
+@keyframes kb-hand-nudge {
+  0%, 100% { transform: translateX(0); }
+  50%      { transform: translateX(-4px); }
+}
+.kb-hand-nudge {
+  animation: kb-hand-nudge 1.6s ease-in-out infinite;
+}
+
+/* 尊重系统「减少动态效果」设置：关闭上述动画与过渡 */
+@media (prefers-reduced-motion: reduce) {
+  .kb-save-card-in,
+  .kb-structure-item,
+  .kb-check-pop,
+  .kb-guide-in,
+  .kb-node-guide-pulse,
+  .kb-hand-nudge {
+    animation: none !important;
+  }
+}

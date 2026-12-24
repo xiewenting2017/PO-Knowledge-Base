@@ -64,6 +64,9 @@ const iconMap = {
   clock: ClockIcon,
 }
 
+// 「一键创建并存入」成功后的默认目录引导：每次创建只出现一次（关闭后本次不再出现，不做永久静默）
+const structGuideText = (name) => `已创建默认知识库与「${name}」，可点击改名，或在管理中心新建目录/分类。`
+
 // ============ 输入对话框（替代不被支持的 window.prompt） ============
 function PromptDialog({ open, title, description, placeholder, maxLength, onClose, onSubmit }) {
   const [text, setText] = useState('')
@@ -160,6 +163,7 @@ function TreeNodeRow({
   sortable = false, // 是否启用 dnd-kit sortable（仅顶层节点）
   badge = null, // { articleCount, resourceCount } | null（当前节点的角标）
   badgesMap = {}, // 透传给子节点，让子节点也能拿到自己的角标
+  guide = null, // 「一键创建并存入」默认目录引导：{ nodeId, name, onDismiss } | null
 }) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [editing, setEditing] = useState(null) // null | 'rename' | 'new-child' | 'new-sibling'
@@ -169,6 +173,8 @@ function TreeNodeRow({
   const inputRef = useRef(null)
   const menuBtnRef = useRef(null)
   const [menuPos, setMenuPos] = useState(null) // 「⋯」下拉菜单的 fixed 坐标（Portal 到 body）
+  const rowRef = useRef(null)
+  const [guidePos, setGuidePos] = useState(null) // 引导气泡的 fixed 坐标（Portal 到 body，避免被目录树滚动区裁切）
 
   // dnd-kit sortable（仅顶层节点启用）
   const {
@@ -202,6 +208,8 @@ function TreeNodeRow({
 
   const hasChildren = node.children?.length > 0
   const isExpanded = expanded.has(node.id)
+  // 本行是否为一键创建后的引导目标：高亮 + 右侧手指气泡
+  const isGuided = !!guide && String(guide.nodeId) === String(node.id)
 
   useEffect(() => {
     if (editing && inputRef.current) {
@@ -209,6 +217,37 @@ function TreeNodeRow({
       inputRef.current.select()
     }
   }, [editing])
+
+  // 引导气泡定位：跟随本行的实际位置（目录树滚动 / 窗口缩放时同步校准）
+  useEffect(() => {
+    if (!isGuided) {
+      setGuidePos(null)
+      return
+    }
+    let raf = 0
+    let tries = 0
+    const update = () => {
+      const rect = rowRef.current?.getBoundingClientRect()
+      if (!rect) return false
+      setGuidePos({ top: rect.top + rect.height / 2, left: rect.right + 18 })
+      return true
+    }
+    // 节点可能晚于引导事件挂载（树加载中）时，逐帧重试直到测到位置
+    const tick = () => {
+      if (update()) return
+      if (tries >= 60) return
+      tries += 1
+      raf = requestAnimationFrame(tick)
+    }
+    tick()
+    window.addEventListener('scroll', update, true)
+    window.addEventListener('resize', update)
+    return () => {
+      cancelAnimationFrame(raf)
+      window.removeEventListener('scroll', update, true)
+      window.removeEventListener('resize', update)
+    }
+  }, [isGuided, node.id, guide?.name])
 
   // 内联保存
   const commitEdit = async () => {
@@ -306,9 +345,22 @@ function TreeNodeRow({
   // 系统节点（is_system=true）只允许"新增子目录"，不允许重命名/删除/同级新增
   const locked = node.is_system
 
+  // 外部触发重命名（如 AI 助手「去修改目录名称」派发 kb-open-rename-node）：直接打开该目录的重命名输入框
+  useEffect(() => {
+    const onOpenRename = (e) => {
+      if (String(e?.detail?.nodeId || '') !== String(node.id)) return
+      if (locked) return
+      setEditing('rename')
+      setEditText(node.name)
+    }
+    window.addEventListener('kb-open-rename-node', onOpenRename)
+    return () => window.removeEventListener('kb-open-rename-node', onOpenRename)
+  }, [node.id, node.name, locked])
+
   return (
     <li ref={setNodeRef} style={dndStyle}>
       <div
+        ref={rowRef}
         {...(sortable ? attributes : {})}
         {...(sortable ? listeners : {})}
         onDragOver={onDragOver}
@@ -320,7 +372,7 @@ function TreeNodeRow({
           isActive
             ? 'bg-blue-50 font-medium text-blue-700'
             : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900'
-        }`}
+        } ${isGuided ? 'kb-node-guide-pulse' : ''}`}
       >
         {/* 拖拽手柄（仅顶层节点）— 始终占位，hover 仅改透明度，避免宽度抖动 */}
         {sortable ? (
@@ -494,6 +546,74 @@ function TreeNodeRow({
             document.body
           )}
         </div>
+
+        {/* 一键创建并存入后的轻量引导：Portal 到 body 并用 fixed 定位（避免被目录树滚动区裁切）。
+            外层 pointer-events-none，不挡目录点击；仅气泡内按钮可点。 */}
+        {isGuided && guidePos && createPortal(
+          <div
+            data-struct-guide
+            className="pointer-events-none fixed z-[80] w-[320px] -translate-y-1/2"
+            style={{ top: guidePos.top, left: guidePos.left }}
+          >
+            <div className="kb-guide-in pointer-events-auto relative rounded-xl border border-blue-100 bg-white px-4 py-3.5 shadow-[0_8px_24px_rgba(37,99,235,0.14)]">
+              {/* 指向左侧「默认目录」行的箭头：与卡片同底色同描边，向右压过边框 1px 消除接缝 */}
+              <svg
+                viewBox="0 0 11 20"
+                width="11"
+                height="20"
+                aria-hidden="true"
+                className="absolute top-1/2 -left-[10px] -translate-y-1/2"
+              >
+                <path d="M11 0 L0 10 L11 20" fill="#ffffff" stroke="#dbeafe" strokeWidth="1" />
+              </svg>
+              <div className="flex items-start gap-1.5">
+                {/* 朝左的小手：与左侧三角一起指向「默认目录」这一行 */}
+                <span className="kb-hand-nudge mt-0 shrink-0" aria-hidden="true">
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth={1.6}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="h-6 w-6 text-blue-500"
+                    style={{ transform: 'rotate(-90deg)' }}
+                  >
+                    <path d="M9 11V6.5a1.5 1.5 0 0 1 3 0V11" />
+                    <path d="M12 11V9.5a1.5 1.5 0 0 1 3 0V11" />
+                    <path d="M15 11V9a1.5 1.5 0 0 1 3 0v6a5 5 0 0 1-5 5h-2a4 4 0 0 1-4-4v-3a1.5 1.5 0 0 1 3 0v1" />
+                  </svg>
+                </span>
+                <p className="text-sm leading-6 text-gray-600">{structGuideText(guide.name || node.name)}</p>
+              </div>
+              <div className="mt-2.5 flex items-center justify-end gap-2 border-t border-gray-100 pt-2">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    guide.onDismiss?.()
+                  }}
+                  className="rounded-lg px-2 py-1 text-[13px] text-gray-500 transition hover:bg-gray-50 hover:text-gray-700"
+                >
+                  知道了
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    guide.onDismiss?.()
+                    // 复用侧边栏已有的重命名入口：直接打开该目录的重命名输入框
+                    window.dispatchEvent(new CustomEvent('kb-open-rename-node', { detail: { nodeId: node.id } }))
+                  }}
+                  className="rounded-lg bg-blue-600 px-2.5 py-1 text-[13px] font-medium text-white transition hover:bg-blue-700"
+                >
+                  去改名
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
       </div>
 
       {/* 子节点 */}
@@ -512,6 +632,7 @@ function TreeNodeRow({
               toggleExpand={toggleExpand}
               badge={badgesMap?.[child.id]}
               badgesMap={badgesMap}
+              guide={guide}
             />
           ))}
         </ul>
@@ -899,6 +1020,10 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
   const [p0CustomCount, setP0CustomCount] = useState(0)
   // 新手引导气泡：有工作空间但还没有任何知识库目录时提示点击「新增知识库」
   const [showNewbieTip, setShowNewbieTip] = useState(false)
+  // 一键创建并存入成功后的默认目录引导：{ nodeId, name } | null（只出现一次）
+  const [structGuide, setStructGuide] = useState(null)
+  // 小屏（目录树放不下气泡）：改用顶部 toast 指引
+  const [structGuideToast, setStructGuideToast] = useState(false)
   const kw = search.trim().toLowerCase()
 
   // dnd-kit 传感器：PointerSensor 加 5px 延迟，避免和点击展开冲突
@@ -1004,6 +1129,79 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
       return next
     })
   }
+
+  // ============ 一键创建并存入成功：默认目录轻量引导 ============
+  // 只出现一次：关闭后本次不再出现；不做永久静默，避免误点一下以后都看不到引导
+  const dismissStructGuide = () => {
+    setStructGuide(null)
+    setStructGuideToast(false)
+  }
+
+  useEffect(() => {
+    let fallbackTimer = 0
+    const onGuide = (e) => {
+      const nodeId = String(e?.detail?.nodeId || '')
+      if (!nodeId) return
+      const name = String(e?.detail?.name || '').trim() || '默认目录'
+      // 展开「我的知识库」分组，避免目录被折叠看不到
+      setCollapsed((prev) => {
+        if (!prev.has('我的知识库')) return prev
+        const next = new Set(prev)
+        next.delete('我的知识库')
+        return next
+      })
+      // 沿 parent_id 展开父链，保证引导目标可见
+      const chain = []
+      let cursor = treeNodes.find((n) => String(n.id) === nodeId)
+      let guard = 0
+      while (cursor?.parent_id && guard < 20) {
+        chain.push(cursor.parent_id)
+        cursor = treeNodes.find((n) => String(n.id) === String(cursor.parent_id))
+        guard += 1
+      }
+      if (chain.length) {
+        setExpandedTree((prev) => {
+          const next = new Set(prev)
+          chain.forEach((id) => next.add(id))
+          return next
+        })
+      }
+      // 小屏改为顶部 toast 指引，避免气泡超出可视区域
+      setStructGuideToast(window.matchMedia('(max-width: 1023px)').matches)
+      setStructGuide({ nodeId, name })
+      // 兜底：目录旁气泡最终没能渲染出来（树未加载 / 当前工作区为空 / 被折叠）时，
+      // 改用顶部 toast，保证同一条引导一定可见
+      window.clearTimeout(fallbackTimer)
+      fallbackTimer = window.setTimeout(() => {
+        if (!document.querySelector('[data-struct-guide]')) setStructGuideToast(true)
+      }, 1200)
+    }
+    window.addEventListener('kb-guide-new-default-node', onGuide)
+    return () => {
+      window.clearTimeout(fallbackTimer)
+      window.removeEventListener('kb-guide-new-default-node', onGuide)
+    }
+  }, [treeNodes])
+
+  // 不阻塞任何操作：气泡本身 pointer-events-none，只有按钮可点；
+  // 仅「知道了 / 去改名 / 点击外部区域 / Esc」会关闭
+  useEffect(() => {
+    if (!structGuide) return
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') dismissStructGuide()
+    }
+    // 点击引导框以外的区域即关闭（气泡与顶部 toast 共用 data-struct-guide 标记）
+    const onPointerDown = (e) => {
+      if (e.target?.closest?.('[data-struct-guide]')) return
+      dismissStructGuide()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    document.addEventListener('mousedown', onPointerDown, true)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('mousedown', onPointerDown, true)
+    }
+  }, [structGuide])
 
   // 渲染强拦截：currentWorkspace 为空（工作空间已被删除或尚未创建）时，目录树无条件清空，
   // 绝不允许渲染任何残留的幽灵节点。有工作空间时才用 store 的 treeNodes 正常建树。
@@ -1115,9 +1313,10 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
           // 用真实数据库统计覆盖写死的角标数字
           const overrideCount = (it) => {
             if (it.view === 'forms' && formCount != null) return formCount
+            // 最近更新：无工作空间/统计未就绪时一律显示 0，避免回落到 data.js 的占位数字 50
+            if (it.view === 'recent') return overviewStats?.recentResourceCount || 0
             if (overviewStats) {
               if (it.view === 'overview') return (overviewStats.resourceCount || 0) + (overviewStats.articleCount || 0)
-              if (it.view === 'recent') return overviewStats.recentResourceCount || 0
             }
             if (it.view === 'p0') return p0AutoCount + p0CustomCount
             return it.count
@@ -1328,6 +1527,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
                             sortable
                             badge={badgesMap[node.id]}
                             badgesMap={badgesMap}
+                            guide={!structGuideToast && structGuide ? { ...structGuide, onDismiss: dismissStructGuide } : null}
                           />
                         ))}
                       </ul>
@@ -1401,6 +1601,46 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
           notify={notify}
           reloadTree={reloadTree}
         />
+      )}
+
+      {/* 小屏兜底：目录旁放不下气泡时，改为顶部 toast 指引（同一一次性引导） */}
+      {structGuideToast && structGuide && createPortal(
+        <div
+          data-struct-guide
+          className="kb-guide-in fixed left-1/2 top-4 z-[80] w-[calc(100%-32px)] max-w-[420px] -translate-x-1/2 rounded-xl border border-blue-100 bg-white px-4 py-3 shadow-[0_8px_24px_rgba(37,99,235,0.14)]"
+        >
+          <div className="flex items-start gap-2.5">
+            <span className="mt-0.5 shrink-0">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" className="h-5 w-5 text-blue-500">
+                <path d="M9 11V6.5a1.5 1.5 0 0 1 3 0V11" />
+                <path d="M12 11V9.5a1.5 1.5 0 0 1 3 0V11" />
+                <path d="M15 11V9a1.5 1.5 0 0 1 3 0v6a5 5 0 0 1-5 5h-2a4 4 0 0 1-4-4v-3a1.5 1.5 0 0 1 3 0v1" />
+              </svg>
+            </span>
+            <p className="text-sm leading-6 text-gray-600">{structGuideText(structGuide.name)}</p>
+          </div>
+          <div className="mt-2.5 flex items-center justify-end gap-2 border-t border-gray-100 pt-2">
+            <button
+              type="button"
+              onClick={dismissStructGuide}
+              className="rounded-lg px-2 py-1 text-[13px] text-gray-500 transition hover:bg-gray-50 hover:text-gray-700"
+            >
+              知道了
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const nodeId = structGuide.nodeId
+                dismissStructGuide()
+                window.dispatchEvent(new CustomEvent('kb-open-rename-node', { detail: { nodeId } }))
+              }}
+              className="rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-[13px] font-medium text-blue-600 transition hover:bg-blue-50"
+            >
+              去改名
+            </button>
+          </div>
+        </div>,
+        document.body
       )}
 
       {/* 无工作空间时：先创建空间的弹窗 */}

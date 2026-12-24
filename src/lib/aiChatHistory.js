@@ -102,6 +102,10 @@ export function serializeMessages(messages) {
     if (m.fullDescription) item.fullDescription = String(m.fullDescription)
     if (m.saveError) item.saveError = String(m.saveError)
     if (m.saved) item.saved = serializeSaved(m.saved)
+    // RAG 回答标记 + 扩展建议（非知识库内容，单独存放，不与来源卡片混用）
+    if (m.ragAnswer) item.ragAnswer = true
+    if (m.expansion) item.expansion = String(m.expansion)
+    if (m.expansionLabel) item.expansionLabel = String(m.expansionLabel)
     if (Array.isArray(m.results) && m.results.length) item.results = trimResults(m.results)
     return item
   })

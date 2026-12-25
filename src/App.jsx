@@ -2,6 +2,7 @@ import { createContext, Fragment, useContext, useEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom'
 import { useLocation, useNavigate } from 'react-router-dom'
 import Sidebar, { PlatformSwitcher } from './components/Sidebar'
+import HelpCenterView from './components/HelpCenterView'
 import GlobalConfirmDialog from './components/GlobalConfirmDialog'
 import GlobalPromptDialog from './components/GlobalPromptDialog'
 import RichTextEditor from './components/RichTextEditor'
@@ -43,6 +44,18 @@ import {
   getTemplates,
 } from './data'
 import {
+  fetchResourceEdit,
+  saveResourceEdit,
+  undoResourceEdit,
+  resetResourceEdit,
+  exportEditedResource,
+} from './services/fileService'
+import {
+  articleContentToHtml,
+  markdownLiteToHtml,
+  htmlToEditableText,
+} from './lib/articleContent'
+import {
   uploadFile,
   removeFile,
   fetchArticles,
@@ -64,9 +77,12 @@ import {
   htmlToPlainText,
   estimateReadTime,
   fetchStageResources,
+  fetchStageResourceText,
   fetchAllStageResources,
   insertStageResource,
   updateStageResource,
+  findDuplicateSaveTarget,
+  findConversationBinding,
   extractResourceText,
   extractResourceTextDetailed,
   softDeleteStageResource,
@@ -80,6 +96,7 @@ import {
   fetchTreeNodes,
   insertTreeNode,
   fetchTopicsByStage,
+  syncTopicArticleCount,
   fetchStageStats,
   fetchOverviewStats,
   insertTopic,
@@ -172,6 +189,7 @@ const FILE_TYPE_META = {
   jpeg: { label: 'IMG', Icon: FileIcon, iconClass: 'text-violet-500', badgeClass: 'bg-violet-50 text-violet-500' },
   webp: { label: 'IMG', Icon: FileIcon, iconClass: 'text-violet-500', badgeClass: 'bg-violet-50 text-violet-500' },
   gif: { label: 'IMG', Icon: FileIcon, iconClass: 'text-violet-500', badgeClass: 'bg-violet-50 text-violet-500' },
+  note: { label: '笔记', Icon: MdFileIcon, iconClass: 'text-amber-600', badgeClass: 'bg-amber-50 text-amber-600' },
 }
 
 // 附件上传统一约束（前端 accept / 校验 / 提示文案共用同一份配置）
@@ -263,7 +281,9 @@ const RESOURCE_TYPE_BY_EXT = {
   pptx: '演示', ppt: '演示',
   pdf: '文档', docx: '文档', doc: '文档', md: '文档', txt: '文档',
 }
-function resourceTypeLabel(name) {
+function resourceTypeLabel(name, fileType) {
+  // 扩展建议入库没有附件文件，类型由 file_type 承载（不按空文件名误判为「附件」）
+  if (fileType === 'note') return '笔记（扩展建议）'
   const ext = String(name || '').split('.').pop().toLowerCase()
   return RESOURCE_TYPE_BY_EXT[ext] || '附件'
 }
@@ -366,6 +386,12 @@ function repairBmcModulesHtml(html) {
   return source.slice(0, matched.index) + replacementHtml + source.slice(matched.index + matched.full.length)
 }
 
+// 文章正文统一渲染入口（详情页 / 目录提取 / 一键整理共用）：
+// 已存 HTML 原样走画布兜底；存量压平的纯文本 / Markdown 先转 HTML 再走兜底，保证 **加粗**、换行、列表、轮次分段正常
+function renderArticleContentHtml(raw) {
+  return repairBmcModulesHtml(articleContentToHtml(raw))
+}
+
 // 极简行内 Markdown 渲染：仅处理 **加粗** 与行首列表标记，避免引入重型依赖。
 // 返回 React 节点数组；其他字符原样保留，换行由外层 whitespace-pre-wrap 处理。
 function renderInlineMarkdown(text) {
@@ -428,7 +454,7 @@ const RETURN_TO_KEY = 'kb_return_to'
 const RETURN_TO_TTL = 30 * 60 * 1000
 // 仅允许回跳到应用内真实可解析的路由，避免回跳到登录页或非法地址
 const APP_ROUTE_PREFIXES = ['/stage/', '/topic/', '/article/', '/node/']
-const APP_ROUTE_PATHS = ['/forms', '/p0', '/pending', '/recent', '/admin', '/admin/users', '/profile']
+const APP_ROUTE_PATHS = ['/forms', '/p0', '/pending', '/recent', '/admin', '/admin/users', '/profile', '/help']
 function isAppRoutePath(path) {
   if (!path || !path.startsWith('/') || path.startsWith('//')) return false
   return APP_ROUTE_PREFIXES.some((p) => path.startsWith(p)) || APP_ROUTE_PATHS.includes(path)
@@ -608,41 +634,130 @@ async function downloadFile(entry) {
   }
 }
 
-// 根据真实文件名后缀判断预览方式（file_type 只做图标分类，未必等于扩展名）
-// 优先从 fileName 取扩展名并转小写；fileName 缺失时回退到 fileType（兼容 docx/DOCX/带点/空值）
-function previewKind(fileName, fileType) {
+// 下载编辑后的文件：走后端导出接口，拿到 blob 后触发下载；失败向上抛出由调用方提示
+async function downloadEditedFile(entry) {
+  if (!entry?.id) throw new Error('缺少文件 ID，无法下载编辑后文件')
+  const fallbackName = entry.fileName || entry.title || entry.name || 'download'
+  const { blob, fileName } = await exportEditedResource(entry.id, fallbackName)
+  const blobUrl = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = blobUrl
+  a.download = fileName
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000)
+}
+
+// 取真实文件扩展名（优先 fileName，其次 fileType）
+function resolveFileExt(fileName, fileType) {
   const nameExt = (fileName || '').includes('.')
     ? (fileName || '').split('.').pop().toLowerCase().replace(/^\./, '')
     : ''
   const typeExt = (fileType || '').toLowerCase().replace(/^\./, '')
-  const ext = nameExt || typeExt
+  return nameExt || typeExt
+}
+
+// 可在线编辑的类型：xlsx/xls -> xlsx，csv -> csv，md/txt -> text
+function editableKindOf(fileName, fileType) {
+  const ext = resolveFileExt(fileName, fileType)
+  if (ext === 'xlsx' || ext === 'xls') return 'xlsx'
+  if (ext === 'csv') return 'csv'
+  if (ext === 'md' || ext === 'txt') return 'text'
+  return ''
+}
+
+// 根据真实文件名后缀判断预览方式（file_type 只做图标分类，未必等于扩展名）
+// 优先从 fileName 取扩展名并转小写；fileName 缺失时回退到 fileType（兼容 docx/DOCX/带点/空值）
+function previewKind(fileName, fileType) {
+  const ext = resolveFileExt(fileName, fileType)
   if (!ext) return 'unsupported'
   if (ext === 'pdf') return 'pdf'
   if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].includes(ext)) return 'image'
   if (ext === 'docx') return 'docx'
   if (ext === 'xlsx' || ext === 'xls') return 'xlsx'
+  if (ext === 'csv') return 'csv'
   if (ext === 'pptx') return 'pptx'
-  if (ext === 'md' || ext === 'txt' || ext === 'csv') return 'text'
+  if (ext === 'md' || ext === 'txt') return 'text'
+  // 文本笔记（扩展建议等无原文件资源）：file_type 直接标记为 note，按正文渲染
+  if (ext === 'note') return 'note'
   return 'unsupported'
+}
+
+// 规整可编辑表格数据：保证首个 sheet 非空、每行列数一致，便于直接渲染输入框
+function normalizeEditableSheets(rawSheets) {
+  const list = Array.isArray(rawSheets) && rawSheets.length
+    ? rawSheets.map((sheet, si) => ({
+        name: String(sheet?.name || `Sheet${si + 1}`),
+        rows: Array.isArray(sheet?.rows)
+          ? sheet.rows.map((row) => (Array.isArray(row) ? row.map((c) => (c == null ? '' : String(c))) : []))
+          : [],
+      }))
+    : [{ name: 'Sheet1', rows: [] }]
+  if (!list[0].rows.length) list[0].rows = [['']]
+  const colCount = Math.max(1, ...list[0].rows.map((row) => row.length))
+  list[0].rows = list[0].rows.map((row) => {
+    const nextRow = row.slice()
+    while (nextRow.length < colCount) nextRow.push('')
+    return nextRow
+  })
+  return list
 }
 
 // 在线预览弹窗：通过 /api/files/:id 拉取真实文件流，按类型渲染。
 // 用 createPortal 挂到 body，避免被带 transform（hover 上浮）的卡片祖先改变 fixed 定位基准。
 function FilePreviewModal({ resource, onClose }) {
+  const confirm = useConfirm()
   const name = resource?.name || resource?.title || resource?.fileName || '文件'
   // 临时图片（尚未入库）或文章附件（直链）直接用可访问 URL 预览，不请求 /api/files/:id
   const directPreviewUrl = resource?.previewUrl || ''
   const kindByName = previewKind(resource?.fileName || '', resource?.fileType || '')
   // 有直链时优先按扩展名判断预览方式；扩展名无法识别（如临时图片只有 mime）再回退为图片
   const kind = kindByName === 'unsupported' && directPreviewUrl ? 'image' : kindByName
+  // 文本笔记没有原文件：不请求文件流，也不提供下载
+  const isNoteKind = kind === 'note'
+  const hasDownloadableFile = !isNoteKind && !!(directPreviewUrl || resource?.fileUrl || resource?.id)
   // <img>/<iframe> 无法携带请求头，token 走查询参数
   const src = directPreviewUrl || `/api/files/${resource?.id}?token=${encodeURIComponent(getAuthToken())}`
+  // 在线编辑：仅对已入库的 kb_stage_resources 表格/文本资源开放
+  const editKind = editableKindOf(resource?.fileName || '', resource?.fileType || '')
+  const isEditable = !isNoteKind && !!resource?.id && !!editKind && (kind === 'xlsx' || kind === 'csv' || kind === 'text')
 
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [docHtml, setDocHtml] = useState('')
   const [rows, setRows] = useState(null)
+  const [baseSheets, setBaseSheets] = useState(null)
   const [text, setText] = useState('')
+  const [noteText, setNoteText] = useState('')
+
+  // 在线编辑状态
+  const [savedEdit, setSavedEdit] = useState(null) // { content, editedAt, canUndo, historyCount }
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState(null) // 表格：{ kind, sheets }；文本：{ kind:'text', text }
+  const [saving, setSaving] = useState(false)
+  const [undoing, setUndoing] = useState(false)
+  const [resetting, setResetting] = useState(false)
+  const [editError, setEditError] = useState('')
+  const [editNotice, setEditNotice] = useState('')
+
+  const activeEdit = savedEdit && savedEdit.resourceId === resource?.id ? savedEdit : null
+  const editedContent = activeEdit?.content || null
+  const hasEdits = !!editedContent
+  const editedRows = editedContent && editedContent.kind !== 'text' && Array.isArray(editedContent.sheets)
+    ? (editedContent.sheets[0]?.rows || [])
+    : null
+  const displayRows = editedRows || rows || []
+  const displayText = editedContent?.kind === 'text' ? String(editedContent.text || '') : text
+
+  // 打开资源时重置编辑相关状态
+  useEffect(() => {
+    setSavedEdit(null)
+    setEditing(false)
+    setDraft(null)
+    setEditError('')
+    setEditNotice('')
+  }, [resource?.id])
 
   useEffect(() => {
     let alive = true
@@ -650,12 +765,39 @@ function FilePreviewModal({ resource, onClose }) {
     setError('')
     setDocHtml('')
     setRows(null)
+    setBaseSheets(null)
     setText('')
+    setNoteText('')
 
     // 没有选中文件：不渲染弹窗（见下方 return null），也不发起任何请求
     if (!resource) {
       setLoading(false)
       return () => {}
+    }
+    // 文本笔记：直接用调用方带来的正文，缺失时按 id 读完整 search_text（不碰文件接口）
+    if (kind === 'note') {
+      const inline = String(resource?.content || '').trim()
+      if (inline) {
+        setNoteText(inline)
+        setLoading(false)
+        return () => {}
+      }
+      if (!resource?.id) {
+        setLoading(false)
+        setError('该笔记没有可预览的正文')
+        return () => {}
+      }
+      ;(async () => {
+        try {
+          const t = await fetchStageResourceText(resource.id)
+          if (alive) setNoteText(t || '')
+        } catch (e) {
+          if (alive) setError(e?.message || '正文加载失败，请稍后重试')
+        } finally {
+          if (alive) setLoading(false)
+        }
+      })()
+      return () => { alive = false }
     }
     if (!resource?.id && !directPreviewUrl) {
       setLoading(false)
@@ -690,8 +832,31 @@ function FilePreviewModal({ resource, onClose }) {
           const XLSX = await import('xlsx')
           const buf = await resp.arrayBuffer()
           const wb = XLSX.read(buf, { type: 'array' })
+          // 读取全部 sheet 的行列数据，供在线编辑保存时保留完整工作簿结构
+          const allSheets = (wb.SheetNames || []).map((sheetName, si) => {
+            const ws = wb.Sheets[sheetName]
+            const sheetRows = ws ? XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' }) : []
+            return {
+              name: sheetName || `Sheet${si + 1}`,
+              rows: sheetRows.map((r) => (Array.isArray(r) ? r.map((c) => (c == null ? '' : String(c))) : [])),
+            }
+          })
+          if (!allSheets.length) allSheets.push({ name: 'Sheet1', rows: [] })
+          if (alive) {
+            setBaseSheets(allSheets)
+            setRows(allSheets[0].rows || [])
+          }
+        } else if (kind === 'csv') {
+          const XLSX = await import('xlsx')
+          const raw = await resp.text()
+          const wb = XLSX.read(raw, { type: 'string', raw: true })
           const ws = wb.Sheets[wb.SheetNames[0]]
-          if (alive) setRows(ws ? XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' }) : [])
+          const csvRows = ws ? XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', raw: false }) : []
+          const normalized = csvRows.map((r) => (Array.isArray(r) ? r.map((c) => (c == null ? '' : String(c))) : []))
+          if (alive) {
+            setRows(normalized)
+            setBaseSheets([{ name: 'Sheet1', rows: normalized }])
+          }
         } else if (kind === 'text') {
           const t = await resp.text()
           if (alive) setText(t)
@@ -713,6 +878,178 @@ function FilePreviewModal({ resource, onClose }) {
       alive = false
     }
   }, [resource, kind, src])
+
+  // 读取后端已保存的编辑状态（仅已入库的表格/文本资源）
+  useEffect(() => {
+    let alive = true
+    if (!resource?.id || !isEditable) return () => { alive = false }
+    ;(async () => {
+      try {
+        const res = await fetchResourceEdit(resource.id)
+        if (!alive || !res) return
+        setSavedEdit({
+          resourceId: resource.id,
+          content: res.editedContent || null,
+          editedAt: res.editedAt || null,
+          canUndo: !!res.canUndo,
+          historyCount: res.historyCount || 0,
+        })
+      } catch (e) {
+        if (alive) console.warn('[FilePreviewModal] 读取编辑状态失败:', e?.message || e)
+      }
+    })()
+    return () => { alive = false }
+  }, [resource?.id, isEditable])
+
+  const applyEditResponse = (res) => {
+    setSavedEdit({
+      resourceId: resource?.id || null,
+      content: res?.editedContent || null,
+      editedAt: res?.editedAt || null,
+      canUndo: !!res?.canUndo,
+      historyCount: res?.historyCount || 0,
+    })
+  }
+
+  const startEdit = () => {
+    if (!isEditable) return
+    setEditError('')
+    setEditNotice('')
+    if (editKind === 'text') {
+      setDraft({ kind: 'text', text: displayText || '' })
+    } else {
+      const sourceSheets = editedContent && Array.isArray(editedContent.sheets) && editedContent.sheets.length
+        ? editedContent.sheets
+        : (baseSheets && baseSheets.length ? baseSheets : [{ name: 'Sheet1', rows: displayRows }])
+      setDraft({ kind: editKind, sheets: normalizeEditableSheets(sourceSheets) })
+    }
+    setEditing(true)
+  }
+
+  const cancelEdit = () => {
+    setEditing(false)
+    setDraft(null)
+    setEditError('')
+  }
+
+  const handleSaveEdit = async () => {
+    if (saving || !resource?.id || !draft) return
+    setSaving(true)
+    setEditError('')
+    setEditNotice('')
+    try {
+      const ext = resolveFileExt(resource?.fileName, resource?.fileType)
+      const payload = draft.kind === 'text'
+        ? { version: 1, kind: 'text', fileExt: ext, fileName: name, sheets: [], text: draft.text || '' }
+        : { version: 1, kind: draft.kind, fileExt: ext, fileName: name, sheets: draft.sheets, text: null }
+      const res = await saveResourceEdit(resource.id, payload)
+      applyEditResponse(res)
+      setEditing(false)
+      setDraft(null)
+      setEditNotice('已保存编辑内容，可点击「下载编辑后文件」获取新版本')
+    } catch (e) {
+      setEditError(e?.message || '保存编辑失败，请稍后重试')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleUndoEdit = async () => {
+    if (undoing || resetting || !resource?.id) return
+    setUndoing(true)
+    setEditError('')
+    setEditNotice('')
+    try {
+      const res = await undoResourceEdit(resource.id)
+      applyEditResponse(res)
+      setEditing(false)
+      setDraft(null)
+      setEditNotice(res?.hasEdits ? '已撤销到上一版本' : '已撤销，当前为原文件')
+    } catch (e) {
+      setEditError(e?.message || '撤销失败，请稍后重试')
+    } finally {
+      setUndoing(false)
+    }
+  }
+
+  const handleResetEdit = async () => {
+    if (resetting || undoing || !resource?.id) return
+    const ok = await confirm({
+      title: '恢复原文件',
+      desc: '将放弃当前编辑内容并恢复为原始文件，原始文件不受影响。',
+      confirmText: '恢复原文件',
+      variant: 'danger',
+    })
+    if (!ok) return
+    setResetting(true)
+    setEditError('')
+    setEditNotice('')
+    try {
+      const res = await resetResourceEdit(resource.id)
+      applyEditResponse(res)
+      setEditing(false)
+      setDraft(null)
+      setEditNotice('已恢复原文件')
+    } catch (e) {
+      setEditError(e?.message || '恢复原文件失败，请稍后重试')
+    } finally {
+      setResetting(false)
+    }
+  }
+
+  const handleDownloadEdited = async () => {
+    if (!resource?.id) return
+    setEditError('')
+    try {
+      await downloadEditedFile({ id: resource.id, fileName: resource?.fileName || name })
+    } catch (e) {
+      setEditError(e?.message || '下载编辑后文件失败，请稍后重试')
+    }
+  }
+
+  const draftRows = draft && draft.kind !== 'text' ? (draft.sheets?.[0]?.rows || []) : []
+  const draftColCount = Math.max(1, ...draftRows.map((row) => (Array.isArray(row) ? row.length : 0)))
+
+  const updateDraftCell = (rowIndex, colIndex, value) => {
+    setDraft((prev) => {
+      if (!prev || prev.kind === 'text') return prev
+      const sheets = prev.sheets.map((sheet, si) => {
+        if (si !== 0) return sheet
+        const nextRows = sheet.rows.map((row, ri) => {
+          if (ri !== rowIndex) return row
+          const nextRow = Array.isArray(row) ? row.slice() : []
+          while (nextRow.length <= colIndex) nextRow.push('')
+          nextRow[colIndex] = value
+          return nextRow
+        })
+        return { ...sheet, rows: nextRows }
+      })
+      return { ...prev, sheets }
+    })
+  }
+
+  const addDraftRow = () => {
+    setDraft((prev) => {
+      if (!prev || prev.kind === 'text') return prev
+      const colCount = Math.max(1, ...(prev.sheets?.[0]?.rows || []).map((row) => (Array.isArray(row) ? row.length : 0)))
+      const sheets = prev.sheets.map((sheet, si) => (
+        si === 0 ? { ...sheet, rows: [...(sheet.rows || []), Array(colCount).fill('')] } : sheet
+      ))
+      return { ...prev, sheets }
+    })
+  }
+
+  const removeDraftRow = (rowIndex) => {
+    setDraft((prev) => {
+      if (!prev || prev.kind === 'text') return prev
+      const currentRows = prev.sheets?.[0]?.rows || []
+      if (currentRows.length <= 1) return prev
+      const sheets = prev.sheets.map((sheet, si) => (
+        si === 0 ? { ...sheet, rows: currentRows.filter((_, idx) => idx !== rowIndex) } : sheet
+      ))
+      return { ...prev, sheets }
+    })
+  }
 
   // 未选中文件时不渲染：避免一个空的「文件」弹窗常驻页面，且关闭按钮无效
   if (!resource) return null
@@ -737,6 +1074,20 @@ function FilePreviewModal({ resource, onClose }) {
         <div className="text-sm">正在加载预览…</div>
       </div>
     )
+  } else if (kind === 'note') {
+    body = (
+      <div className="mx-auto max-w-3xl rounded-xl bg-white p-5 shadow-sm">
+        <div className="mb-3 flex flex-wrap items-center gap-1.5">
+          <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-600">扩展建议</span>
+          <span className="text-[11px] text-gray-400">非知识库内容 / 通用经验，仅供参考</span>
+        </div>
+        {noteText ? (
+          <pre className="whitespace-pre-wrap break-words text-sm leading-relaxed text-gray-700">{noteText}</pre>
+        ) : (
+          <div className="py-6 text-center text-sm text-gray-400">该笔记暂无正文</div>
+        )}
+      </div>
+    )
   } else if (kind === 'pdf') {
     body = <iframe src={src} title={name} className="h-full w-full rounded-lg border border-gray-200 bg-white" />
   } else if (kind === 'image') {
@@ -752,30 +1103,96 @@ function FilePreviewModal({ resource, onClose }) {
         dangerouslySetInnerHTML={{ __html: docHtml }}
       />
     )
-  } else if (kind === 'xlsx') {
-    body = (
-      <div className="overflow-auto rounded-xl border border-gray-200 bg-white shadow-sm">
-        {rows && rows.length ? (
-          <table className="min-w-full border-collapse text-sm">
-            <tbody>
-              {(rows || []).map((row, ri) => (
-                <tr key={ri} className={ri === 0 ? 'bg-gray-50 font-semibold text-gray-700' : 'text-gray-600'}>
-                  {(row || []).map((cell, ci) => (
-                    <td key={ci} className="whitespace-nowrap border border-gray-200 px-3 py-1.5">
-                      {cell == null ? '' : String(cell)}
+  } else if (kind === 'xlsx' || kind === 'csv') {
+    if (editing && draft && draft.kind !== 'text') {
+      body = (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-100 bg-blue-50/60 px-3 py-2 text-xs text-gray-600">
+            <span>
+              {draft.sheets.length > 1
+                ? `正在编辑「${draft.sheets[0]?.name || 'Sheet1'}」，其余 ${draft.sheets.length - 1} 个工作表原样保留并一同导出`
+                : '正在编辑表格，可直接修改单元格内容'}
+            </span>
+            <button
+              type="button"
+              onClick={addDraftRow}
+              className="rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
+            >
+              + 添加一行
+            </button>
+          </div>
+          <div className="overflow-auto rounded-xl border border-gray-200 bg-white shadow-sm">
+            <table className="min-w-full border-collapse text-sm">
+              <tbody>
+                {draftRows.map((row, ri) => (
+                  <tr key={ri} className={ri === 0 ? 'bg-gray-50 font-semibold text-gray-700' : 'text-gray-600'}>
+                    {Array.from({ length: draftColCount }).map((_, ci) => (
+                      <td key={ci} className="border border-gray-200 p-0 align-middle">
+                        <input
+                          value={row?.[ci] ?? ''}
+                          onChange={(e) => updateDraftCell(ri, ci, e.target.value)}
+                          className="w-full min-w-[96px] bg-transparent px-3 py-1.5 text-sm outline-none focus:bg-blue-50"
+                        />
+                      </td>
+                    ))}
+                    <td className="border border-gray-200 px-1 text-center align-middle">
+                      <button
+                        type="button"
+                        onClick={() => removeDraftRow(ri)}
+                        disabled={draftRows.length <= 1}
+                        title="删除该行"
+                        className="rounded px-1.5 py-1 text-xs text-gray-400 transition hover:bg-red-50 hover:text-red-500 disabled:cursor-not-allowed disabled:opacity-30"
+                      >
+                        ×
+                      </button>
                     </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : (
-          <div className="p-6 text-center text-sm text-gray-400">表格为空</div>
-        )}
-      </div>
-    )
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )
+    } else {
+      body = (
+        <div className="overflow-auto rounded-xl border border-gray-200 bg-white shadow-sm">
+          {displayRows && displayRows.length ? (
+            <table className="min-w-full border-collapse text-sm">
+              <tbody>
+                {(displayRows || []).map((row, ri) => (
+                  <tr key={ri} className={ri === 0 ? 'bg-gray-50 font-semibold text-gray-700' : 'text-gray-600'}>
+                    {(row || []).map((cell, ci) => (
+                      <td key={ci} className="whitespace-nowrap border border-gray-200 px-3 py-1.5">
+                        {cell == null ? '' : String(cell)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <div className="p-6 text-center text-sm text-gray-400">表格为空</div>
+          )}
+        </div>
+      )
+    }
   } else if (kind === 'text') {
-    body = <pre className="h-full overflow-auto whitespace-pre-wrap rounded-xl bg-white p-5 text-sm leading-relaxed text-gray-700 shadow-sm">{text}</pre>
+    if (editing && draft && draft.kind === 'text') {
+      body = (
+        <div className="flex h-full flex-col gap-3">
+          <div className="rounded-lg border border-blue-100 bg-blue-50/60 px-3 py-2 text-xs text-gray-600">
+            正在编辑正文，修改后点击右上角「保存修改」
+          </div>
+          <textarea
+            value={draft.text ?? ''}
+            onChange={(e) => setDraft((prev) => (prev && prev.kind === 'text' ? { ...prev, text: e.target.value } : prev))}
+            className="min-h-[360px] w-full flex-1 resize-none rounded-xl border border-gray-200 bg-white p-5 text-sm leading-relaxed text-gray-700 shadow-sm outline-none transition focus:border-blue-300"
+          />
+        </div>
+      )
+    } else {
+      body = <pre className="h-full overflow-auto whitespace-pre-wrap rounded-xl bg-white p-5 text-sm leading-relaxed text-gray-700 shadow-sm">{displayText}</pre>
+    }
   } else if (kind === 'pptx') {
     const slides = String(text || '').split('\n').map((s) => s.trim()).filter(Boolean)
     body = slides.length ? (
@@ -807,6 +1224,51 @@ function FilePreviewModal({ resource, onClose }) {
     )
   }
 
+  const editBar = (
+    <>
+      {editError && (
+        <div className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-red-100 bg-red-50 px-3 py-2 text-xs text-red-600">
+          <span>{editError}</span>
+          <button type="button" onClick={() => setEditError('')} className="shrink-0 rounded px-1.5 py-0.5 hover:bg-red-100">知道了</button>
+        </div>
+      )}
+      {editNotice && !editError && (
+        <div className="mb-3 rounded-lg border border-blue-100 bg-blue-50 px-3 py-2 text-xs text-blue-600">{editNotice}</div>
+      )}
+      {isEditable && !editing && (hasEdits || activeEdit?.canUndo) && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs text-gray-500 shadow-sm">
+          <span>
+            {hasEdits
+              ? `当前显示已编辑版本${activeEdit?.editedAt ? ` · ${formatDate(activeEdit.editedAt)}` : ''}`
+              : '当前为原文件，可撤销上次操作恢复编辑版本'}
+          </span>
+          <div className="flex items-center gap-2">
+            {activeEdit?.canUndo && (
+              <button
+                type="button"
+                onClick={handleUndoEdit}
+                disabled={undoing || resetting}
+                className="rounded-lg border border-gray-200 px-2.5 py-1 text-xs font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {undoing ? '撤销中…' : '撤销上次保存'}
+              </button>
+            )}
+            {hasEdits && (
+              <button
+                type="button"
+                onClick={handleResetEdit}
+                disabled={undoing || resetting}
+                className="rounded-lg border border-gray-200 px-2.5 py-1 text-xs font-medium text-gray-600 transition hover:border-red-200 hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {resetting ? '恢复中…' : '恢复原文件'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  )
+
   return createPortal(
     <div
       data-file-preview=""
@@ -820,10 +1282,30 @@ function FilePreviewModal({ resource, onClose }) {
         <header className="flex shrink-0 items-center justify-between gap-3 border-b border-gray-100 px-5 py-3">
           <div className="min-w-0">
             <div className="truncate text-base font-semibold text-gray-800">{name}</div>
-            <div className="text-xs text-gray-400">在线预览 · 关闭后回到原页面</div>
+            <div className="text-xs text-gray-400">
+              {isNoteKind ? '文本笔记 · 非知识库内容' : hasEdits ? '在线预览 · 已编辑版本' : '在线预览 · 关闭后回到原页面'}
+            </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            {(resource?.id || directPreviewUrl) && (
+            {!editing && isEditable && hasEdits && (
+              <>
+                <button
+                  onClick={() => downloadFile({ fileUrl: resource?.fileUrl || src, fileName: name })}
+                  className="flex items-center gap-1 rounded-lg border border-gray-200 px-3 py-1.5 text-sm font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
+                >
+                  <DownloadIcon className="h-4 w-4" />
+                  下载原文件
+                </button>
+                <button
+                  onClick={handleDownloadEdited}
+                  className="flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-sm font-medium text-blue-600 transition hover:bg-blue-100"
+                >
+                  <DownloadIcon className="h-4 w-4" />
+                  下载编辑后文件
+                </button>
+              </>
+            )}
+            {!editing && !(isEditable && hasEdits) && hasDownloadableFile && (
               <button
                 onClick={() => downloadFile({ fileUrl: resource?.fileUrl || src, fileName: name })}
                 className="flex items-center gap-1 rounded-lg border border-gray-200 px-3 py-1.5 text-sm font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
@@ -831,6 +1313,32 @@ function FilePreviewModal({ resource, onClose }) {
                 <DownloadIcon className="h-4 w-4" />
                 下载
               </button>
+            )}
+            {!editing && isEditable && !loading && !error && (
+              <button
+                onClick={startEdit}
+                className="rounded-lg border border-gray-200 px-3 py-1.5 text-sm font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
+              >
+                编辑
+              </button>
+            )}
+            {editing && (
+              <>
+                <button
+                  onClick={handleSaveEdit}
+                  disabled={saving || undoing || resetting}
+                  className="rounded-lg bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {saving ? '保存中…' : '保存修改'}
+                </button>
+                <button
+                  onClick={cancelEdit}
+                  disabled={saving}
+                  className="rounded-lg border border-gray-200 px-3 py-1.5 text-sm font-medium text-gray-600 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  取消
+                </button>
+              </>
             )}
             <button
               onClick={onClose}
@@ -840,7 +1348,7 @@ function FilePreviewModal({ resource, onClose }) {
             </button>
           </div>
         </header>
-        <div className="flex-1 overflow-auto bg-gray-50 p-4">{body}</div>
+        <div className="flex-1 overflow-auto bg-gray-50 p-4">{editBar}{body}</div>
       </div>
     </div>,
     document.body,
@@ -864,6 +1372,26 @@ function EntryRow({ entry, onNavigate, onDelete }) {
   const meta = FILE_TYPE_META[entry.fileType]
   const TypeIcon = meta ? meta.Icon : null
   const [previewResource, setPreviewResource] = useState(null)
+  const [downloadError, setDownloadError] = useState('')
+  useEffect(() => {
+    if (!downloadError) return
+    const timer = setTimeout(() => setDownloadError(''), 4000)
+    return () => clearTimeout(timer)
+  }, [downloadError])
+  const handleEntryDownload = async (e) => {
+    e.stopPropagation()
+    if (entry.hasEdited && entry.id) {
+      try {
+        await downloadEditedFile(entry)
+        setDownloadError('')
+      } catch (err) {
+        console.error('[EntryRow] 下载编辑后文件失败:', err)
+        setDownloadError(err?.message || '下载编辑后文件失败')
+      }
+      return
+    }
+    downloadFile(entry)
+  }
   return (
     <>
     <li>
@@ -908,29 +1436,33 @@ function EntryRow({ entry, onNavigate, onDelete }) {
                 未解析正文
               </span>
             )}
+            {entry.hasEdited && (
+              <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-600">
+                已编辑
+              </span>
+            )}
             {entry.group && <span className="truncate">{entry.group}</span>}
+            {downloadError && <span className="truncate text-red-500">{downloadError}</span>}
           </div>
         </div>
-        {entry.downloadable && (
+        {/* 文本笔记（扩展建议）没有原文件：不给下载，但仍可打开正文预览 */}
+        {entry.downloadable && entry.fileType !== 'note' && (
           <button
-            onClick={(e) => {
-              e.stopPropagation()
-              downloadFile(entry)
-            }}
-            title={`下载 ${entry.fileName || entry.title}`}
+            onClick={handleEntryDownload}
+            title={entry.hasEdited ? `下载编辑后文件 ${entry.fileName || entry.title}` : `下载 ${entry.fileName || entry.title}`}
             className="flex shrink-0 items-center gap-1 rounded-lg border border-gray-200 px-2 py-1.5 text-xs font-medium text-gray-500 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
           >
             <DownloadIcon className="h-3.5 w-3.5" />
-            下载
+            {entry.hasEdited ? '下载编辑后文件' : '下载'}
           </button>
         )}
-        {entry.downloadable && (
+        {(entry.downloadable || entry.fileType === 'note') && (
           <button
             onClick={(e) => {
               e.stopPropagation()
               setPreviewResource({
                 id: entry.id,
-                fileName: entry.fileName,
+                fileName: entry.fileType === 'note' ? '' : entry.fileName,
                 fileType: entry.fileType,
                 fileUrl: entry.fileUrl,
                 name: entry.title,
@@ -940,7 +1472,7 @@ function EntryRow({ entry, onNavigate, onDelete }) {
             className="flex shrink-0 items-center gap-1 rounded-lg border border-gray-200 px-2 py-1.5 text-xs font-medium text-gray-500 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
           >
             <EyeIcon className="h-3.5 w-3.5" />
-            预览
+            {entry.fileType === 'note' ? '查看' : '预览'}
           </button>
         )}
         {onDelete && (
@@ -1814,7 +2346,8 @@ function ArticleEditor({ article, stageNo, topicNo, onSave, onCancel, notify }) 
   const [title, setTitle] = useState(article?.title || '')
   const [subtitle, setSubtitle] = useState(article?.subtitle || '')
   const [imageUrl, setImageUrl] = useState(article?.imageUrl || article?.image_url || '')
-  const [content, setContent] = useState(article?.content || '')
+  // 正文统一以 HTML 入库：已存 HTML 还原为带换行的可编辑文本，避免把标签直接显示在 textarea 里
+  const [content, setContent] = useState(article ? htmlToEditableText(article.content || '') : '')
   const [uploadingImage, setUploadingImage] = useState(false)
   const [attList, setAttList] = useState(article?.attachments || [])
   const [uploadingAtt, setUploadingAtt] = useState(false)
@@ -2029,6 +2562,7 @@ function ArticleEditor({ article, stageNo, topicNo, onSave, onCancel, notify }) 
 function TopicView({
   stageNo,
   topicNo,
+  refreshSignal,
   onBack,
   onNavigate,
   notify,
@@ -2041,6 +2575,11 @@ function TopicView({
   const [loading, setLoading] = useState(false)
   // 该专题的 DB 元信息（title / description / status 等），用于在 Hero 显示真实描述
   const [topicMeta, setTopicMeta] = useState(null)
+  // 同阶段目录下的全部专题：用于「移动到其他专题」选择目标
+  const [stageTopics, setStageTopics] = useState([])
+  // 正在移动的文章（null 表示未打开移动弹窗）
+  const [movingArticle, setMovingArticle] = useState(null)
+  const [moving, setMoving] = useState(false)
   const [loadError, setLoadError] = useState(null)
   // 当前节点沿 parent_id 上溯的真实父链（根 → 当前），用于面包屑
   const [nodePath, setNodePath] = useState([])
@@ -2061,6 +2600,7 @@ function TopicView({
         // 同时拉专题元信息（从 kb_topics 按 stageId=nodeId 查列表，再 find by id）
         try {
           const topicRows = await fetchTopicsByStage(stageNo)
+          setStageTopics(topicRows || [])
           const matched = topicRows.find((r) => r.id === topicNo)
           if (matched) setTopicMeta(matched)
         } catch (_) { /* 忽略 */ }
@@ -2072,6 +2612,7 @@ function TopicView({
       } else {
         // 系统阶段模式：先从 kb_topics 找到当前专题的真实 uuid
         const topicRows = await fetchTopicsByStage(stageNo)
+        setStageTopics(topicRows || [])
         const matchedTopic = topicRows.find((r) => {
           if (info?.topic?.no && r.no === info.topic.no) return true
           if (info?.topic?.title && r.title === info.topic.title) return true
@@ -2096,7 +2637,7 @@ function TopicView({
   useEffect(() => {
     reload()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stageNo, topicNo])
+  }, [stageNo, topicNo, refreshSignal])
 
   // node 模式（自定义节点）下，info 为 null（data.js 没有这些专题），用 topicMeta 兜底
   if (!info) {
@@ -2150,11 +2691,13 @@ function TopicView({
     try {
       // 专题页列表读的是 kb_articles，写入也必须落到 kb_articles（旧 articles 表没有 user_id）
       const firstAtt = (data.attachments || [])[0]
+      // 弹窗输入为纯文本 / Markdown：保存时统一转成 HTML，与详情页渲染口径一致
+      const contentHtml = articleContentToHtml(data.content || '')
       const kbPayload = {
         title: data.title,
         summary: data.subtitle || '',
-        content: data.content,
-        wordCount: htmlToPlainText(data.content || '').length,
+        content: contentHtml,
+        wordCount: htmlToPlainText(contentHtml).length,
       }
       if (firstAtt) {
         kbPayload.attachmentPath = firstAtt.object_path || null
@@ -2223,10 +2766,33 @@ function TopicView({
         }
       }
       notify?.(`已删除正文：${article.title}`)
+      // 删除后重算该专题「篇正文」计数（仅 node 模式下 topicNo 才是真实 uuid）
+      if (isNodeMode) await syncTopicArticleCount(topicNo)
       reload()
       onDataChanged?.()
     } catch (err) {
       notify?.(`删除失败：${err.message}`)
+    }
+  }
+
+  // 移动到其他专题：只改 kb_articles.topic_id，正文与附件不动
+  const handleMoveArticle = async (targetTopicId) => {
+    if (!movingArticle?.rawId || !targetTopicId || moving) return
+    const target = stageTopics.find((t) => t.id === targetTopicId)
+    setMoving(true)
+    try {
+      await updateKbArticle(movingArticle.rawId, { topicId: targetTopicId })
+      notify?.(`已移动到专题「${target?.title || '目标专题'}」`)
+      // 移动后两侧专题的「篇正文」计数都要重算
+      await syncTopicArticleCount(topicNo)
+      await syncTopicArticleCount(targetTopicId)
+      setMovingArticle(null)
+      reload()
+      onDataChanged?.()
+    } catch (err) {
+      notify?.(`移动失败：${err.message}`)
+    } finally {
+      setMoving(false)
     }
   }
 
@@ -2372,6 +2938,17 @@ function TopicView({
                     <button
                       onClick={(e) => {
                         e.stopPropagation()
+                        setMovingArticle(a)
+                      }}
+                      disabled={stageTopics.filter((t) => t.id !== topicNo).length === 0}
+                      title={stageTopics.filter((t) => t.id !== topicNo).length === 0 ? '同阶段下暂无其他专题可移动' : '移动到其他专题'}
+                      className="rounded-lg border border-gray-200 px-2 py-1 text-[11px] font-medium text-gray-500 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      移动
+                    </button>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation()
                         handleDelete(a)
                       }}
                       className="rounded-lg border border-gray-200 px-2 py-1 text-[11px] font-medium text-gray-500 transition hover:border-red-200 hover:bg-red-50 hover:text-red-600"
@@ -2408,6 +2985,54 @@ function TopicView({
             setEditingArticle(null)
           }}
         />
+      )}
+
+      {/* 移动到其他专题（仅改文章归属，正文与附件不变） */}
+      {movingArticle && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          onClick={() => { if (!moving) setMovingArticle(null) }}
+        >
+          <div
+            className="w-full max-w-md rounded-xl bg-white p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="text-base font-semibold text-gray-900">移动到其他专题</div>
+            <p className="mt-1 text-xs text-gray-400">
+              「{movingArticle.title}」将改为归属于所选专题，正文与附件不变
+            </p>
+            <div className="scrollbar-thin mt-3 max-h-64 space-y-1.5 overflow-y-auto overscroll-contain">
+              {stageTopics.filter((t) => t.id !== topicNo).length === 0 ? (
+                <div className="rounded-lg border border-dashed border-gray-200 bg-gray-50 px-3 py-4 text-center text-xs text-gray-400">
+                  同阶段下暂无其他专题
+                </div>
+              ) : (
+                stageTopics.filter((t) => t.id !== topicNo).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => handleMoveArticle(t.id)}
+                    disabled={moving}
+                    className="flex w-full items-center justify-between gap-2 rounded-lg border border-gray-200 px-3 py-2 text-left text-sm text-gray-700 transition hover:border-blue-300 hover:bg-blue-50/60 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <span className="min-w-0 truncate">{t.title || '未命名专题'}</span>
+                    <ArrowRightIcon className="h-3.5 w-3.5 shrink-0 text-gray-300" />
+                  </button>
+                ))
+              )}
+            </div>
+            <div className="mt-4 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setMovingArticle(null)}
+                disabled={moving}
+                className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {moving ? '移动中…' : '取消'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   )
@@ -2494,7 +3119,272 @@ const MOCK_ARTICLE = {
   },
 }
 
-function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNavigate, notify, onDataChanged, leaveGuardRef, confirmLeave }) {
+// ===== 文章「AI 一键整理」撤销快照：每篇文章只保留最近一次旧版本 =====
+const organizeUndoKey = (articleId) => `kb_article_organize_undo_${articleId || 'unknown'}`
+function readOrganizeUndo(articleId) {
+  try {
+    const raw = localStorage.getItem(organizeUndoKey(articleId))
+    if (!raw) return null
+    const snap = JSON.parse(raw)
+    if (!snap || snap.articleId !== articleId || !snap.ts || !snap.oldArticle) return null
+    return snap
+  } catch {
+    return null
+  }
+}
+function writeOrganizeUndo(articleId, snap) {
+  try { localStorage.setItem(organizeUndoKey(articleId), JSON.stringify(snap)) } catch {}
+}
+function clearOrganizeUndo(articleId) {
+  try { localStorage.removeItem(organizeUndoKey(articleId)) } catch {}
+}
+
+function escapeHtmlLite(s) {
+  return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+// 合并重复文章：保留本篇正文，把对端正文按 HTML 段落追加（对端若已是 HTML 则原样追加）
+function mergeArticleHtml(curContent, extraContent) {
+  // 两端都统一成 HTML 再拼接，避免 HTML 文章里塞入压平的纯文本段落
+  const cur = articleContentToHtml(curContent).trim()
+  const extra = articleContentToHtml(extraContent).trim()
+  if (!extra) return cur
+  const joined = cur ? `${cur}\n${extra}` : extra
+  return joined.slice(0, 50000)
+}
+
+// 纯规则整理（「AI 一键整理」）：只清洗当前正文中的多轮问答格式，不调用 LLM、不改写原意
+// 识别【第 N 轮 · 追问】/【用户提问】/【知识库回答】/【扩展建议/非知识库内容】等过程标记，
+// 输出「**问题：xxx** + 答案正文」结构，去掉过程标记与旧版「问题概览/第N轮/扩展建议」标题
+function organizeArticleByRules(rawText) {
+  const raw = String(rawText || '').trim()
+  if (!raw) return null
+  const sourceHtml = articleContentToHtml(raw).trim()
+  if (!sourceHtml) return null
+
+  const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  const cleanEmptyInline = (html) => String(html || '')
+    .replace(/<(strong|em|code|u|s)>\s*<\/\1>/gi, '')
+    .replace(/\s+/g, ' ')
+    .replace(/>\s+</g, '><')
+    .trim()
+  // 行内白名单：保留加粗/斜体/行内代码/换行，去掉样式、链接、类名等
+  const serializeInline = (node) => {
+    if (!node) return ''
+    if (node.nodeType === 3) return esc(node.nodeValue || '')
+    if (node.nodeType !== 1) return ''
+    const tag = String(node.tagName || '').toUpperCase()
+    if (tag === 'BR') return '<br />'
+    const inner = Array.from(node.childNodes || []).map(serializeInline).join('')
+    if (tag === 'STRONG' || tag === 'B') return `<strong>${inner}</strong>`
+    if (tag === 'EM' || tag === 'I') return `<em>${inner}</em>`
+    if (tag === 'CODE') return `<code>${inner}</code>`
+    if (tag === 'U') return `<u>${inner}</u>`
+    if (tag === 'S' || tag === 'DEL') return `<s>${inner}</s>`
+    return inner
+  }
+
+  const doc = new DOMParser().parseFromString(`<div id="__org_root">${sourceHtml}</div>`, 'text/html')
+  const root = doc.getElementById('__org_root')
+  if (!root) return null
+
+  // 1) 按文档顺序抽取块（标题 / 段落 / 列表项），保留行内格式
+  const blocks = []
+  const pushBlock = (tag, node, listType) => {
+    const text = String(node.textContent || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim()
+    const html = cleanEmptyInline(serializeInline(node))
+    if (!text && !html) return
+    blocks.push({ tag, listType: listType || '', text, html })
+  }
+  const walkChildren = (node) => Array.from(node.childNodes || []).forEach(walkNode)
+  const pushLi = (li, listType) => {
+    const holder = doc.createElement('div')
+    const nested = []
+    Array.from(li.childNodes || []).forEach((c) => {
+      if (c.nodeType === 1 && /^(UL|OL)$/i.test(c.tagName)) nested.push(c)
+      else holder.appendChild(c.cloneNode(true))
+    })
+    pushBlock('li', holder, listType)
+    nested.forEach((n) => walkList(n))
+  }
+  const walkList = (listEl) => {
+    const listType = String(listEl.tagName || '').toUpperCase() === 'OL' ? 'ol' : 'ul'
+    Array.from(listEl.children || []).forEach((child) => {
+      if (String(child.tagName || '').toUpperCase() === 'LI') pushLi(child, listType)
+      else walkNode(child)
+    })
+  }
+  const walkNode = (node) => {
+    if (node.nodeType === 3) {
+      const t = String(node.nodeValue || '').replace(/\u00a0/g, ' ').trim()
+      if (t) blocks.push({ tag: 'p', listType: '', text: t.replace(/\s+/g, ' '), html: esc(t) })
+      return
+    }
+    if (node.nodeType !== 1) return
+    const tag = String(node.tagName || '').toUpperCase()
+    if (/^H[1-6]$/.test(tag)) { pushBlock('heading', node, ''); return }
+    if (tag === 'UL' || tag === 'OL') { walkList(node); return }
+    if (tag === 'LI') { pushLi(node, 'ul'); return }
+    if (tag === 'HR' || tag === 'STYLE' || tag === 'SCRIPT') return
+    const hasBlockChild = Array.from(node.children || []).some((c) => {
+      const ct = String(c.tagName || '').toUpperCase()
+      return /^H[1-6]$/.test(ct) || ['UL', 'OL', 'P', 'DIV', 'BLOCKQUOTE', 'SECTION', 'ARTICLE', 'TABLE'].includes(ct)
+    })
+    if (tag === 'BLOCKQUOTE' || hasBlockChild) { walkChildren(node); return }
+    pushBlock('p', node, '')
+  }
+  walkChildren(root)
+  if (!blocks.length) return null
+
+  // 2) 过程标记识别与清洗
+  const ROUND_LABEL_RE = /^【?\s*第\s*(?:\d+|[一二三四五六七八九十百]+)\s*轮(?:\s*[·•・:：\-—]?\s*(?:追问|问答|继续|续|补充|扩展))?\s*】?$/
+  const QUESTION_LABEL_RE = /^【?\s*用户提问\s*】?\s*[:：]?$/
+  const KB_LABEL_RE = /^【?\s*知识库回答\s*】?\s*[:：]?$/
+  const EXPANSION_LABEL_RE = /^(?:【\s*)?扩展建议(?:\s*[（(]\s*非知识库内容\s*[)）])?(?:\s*\/\s*非知识库内容)?\s*(?:】)?\s*[:：]?$/
+  const OVERVIEW_LABEL_RE = /^(?:【\s*)?问题概[览念](?:】)?\s*[:：]?$/
+  const stripMarkers = (s) => String(s || '')
+    .replace(/【\s*第\s*(?:\d+|[一二三四五六七八九十百]+)\s*轮[^】]*】/g, ' ')
+    .replace(/【\s*用户提问\s*】/g, ' ')
+    .replace(/【\s*知识库回答\s*】/g, ' ')
+    .replace(/【\s*扩展建议[^】]*】/g, ' ')
+    .replace(/【\s*问题概[览念]\s*】/g, ' ')
+    .replace(/^\s*(?:用户提问|知识库回答)\s*[:：]?\s*/, '')
+    .replace(/^\s*扩展建议\s*(?:[（(]\s*非知识库内容\s*[)）])?\s*\/?\s*(?:非知识库内容)?\s*[:：]?\s*/, '')
+
+  // 3) 按轮次归组：每轮 = 当前轮问题 + 答案正文（知识库回答 + 扩展建议，保留分段/列表）
+  const rounds = []
+  let current = null
+  let section = '' // '' | 'question' | 'answer'
+  let skipOverviewList = false
+  const isEmptyRound = (r) => !r || (!r.question.length && !r.answer.length)
+  const startRound = () => {
+    current = { question: [], answer: [] }
+    rounds.push(current)
+    section = ''
+  }
+  const ensureRound = () => {
+    if (!current) startRound()
+    return current
+  }
+  const beginQuestion = () => {
+    if (current && !isEmptyRound(current)) startRound()
+    ensureRound()
+    section = 'question'
+  }
+  const pushToRound = (block, rawText, rawHtml) => {
+    const text = stripMarkers(rawText).replace(/\s+/g, ' ').trim()
+    const html = cleanEmptyInline(stripMarkers(rawHtml))
+    if (!text && !html) return
+    const safeHtml = html || esc(text)
+    ensureRound()
+    if (section === 'question') {
+      current.question.push({ text, html: safeHtml })
+    } else {
+      current.answer.push({
+        kind: block.tag === 'li' ? 'li' : block.tag === 'heading' ? 'heading' : 'p',
+        listType: block.listType,
+        text,
+        html: safeHtml,
+      })
+    }
+  }
+
+  blocks.forEach((block) => {
+    const rawText = block.text
+    // 旧版整理稿的「问题概览/问题概念」标题及其重复问题列表：非正文，跳过
+    if (OVERVIEW_LABEL_RE.test(rawText)) { skipOverviewList = true; return }
+    if (skipOverviewList) {
+      if (block.tag === 'li') return
+      skipOverviewList = false
+    }
+    // 过程标签（单独成块）
+    if (ROUND_LABEL_RE.test(rawText)) {
+      if (current && isEmptyRound(current)) return
+      startRound()
+      return
+    }
+    if (QUESTION_LABEL_RE.test(rawText)) { beginQuestion(); return }
+    if (KB_LABEL_RE.test(rawText) || EXPANSION_LABEL_RE.test(rawText)) {
+      ensureRound(); section = 'answer'
+      return
+    }
+    // 旧版整理稿的问题标题：<h3>问题：xxx</h3>（统一输出为 **问题：xxx**）
+    if (/^(?:问题|Q)\s*[:：]\s*/i.test(rawText)) {
+      beginQuestion()
+      const cleanedText = stripMarkers(rawText.replace(/^(?:问题|Q)\s*[:：]\s*/i, '')).trim()
+      const cleanedHtml = cleanEmptyInline(stripMarkers(String(block.html || '')
+        .replace(/^(\s*(?:<[^>]+>\s*)*)(?:问题|Q)\s*[:：]\s*/i, '$1')))
+      pushToRound(block, cleanedText, cleanedHtml)
+      return
+    }
+    // 标签与内容同块混排：【用户提问】xxx / 【知识库回答】xxx / 【扩展建议…】xxx
+    if (/^【?\s*用户提问\s*】/.test(rawText)) {
+      beginQuestion()
+      pushToRound(block, rawText, block.html)
+      return
+    }
+    if (/^【?\s*(?:知识库回答|扩展建议[^】]*)\s*】|^【?\s*扩展建议/.test(rawText)) {
+      ensureRound(); section = 'answer'
+      pushToRound(block, rawText, block.html)
+      return
+    }
+    pushToRound(block, rawText, block.html)
+  })
+  if (!rounds.length) return null
+
+  // 4) 输出：每轮「**问题：xxx** + 答案正文」，轮与轮之间留空行
+  const renderAnswerBlocks = (list) => {
+    const out = []
+    let listType = ''
+    let items = []
+    const flushList = () => {
+      if (!items.length) return
+      out.push(`<${listType || 'ul'}>${items.map((it) => `<li>${it}</li>`).join('')}</${listType || 'ul'}>`)
+      listType = ''
+      items = []
+    }
+    list.forEach((b) => {
+      if (!b.html) return
+      if (b.kind === 'li') {
+        const nextType = b.listType || 'ul'
+        if (listType && listType !== nextType) flushList()
+        listType = nextType
+        items.push(b.html)
+        return
+      }
+      flushList()
+      if (b.kind === 'heading') out.push(`<p><strong>${b.html}</strong></p>`)
+      else out.push(`<p>${b.html}</p>`)
+    })
+    flushList()
+    return out.join('')
+  }
+
+  let firstQuestionPlain = ''
+  const roundHtmls = rounds.map((r) => {
+    const questionHtml = r.question.map((q) => q.html).filter(Boolean).join('<br />')
+      .replace(/^(?:问题|Q)\s*[:：]\s*/i, '').trim()
+    const questionPlain = r.question.map((q) => q.text).filter(Boolean).join(' ')
+      .replace(/^(?:问题|Q)\s*[:：]\s*/i, '').trim()
+    const answerHtml = renderAnswerBlocks(r.answer)
+    if (!questionHtml && !answerHtml) return ''
+    if (!firstQuestionPlain && questionPlain) firstQuestionPlain = questionPlain
+    const parts = []
+    if (questionHtml) parts.push(`<p><strong>问题：${questionHtml}</strong></p>`)
+    if (answerHtml) parts.push(answerHtml)
+    return parts.join('')
+  }).filter(Boolean)
+  if (!roundHtmls.length) return null
+
+  const contentHtml = roundHtmls.join('<p><br /></p>')
+  const plainAll = htmlToPlainText(contentHtml)
+  if (!plainAll) return null
+  const searchText = plainAll.replace(/\s+/g, ' ').trim()
+  const summary = (firstQuestionPlain || searchText).slice(0, 120)
+  return { contentHtml, searchText, summary, wordCount: plainAll.length, mode: 'rules' }
+}
+
+function ArticleView({ stageNo, topicNo, articleIdx, articleId, refreshSignal, onBack, onNavigate, notify, onDataChanged, leaveGuardRef, confirmLeave }) {
   const confirm = useConfirm()
   // 优先使用 Mock 数据（按需求要求先写死还原截图）
   const detail = getArticleDetail(stageNo, topicNo, articleIdx)
@@ -2528,6 +3418,15 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
   const [topicTitle, setTopicTitle] = useState('')
   // 从 kb_articles 加载的文章正文（HTML 格式，用于 prose 渲染）
   const [dbArticleContent, setDbArticleContent] = useState('')
+  // 当前文章完整行（含 ai_conversation_id / summary 等，供一键整理与重复文章合并使用）
+  const [dbArticleRow, setDbArticleRow] = useState(null)
+  // AI 一键整理：进行中状态 + 最近一次整理的旧版本快照（可撤销）
+  const [organizing, setOrganizing] = useState(false)
+  const organizeBusyRef = useRef(false)
+  const [organizeUndo, setOrganizeUndo] = useState(null)
+  // 重复文章（同会话或同专题 AI 沉淀）：只提供人工合并/删除入口，不自动处理
+  const [dupArticles, setDupArticles] = useState([])
+  const [dupBusyId, setDupBusyId] = useState('')
   // 附件：attachment_path（Storage 路径）+ attachment_url（公开 URL）+ attachment_name（原始文件名）
   const [attachmentPath, setAttachmentPath] = useState('')
   const [attachmentUrl, setAttachmentUrl] = useState('')
@@ -2550,7 +3449,7 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
 
   // 从正文 HTML 自动提取 h2/h3 生成目录（不修改 state，避免循环）
   useEffect(() => {
-    const html = dbArticleContent || contentDraft
+    const html = renderArticleContentHtml(dbArticleContent || contentDraft)
     if (!html) { setAutoToc([]); return }
     const doc = new DOMParser().parseFromString(html, 'text/html')
     const headings = doc.querySelectorAll('h2, h3')
@@ -2618,8 +3517,14 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
     return () => window.removeEventListener('beforeunload', onBeforeUnload)
   }, [isEditing, isDirty])
 
+  // 外部刷新信号（撤销替换等）变化时：正在编辑且未保存则不覆盖草稿
+  const refreshSignalRef = useRef(refreshSignal)
+
   // 页面加载时：如果 articleId 存在，从 kb_articles 拉取真实数据
   useEffect(() => {
+    const externalRefresh = refreshSignalRef.current !== refreshSignal
+    refreshSignalRef.current = refreshSignal
+    if (externalRefresh && isDirty) return
     if (!articleId) return
     let cancelled = false
     setLoading(true)
@@ -2629,8 +3534,11 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
         if (cancelled || !row) return
         setTitleDraft(row.title || '')
         setSummaryDraft(row.summary || '')
-        setContentDraft(row.content || '')
+        // 编辑草稿统一用 HTML（存量纯文本 / Markdown 先转换），详情展示保留原始存储值走兼容渲染
+        setContentDraft(articleContentToHtml(row.content || ''))
         setDbArticleId(row.id)
+        setDbArticleRow(row)
+        setOrganizeUndo(readOrganizeUndo(row.id))
         setDbArticleContent(row.content || '')
         // P0 标签回显：tags 字段为 'P0' 时开关置开
         setIsP0Checked(row.tags === 'P0')
@@ -2654,7 +3562,33 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
     return () => {
       cancelled = true
     }
-  }, [articleId])
+  }, [articleId, refreshSignal])
+
+  // 重复文章检测：同专题下其他「AI 沉淀」文章（同 ai_conversation_id 或正文含【用户提问】标记）
+  // 仅列出提供人工合并 / 删除入口，绝不自动删除存量重复文章
+  useEffect(() => {
+    const curId = dbArticleId
+    if (!curId) { setDupArticles([]); return }
+    const topicId = dbArticleRow?.topic_id || ''
+    if (!topicId) { setDupArticles([]); return }
+    let cancelled = false
+    ;(async () => {
+      try {
+        const rows = (await fetchArticlesByTopicId(topicId)) || []
+        if (cancelled) return
+        const list = rows.filter((r) => {
+          if (!r || r.id === curId || r.is_deleted === true) return false
+          const sameConv = !!dbArticleRow?.ai_conversation_id && r.ai_conversation_id === dbArticleRow.ai_conversation_id
+          const aiSettled = /【用户提问】|【扩展建议/.test(String(r.content || ''))
+          return sameConv || aiSettled
+        })
+        setDupArticles(list)
+      } catch (_) {
+        if (!cancelled) setDupArticles([])
+      }
+    })()
+    return () => { cancelled = true }
+  }, [dbArticleId, dbArticleRow?.id, dbArticleRow?.topic_id, dbArticleRow?.ai_conversation_id, refreshSignal])
 
   // 面包屑数据：当前节点父链（kb_tree_nodes）+ 专题真实名称（kb_topics）
   useEffect(() => {
@@ -2836,7 +3770,9 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
       notify?.('标题不能为空')
       return
     }
-    const wordCount = htmlToPlainText(contentDraft).length
+    // 正文统一按 HTML 落库（TipTap 输出即 HTML；存量纯文本也会被转换成 HTML）
+    const savedContent = articleContentToHtml(contentDraft)
+    const wordCount = htmlToPlainText(savedContent).length
     setSaving(true)
     try {
       // 附件字段（如果老表没有这些列，Supabase 会报错 → 调用方会 catch 并提示）
@@ -2851,7 +3787,7 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
         await updateKbArticle(dbArticleId, {
           title,
           summary: summaryDraft.trim(),
-          content: contentDraft,
+          content: savedContent,
           tags: isP0Checked ? 'P0' : null,
           wordCount,
           ...attachmentPayload,
@@ -2879,7 +3815,7 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
           topicId: topicUuid || `${stageNo}-${topicNo}`,
           title,
           summary: summaryDraft.trim(),
-          content: contentDraft,
+          content: savedContent,
           tags: isP0Checked ? 'P0' : null,
           wordCount,
           ...attachmentPayload,
@@ -2915,10 +3851,23 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
       baselineRef.current = {
         title,
         summary: summaryDraft.trim(),
-        content: contentDraft,
+        content: savedContent,
         isP0: isP0Checked,
         attachments: attachmentSignature(savedAttachments || attachments.filter((a) => !a._pending)),
       }
+      // 详情正文与当前行同步为刚保存的 HTML，避免退出编辑后详情仍渲染旧内容
+      setContentDraft(savedContent)
+      setDbArticleContent(savedContent)
+      setDbArticleRow((prev) => (prev
+        ? {
+            ...prev,
+            title,
+            summary: summaryDraft.trim(),
+            content: savedContent,
+            word_count: wordCount,
+            tags: isP0Checked ? 'P0' : null,
+          }
+        : prev))
       setIsEditing(false)
       notify?.(`已保存文章「${title}」（${wordCount} 字）`)
       // P0 标记可能变化：触发 P0 自查自动汇入 / 顶部统计 / 侧边栏角标刷新
@@ -2953,6 +3902,168 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
       onBack()
     } catch (err) {
       notify?.(`删除失败：${err.message}`)
+    }
+  }
+
+  // AI 一键整理：把同一篇文章中的多轮问答/扩展内容整理成结构化正文（后端 LLM 优先，失败降级本地规则整理）
+  const handleOrganizeArticle = async () => {
+    if (!dbArticleId || organizing || organizeBusyRef.current) return
+    if (isEditing) {
+      notify?.('请先保存或取消编辑后再整理')
+      return
+    }
+    const rawContent = String(dbArticleContent || contentDraft || '').trim()
+    // 纯规则整理：只清洗当前正文中的多轮问答格式，不调用 LLM；快照仍按原文保存，撤销不丢原文
+    const normalizedContent = articleContentToHtml(rawContent).trim()
+    if (!normalizedContent) {
+      notify?.('当前文章正文为空，无需整理')
+      return
+    }
+    organizeBusyRef.current = true
+    setOrganizing(true)
+    try {
+      const oldTitle = dbArticleRow?.title || titleDraft || ''
+      const oldSummary = dbArticleRow?.summary || summaryDraft || ''
+      const oldWordCount = dbArticleRow?.word_count ?? htmlToPlainText(rawContent).length
+      const result = organizeArticleByRules(normalizedContent)
+      if (!result) throw new Error('正文为空或暂无可整理内容')
+      const nextSummary = String(result.summary || '').trim() || oldSummary
+      const nextWordCount = Number(result.wordCount) || htmlToPlainText(result.contentHtml).length
+      // 查同会话绑定的资源：整理后同步其 search_text，保持检索口径与文章正文一致
+      let boundResource = null
+      if (dbArticleRow?.ai_conversation_id) {
+        try {
+          const binding = await findConversationBinding(dbArticleRow.ai_conversation_id)
+          boundResource = binding?.resource || null
+        } catch (_) { /* 忽略：仅影响检索文本同步 */ }
+      }
+      // 整理前保存旧版本快照（每篇文章只保留最近一次，可撤销）
+      const snap = {
+        ts: Date.now(),
+        articleId: dbArticleId,
+        articleTitle: oldTitle,
+        oldArticle: { title: oldTitle, summary: oldSummary, content: rawContent, wordCount: oldWordCount },
+        resourceId: boundResource?.id || '',
+        oldSearchText: boundResource ? String(boundResource.search_text || '') : '',
+      }
+      await updateKbArticle(dbArticleId, {
+        summary: nextSummary,
+        content: result.contentHtml,
+        wordCount: nextWordCount,
+      })
+      if (boundResource?.id) {
+        try {
+          await updateStageResource(boundResource.id, { searchText: String(result.searchText || '').slice(0, 50000) })
+        } catch (resErr) {
+          console.warn('[AI一键整理] 绑定资源检索文本同步失败:', resErr?.message || resErr)
+        }
+      }
+      writeOrganizeUndo(dbArticleId, snap)
+      setOrganizeUndo(snap)
+      setContentDraft(result.contentHtml)
+      setSummaryDraft(nextSummary)
+      setDbArticleContent(result.contentHtml)
+      setDbArticleRow((prev) => (prev ? { ...prev, summary: nextSummary, content: result.contentHtml, word_count: nextWordCount } : prev))
+      notify?.(result.mode === 'llm' ? '已整理为结构化正文，可撤销' : '已按规则整理为结构化正文，可撤销')
+      onDataChanged?.()
+    } catch (err) {
+      notify?.(`整理失败：${err?.message || '请稍后重试'}`)
+    } finally {
+      organizeBusyRef.current = false
+      setOrganizing(false)
+    }
+  }
+
+  // 撤销整理：恢复旧正文 / 摘要 / 字数，并同步回绑定资源的检索文本
+  const handleUndoOrganize = async () => {
+    const snap = organizeUndo
+    if (!snap || !dbArticleId || organizing || organizeBusyRef.current) return
+    organizeBusyRef.current = true
+    setOrganizing(true)
+    try {
+      const oldContent = snap.oldArticle.content || ''
+      const oldSummary = snap.oldArticle.summary || ''
+      const oldWordCount = snap.oldArticle.wordCount ?? htmlToPlainText(oldContent).length
+      await updateKbArticle(dbArticleId, {
+        summary: oldSummary,
+        content: oldContent,
+        wordCount: oldWordCount,
+      })
+      if (snap.resourceId) {
+        try {
+          await updateStageResource(snap.resourceId, { searchText: snap.oldSearchText || '' })
+        } catch (resErr) {
+          console.warn('[AI一键整理] 撤销时资源正文恢复失败:', resErr?.message || resErr)
+        }
+      }
+      clearOrganizeUndo(dbArticleId)
+      setOrganizeUndo(null)
+      // 库内恢复原文（不丢原文）；编辑草稿统一用 HTML，与详情渲染口径一致
+      setContentDraft(articleContentToHtml(oldContent))
+      setSummaryDraft(oldSummary)
+      setDbArticleContent(oldContent)
+      setDbArticleRow((prev) => (prev ? { ...prev, summary: oldSummary, content: oldContent, word_count: oldWordCount } : prev))
+      notify?.('已撤销整理，恢复整理前的正文与摘要')
+      onDataChanged?.()
+    } catch (err) {
+      notify?.(`撤销失败：${err?.message || '请稍后重试'}`)
+    } finally {
+      organizeBusyRef.current = false
+      setOrganizing(false)
+    }
+  }
+
+  // 人工合并重复文章：把对端正文追加到本篇并删除该重复文章
+  const handleMergeDupArticle = async (dup) => {
+    if (!dup?.id || !dbArticleId || dupBusyId) return
+    const ok = await confirm({
+      title: '合并重复文章',
+      desc: `将「${dup.title || '未命名文章'}」的正文追加到本篇，并删除该重复文章？此操作不可撤销。`,
+      confirmText: '合并到本篇',
+      variant: 'danger',
+    })
+    if (!ok) return
+    setDupBusyId(dup.id)
+    try {
+      const merged = mergeArticleHtml(dbArticleContent || contentDraft || '', dup.content || '')
+      const nextWordCount = htmlToPlainText(merged).length
+      await updateKbArticle(dbArticleId, { content: merged, wordCount: nextWordCount })
+      await deleteKbArticle(dup.id)
+      if (dbArticleRow?.topic_id) await syncTopicArticleCount(dbArticleRow.topic_id)
+      setDbArticleContent(merged)
+      setContentDraft(merged)
+      setDbArticleRow((prev) => (prev ? { ...prev, content: merged, word_count: nextWordCount } : prev))
+      setDupArticles((prev) => prev.filter((d) => d.id !== dup.id))
+      notify?.(`已合并并删除重复文章「${dup.title || '未命名文章'}」`)
+      onDataChanged?.()
+    } catch (err) {
+      notify?.(`合并失败：${err?.message || '请稍后重试'}`)
+    } finally {
+      setDupBusyId('')
+    }
+  }
+
+  // 人工删除重复文章（一次只删一篇，不自动处理存量重复）
+  const handleDeleteDupArticle = async (dup) => {
+    if (!dup?.id || dupBusyId) return
+    const ok = await confirm({
+      title: '删除重复文章',
+      desc: `确认删除「${dup.title || '未命名文章'}」？此操作不可恢复。`,
+      confirmText: '删除',
+      variant: 'danger',
+    })
+    if (!ok) return
+    setDupBusyId(dup.id)
+    try {
+      await deleteKbArticle(dup.id)
+      if (dbArticleRow?.topic_id) await syncTopicArticleCount(dbArticleRow.topic_id)
+      setDupArticles((prev) => prev.filter((d) => d.id !== dup.id))
+      notify?.(`已删除重复文章「${dup.title || '未命名文章'}」`)
+      onDataChanged?.()
+    } catch (err) {
+      notify?.(`删除失败：${err?.message || '请稍后重试'}`)
+    } finally {
+      setDupBusyId('')
     }
   }
 
@@ -3056,15 +4167,32 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
                 </button>
               </>
             ) : (
-              <button
-                onClick={enterEdit}
-                className="flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-600 shadow-sm transition hover:bg-blue-100"
-              >
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-3.5 w-3.5">
-                  <path d="M12 20h9M16.5 3.5a2.121 2.121 0 013 3L7 19l-4 1 1-4L16.5 3.5z" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-                编辑
-              </button>
+              <>
+                {/* AI 一键整理：多轮问答/扩展内容 → 结构化正文，整理前保存旧版本快照 */}
+                {dbArticleId && (
+                  <button
+                    type="button"
+                    onClick={handleOrganizeArticle}
+                    disabled={organizing || saving}
+                    title="把多轮问答与扩展建议整理成结构化正文，整理前自动保存旧版本快照"
+                    className="flex items-center gap-1.5 rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-medium text-blue-600 shadow-sm transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-3.5 w-3.5">
+                      <path d="M12 3l1.8 4.9L19 9.7l-4.2 2.9L16 18l-4-2.7L8 18l1.2-5.4L5 9.7l5.2-1.8L12 3z" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                    {organizing ? '整理中…' : 'AI 一键整理'}
+                  </button>
+                )}
+                <button
+                  onClick={enterEdit}
+                  className="flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-600 shadow-sm transition hover:bg-blue-100"
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-3.5 w-3.5">
+                    <path d="M12 20h9M16.5 3.5a2.121 2.121 0 013 3L7 19l-4 1 1-4L16.5 3.5z" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                  编辑
+                </button>
+              </>
             )}
             {/* 删除按钮（只有已保存的文章才显示） */}
             {dbArticleId && (
@@ -3119,6 +4247,34 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
             {fallbackArticle.reviewStatus}
           </span>
         </div>
+
+        {/* AI 一键整理撤销卡片：展示整理结果并提供一次性恢复入口 */}
+        {organizeUndo && !isEditing && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/60 px-4 py-3">
+            <div className="min-w-0">
+              <p className="text-xs font-medium text-emerald-700">已用「AI 一键整理」更新正文、摘要与检索文本</p>
+              <p className="mt-0.5 text-[11px] text-gray-500">整理前的旧版本已保存快照，可随时撤销恢复；再次整理会覆盖本次快照。</p>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={handleUndoOrganize}
+                disabled={organizing}
+                className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {organizing ? '恢复中…' : '撤销整理'}
+              </button>
+              <button
+                type="button"
+                onClick={() => { clearOrganizeUndo(dbArticleId); setOrganizeUndo(null) }}
+                disabled={organizing}
+                className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-600 transition hover:border-blue-300 hover:text-blue-600 disabled:opacity-50"
+              >
+                知道了
+              </button>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* 主体：占满剩余高度，左右双栏各自独立纵向滚动，头部始终可见 */}
@@ -3137,7 +4293,7 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
             <section ref={contentRef} className="rounded-2xl border border-gray-200 bg-white px-7 py-6 shadow-sm">
               <div
                 className="prose prose-slate max-w-none prose-img:rounded-lg prose-img:my-4 prose-blockquote:border-l-4 prose-blockquote:border-blue-500 prose-blockquote:bg-blue-50/60 prose-blockquote:rounded-r-lg prose-blockquote:py-3 prose-blockquote:px-4 prose-blockquote:text-gray-700"
-                dangerouslySetInnerHTML={{ __html: repairBmcModulesHtml(dbArticleContent) }}
+                dangerouslySetInnerHTML={{ __html: renderArticleContentHtml(dbArticleContent) }}
               />
             </section>
           ) : (
@@ -3179,6 +4335,42 @@ function ArticleView({ stageNo, topicNo, articleIdx, articleId, onBack, onNaviga
 
         {/* 右侧边栏：固定宽度，附件多时只在右栏内滚动，不撑高页面 */}
         <aside className="scrollbar-thin min-w-0 shrink-0 space-y-5 lg:min-h-0 lg:w-[280px] lg:overflow-y-auto">
+          {/* 重复文章人工合并/删除入口：只列出，不自动删除存量重复内容 */}
+          {dupArticles.length > 0 && (
+            <div className="rounded-2xl border border-amber-200 bg-amber-50/50 p-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-amber-700">发现 {dupArticles.length} 篇可能重复的文章</span>
+              </div>
+              <p className="mt-1 text-[11px] leading-5 text-gray-500">存量重复内容不会自动删除，可人工合并到本篇或逐篇删除。</p>
+              <div className="scrollbar-thin mt-2 max-h-64 space-y-1.5 overflow-y-auto">
+                {dupArticles.map((d) => (
+                  <div key={d.id} className="rounded-lg border border-amber-200/60 bg-white px-2.5 py-2">
+                    <p className="truncate text-xs font-medium text-gray-700" title={d.title || ''}>{d.title || '未命名文章'}</p>
+                    <p className="mt-0.5 text-[11px] text-gray-400">{htmlToPlainText(d.content || '').length} 字</p>
+                    <div className="mt-1.5 flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleMergeDupArticle(d)}
+                        disabled={!!dupBusyId}
+                        className="rounded-lg bg-blue-600 px-2 py-1 text-[11px] font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {dupBusyId === d.id ? '处理中…' : '合并到本篇'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteDupArticle(d)}
+                        disabled={!!dupBusyId}
+                        className="rounded-lg border border-red-200 bg-white px-2 py-1 text-[11px] font-medium text-red-500 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* 附件（可折叠）：编辑模式可上传/移除；阅读模式只展示下载链接 */}
           <CollapsibleCard
             title="附件"
@@ -3361,9 +4553,17 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm, init
   const forms = extraForms
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState(() => new Set())
+  const guideRef = useRef(null)
+  const [guideHighlight, setGuideHighlight] = useState(false)
   // 从首页分类卡片带参跳转时，预选的分类（null = 展示全部）
   const [activeCategory, setActiveCategory] = useState(initialCategory)
   const kw = query.trim().toLowerCase()
+
+  const handleShowGuide = () => {
+    guideRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    setGuideHighlight(true)
+    window.setTimeout(() => setGuideHighlight(false), 1600)
+  }
 
   // 分类分组：仅按当前端动态分类分组，空则不回退到写死分类
   const catSource = dynamicCats.length > 0 ? dynamicCats.map((c) => ({ label: c.name, desc: c.description })) : []
@@ -3419,7 +4619,6 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm, init
   return (
     <div className="mt-2 pb-4">
       <BackLink onClick={onOverview} />
-      <p className="mt-3 text-sm text-gray-500">从左侧「我的知识库」各节点上传的配套资源会统一展示在这里，按业务场景分组。点击「下载」获取文件，点击「删除」彻底清理（云端文件 + 数据库记录）。</p>
 
       {/* 搜索框 */}
       <div className="relative mt-5">
@@ -3442,12 +4641,13 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm, init
           </button>
         )}
       </div>
-      {kw && (
-        <p className="mt-2 text-xs text-gray-400">
-          与「{query.trim()}」匹配{' '}
-          <span className="font-semibold text-gray-900">{matchedTotal}</span> 个表单
-        </p>
-      )}
+      <p className="mt-2 text-xs text-gray-400">
+        {kw ? (
+          <>与「{query.trim()}」匹配 <span className="font-semibold text-gray-900">{matchedTotal}</span> 个表单</>
+        ) : (
+          <>共 <span className="font-semibold text-gray-900">{forms.length}</span> 个表单</>
+        )}
+      </p>
 
       {/* 分类筛选条 */}
       {forms.length > 0 && (
@@ -3483,10 +4683,53 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm, init
       )}
 
       {/* 分类分组（可收起/展开） */}
-      {kw && matchedTotal === 0 ? (
+      {forms.length === 0 ? (
+        <div className="mt-5 grid items-stretch gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
+          {/* 左侧空态 */}
+          <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-gray-200 bg-white px-6 py-10 text-center">
+            <img
+              src="/assets/images/empty-state.png"
+              alt="暂无数据"
+              className="mb-4 h-auto w-32 object-contain"
+            />
+            <div className="text-base font-semibold text-gray-900">这里还没有表单</div>
+            <div className="mt-1.5 max-w-md text-xs leading-relaxed text-gray-400">
+              在知识库节点上传配套资源后，可在这里统一查看和管理。
+            </div>
+            <button
+              onClick={handleShowGuide}
+              className="mt-5 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-medium text-blue-600 transition hover:border-blue-300 hover:bg-blue-100"
+            >
+              了解添加方式 →
+            </button>
+          </div>
+          {/* 右侧提示卡（与 P0 必查「自查提示」卡同款） */}
+          <div
+            ref={guideRef}
+            className={`rounded-2xl border bg-gradient-to-br from-blue-50 to-blue-100/50 p-5 shadow-sm transition-all duration-300 ${
+              guideHighlight ? 'border-blue-300 ring-2 ring-blue-100' : 'border-blue-100'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/70">
+                <InfoIcon className="h-4 w-4 text-blue-600" />
+              </span>
+              <span className="text-sm font-semibold text-gray-900">手边表单提示</span>
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-gray-600">
+              先在知识库节点上传配套资源，上传后会按业务场景自动归类。资源会随上传实时更新。
+            </p>
+            <button
+              type="button"
+              onClick={() => onNavigate('help:forms')}
+              className="mt-3 flex items-center gap-1 text-xs font-medium text-blue-600 transition hover:text-blue-800"
+            >
+              查看使用指南 <span>→</span>
+            </button>
+          </div>
+        </div>
+      ) : kw && matchedTotal === 0 ? (
         <PageState type="empty" title="没有找到匹配的表单" description="换个关键词试试" />
-      ) : forms.length === 0 ? (
-        <PageState type="empty" title="还没有表单" description="请到左侧「我的知识库」中选择一个节点，在节点详情页上传配套资源" />
       ) : (
         <div className="mt-5 space-y-3">
           {visibleGroups.map((g) => {
@@ -3548,6 +4791,8 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
   const [isResourceP0, setIsResourceP0] = useState(false)
   const fileRef = useRef(null)
   const [uploadedResources, setUploadedResources] = useState([])
+  // 历史扩展建议回填：每个节点只自动补建一次，避免反复写入
+  const backfilledNoteNodesRef = useRef(new Set())
   // 单条资源「重新解析」中的 loading 标记（按资源 id）
   const [retryingResourceIds, setRetryingResourceIds] = useState({})
   const [uploading, setUploading] = useState(false)
@@ -3716,6 +4961,58 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
     }
   }
 
+  // 历史扩展建议回填：把 file_type='note' 的记录补建成默认专题下的正文（同标题已存在则跳过，不删原资源）
+  const backfillNotesToDefaultTopic = async (stageId, noteRows) => {
+    if (!stageId || !noteRows?.length) return
+    try {
+      const topicRows = (await fetchTopicsByStage(stageId)) || []
+      let topic = topicRows.find((t) => t.title === DEFAULT_TOPIC_TITLE) || null
+      if (!topic) {
+        topic = await insertTopic({
+          title: DEFAULT_TOPIC_TITLE,
+          description: '知识库为空时沉淀的 AI 扩展建议',
+          stageId,
+          sortOrder: 999,
+        })
+      }
+      if (!topic?.id) return
+      const existing = (await fetchArticlesByTopicId(topic.id)) || []
+      // 同目录所有专题已有文章的标题都算已存在：另存的副本已在自己的专题建过文章时不再重复补建
+      const titles = new Set(existing.map((a) => String(a.title || '')).filter(Boolean))
+      for (const t of topicRows) {
+        if (!t?.id || t.id === topic.id) continue
+        const rows = (await fetchArticlesByTopicId(t.id)) || []
+        rows.forEach((a) => { if (a?.title) titles.add(String(a.title)) })
+      }
+      let created = 0
+      for (const r of noteRows) {
+        // 已绑定 AI 会话的 note 资源：search_text 会随「追加到同一篇」累积多轮正文，禁止再回填成新文章（否则另存/改名后会复制出含历史轮次的文章）
+        if (r.ai_conversation_id) continue
+        const title = String(r.name || '').trim()
+        const content = String(r.search_text || '').trim()
+        if (!title || !content || titles.has(title)) continue
+        await insertKbArticle({
+          topicId: topic.id,
+          title,
+          content: markdownLiteToHtml(content.slice(0, 50000)),
+          summary: content.slice(0, 120),
+          tags: r.tags === 'P0' ? 'P0' : null,
+          wordCount: htmlToPlainText(content).length,
+          attachmentPath: null,
+          attachmentUrl: null,
+          attachmentName: null,
+        })
+        titles.add(title)
+        created += 1
+      }
+      await syncTopicArticleCount(topic.id)
+      reloadTopics(stageId)
+      if (created > 0) onTopicsChanged?.(stageId)
+    } catch (err) {
+      console.warn('[配套资源] 历史扩展建议回填专题失败:', err)
+    }
+  }
+
   // 提交「新增专题」或「编辑专题」
   const handleTopicSubmit = async () => {
     const title = newTopicTitle.trim()
@@ -3856,10 +5153,12 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
     fetchStageResources(nodeId)
       .then((rows) => {
         if (cancelled) return
+        const alive = (rows || []).filter((r) => r.name || r.file_name)
+        // 文本笔记（AI 扩展建议）不属于配套资源：配套资源只放真正的附件/模板/清单
+        const noteRows = alive.filter((r) => r.file_type === 'note')
         setUploadedResources(
-          rows
-            // 保留条件：只要有 name 或 file_name 就算有效条目（兼容旧数据）
-            .filter((r) => r.name || r.file_name)
+          alive
+            .filter((r) => r.file_type !== 'note')
             .map((r) => ({
               id: r.id,
               name: r.name,
@@ -3869,9 +5168,18 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
               fileUrl: r.file_url || '',
               storagePath: r.storage_path || '',
               // 有无可检索正文：用于列表标注「未解析正文」并提供重新解析
-              hasContent: !!String(r.search_text || '').trim(),
+              hasContent: !!String(r.search_text || '').trim() || !!r.edited_content,
+              hasEdited: !!(r.edited_at || r.edited_content),
+              editedAt: r.edited_at || null,
+              // 文本笔记（无原文件）预览直接用正文，不再请求文件接口
+              content: String(r.search_text || ''),
             }))
         )
+        // 历史误入配套资源的扩展建议：静默补建到默认专题（已有同标题文章则跳过，不删原记录）
+        if (noteRows.length && !backfilledNoteNodesRef.current.has(nodeId)) {
+          backfilledNoteNodesRef.current.add(nodeId)
+          backfillNotesToDefaultTopic(nodeId, noteRows)
+        }
       })
       .catch((err) => console.warn('[fetch stage resources]', err))
     return () => {
@@ -4009,6 +5317,8 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
         view: 'forms',
         downloadable: true,
         hasContent: !!searchText,
+        hasEdited: false,
+        editedAt: null,
         source: 'kb_stage_resources',
       })
       notify?.(
@@ -4056,8 +5366,17 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
     }
   }
 
-  // 点击资源列表项：触发浏览器下载（复用统一的 downloadFile 函数）
-  const handleResourceDownload = (r) => {
+  // 点击资源列表项：触发浏览器下载（已编辑资源优先下载编辑后文件，否则下载原文件）
+  const handleResourceDownload = async (r) => {
+    if (r?.hasEdited && r?.id) {
+      try {
+        await downloadEditedFile(r)
+      } catch (err) {
+        console.error('[handleResourceDownload] 下载编辑后文件失败:', err)
+        notify?.(`下载编辑后文件失败：${err?.message || '请稍后重试'}`)
+      }
+      return
+    }
     if (!r.fileUrl) {
       notify?.('该资源尚未关联文件，请重新上传')
       return
@@ -4312,11 +5631,22 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
           {uploadedResources.length === 0 ? (
             <PageState type="empty" compact title="本阶段暂无可下载的模板" description="点击右上角「上传到本阶段」添加" />
           ) : (
-            uploadedResources.map((r) => (
+            uploadedResources.map((r) => {
+              // 文本笔记（扩展建议等）没有原文件：点击与「预览」都直接渲染正文
+              const isNote = r.fileType === 'note'
+              const openPreview = () => setPreviewResource({
+                id: r.id,
+                fileName: r.fileName || '',
+                fileType: r.fileType,
+                fileUrl: r.fileUrl || '',
+                name: r.name,
+                content: r.content || '',
+              })
+              return (
               <div
                 key={r.id}
-                onClick={() => handleResourceDownload(r)}
-                title="点击下载"
+                onClick={() => (isNote ? openPreview() : handleResourceDownload(r))}
+                title={isNote ? '查看文本笔记' : (r.hasEdited ? '点击下载编辑后文件' : '点击下载')}
                 className="group flex items-center gap-3 rounded-lg border border-gray-200 bg-white px-4 py-2.5 shadow-sm transition cursor-pointer hover:border-blue-300 hover:bg-blue-50/50"
               >
                 {(() => {
@@ -4327,8 +5657,19 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-sm font-medium text-gray-800">{r.name}</div>
                   <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-gray-400">
-                    <span className="truncate">{r.fileName}</span>
-                    <span>{r.size}</span>
+                    {isNote ? (
+                      <span className="truncate">文本笔记 · 非知识库内容</span>
+                    ) : (
+                      <>
+                        <span className="truncate">{r.fileName}</span>
+                        <span>{r.size}</span>
+                      </>
+                    )}
+                    {r.hasEdited && (
+                      <span className="shrink-0 rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-600">
+                        已编辑
+                      </span>
+                    )}
                     {r.hasContent === false && (
                       <span
                         className="shrink-0 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-600"
@@ -4341,19 +5682,21 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
                     )}
                   </div>
                 </div>
-                {/* 下载按钮：与「手边表单」列表保持一致（描边 + 图标 + 文字） */}
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    handleResourceDownload(r)
-                  }}
-                  title={`下载 ${r.fileName || r.name}`}
-                  className="flex shrink-0 items-center gap-1 rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-xs font-medium text-gray-500 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
-                >
-                  <DownloadIcon className="h-3.5 w-3.5" />
-                  下载
-                </button>
-                {r.hasContent === false && canExtractText(r.fileName || r.name) && (
+                {/* 下载按钮：与「手边表单」列表保持一致（描边 + 图标 + 文字）；文本笔记无原文件不提供下载 */}
+                {!isNote && (
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      handleResourceDownload(r)
+                    }}
+                    title={r.hasEdited ? `下载编辑后文件 ${r.fileName || r.name}` : `下载 ${r.fileName || r.name}`}
+                    className="flex shrink-0 items-center gap-1 rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-xs font-medium text-gray-500 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
+                  >
+                    <DownloadIcon className="h-3.5 w-3.5" />
+                    {r.hasEdited ? '下载编辑后文件' : '下载'}
+                  </button>
+                )}
+                {!isNote && r.hasContent === false && canExtractText(r.fileName || r.name) && (
                   <button
                     onClick={(e) => {
                       e.stopPropagation()
@@ -4369,18 +5712,12 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
                 <button
                   onClick={(e) => {
                     e.stopPropagation()
-                    setPreviewResource({
-                      id: r.id,
-                      fileName: r.fileName || r.name,
-                      fileType: r.fileType,
-                      fileUrl: r.fileUrl || '',
-                      name: r.name,
-                    })
+                    openPreview()
                   }}
-                  title="在线预览"
+                  title={isNote ? '查看文本笔记' : '在线预览'}
                   className="shrink-0 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-500 transition hover:border-blue-300 hover:bg-blue-50 hover:text-blue-600"
                 >
-                  预览
+                  {isNote ? '查看' : '预览'}
                 </button>
                 <button
                   onClick={(e) => handleResourceDelete(e, r)}
@@ -4390,7 +5727,8 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
                   删除
                 </button>
               </div>
-            ))
+              )
+            })
           )}
         </div>
       </section>
@@ -5512,7 +6850,11 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
             <p className="mt-3 text-xs leading-relaxed text-gray-600">
               先处理「待自查」，确认原文或检查依据后再勾选。进度会随清单实时更新。
             </p>
-            <button className="mt-3 flex items-center gap-1 text-xs font-medium text-blue-600 transition hover:text-blue-800">
+            <button
+              type="button"
+              onClick={() => onNavigate('help:p0')}
+              className="mt-3 flex items-center gap-1 text-xs font-medium text-blue-600 transition hover:text-blue-800"
+            >
               查看使用指南 <span>→</span>
             </button>
           </div>
@@ -5925,6 +7267,7 @@ function titleFor(view) {
   if (view === 'profile') return ''
   if (view === 'logout') return ''
   if (view === 'p0') return 'P0 必查'
+  if (view === 'help' || view.startsWith('help:')) return '帮助中心'
   if (view === 'templates') return '高频模板'
   if (view === 'pending') return '待补充'
   if (view === 'meta') return '元信息与规范'
@@ -7709,6 +9052,19 @@ function TopbarActions({ onNavigate, user }) {
 
   return (
     <div className="flex shrink-0 items-center gap-1.5">
+      {/* 帮助中心（全站统一帮助入口） */}
+      <button
+        onClick={() => onNavigate('help')}
+        title="帮助中心"
+        className="flex h-9 w-9 items-center justify-center rounded-lg text-gray-500 transition hover:bg-gray-100 hover:text-gray-700"
+      >
+        <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
+          <circle cx="12" cy="12" r="9.5" />
+          <path strokeLinecap="round" strokeLinejoin="round" d="M9.6 9.2a2.5 2.5 0 114.1 1.9c-.8.7-1.7 1.1-1.7 2.4" />
+          <path strokeLinecap="round" d="M12 16.9h.01" />
+        </svg>
+      </button>
+
       {/* 管理中心 */}
       <button
         onClick={() => onNavigate('admin')}
@@ -7992,6 +9348,47 @@ function buildQaSearchText(segments, parts) {
   return blocks.join('\n\n')
 }
 
+// 无附件场景（知识库为空时的回答 + 扩展建议）：只写入提问与扩展建议，不附加任何文件
+// 不写入「知识库中未找到相关信息」这类拒答句，避免把空回答沉淀成知识
+const DEFAULT_EXPANSION_SAVE_SEGMENTS = { latest: true, expansion: true, kbAnswer: false }
+const SAVE_SEGMENT_ITEMS_EXPANSION = [
+  { key: 'latest', label: '用户问题', hint: '触发这次扩展建议的原始问题' },
+  { key: 'expansion', label: '扩展建议正文（非知识库内容 / 通用经验）', hint: 'AI 补充的通用经验，保存后带「非知识库内容」标记' },
+  { key: 'kbAnswer', label: '基于知识库回答（若有）', hint: '这条回答来自知识库检索，勾选后一并写入正文' },
+]
+function buildExpansionSearchText(segments, parts) {
+  const blocks = []
+  if (segments.latest && parts.qa?.question) blocks.push(`【用户提问】\n${parts.qa.question}`)
+  if (segments.kbAnswer && parts.qa?.answer) blocks.push(`【知识库回答】\n${parts.qa.answer}`)
+  if (segments.expansion && parts.qa?.expansion) blocks.push(`【扩展建议/非知识库内容】\n${parts.qa.expansion}`)
+  return blocks.join('\n\n')
+}
+
+// ===== 同会话多轮存入：轮次块构造与追加 =====
+// 首轮沿用现有格式（无轮次头），第 2 轮起带「第 N 轮 · 追问」标记；解析时无标记且已有正文视为第 1 轮
+const EXPANSION_ROUND_RE = /【第\s*(\d+)\s*轮/g
+function countExpansionRounds(text) {
+  const t = String(text || '')
+  let max = 0
+  let m
+  EXPANSION_ROUND_RE.lastIndex = 0
+  while ((m = EXPANSION_ROUND_RE.exec(t))) max = Math.max(max, Number(m[1]) || 0)
+  if (max > 0) return max
+  return t.trim() ? 1 : 0
+}
+function buildExpansionRoundBlock(round, bodyText) {
+  const body = String(bodyText || '').trim()
+  if (!body) return ''
+  if (round <= 1) return body
+  return `【第 ${round} 轮 · 追问】\n${body}`
+}
+function appendTextBlock(oldText, block, maxLen = 0) {
+  const base = String(oldText || '').trim()
+  const extra = String(block || '').trim()
+  const next = base && extra ? `${base}\n\n${extra}` : (base || extra)
+  return maxLen > 0 ? next.slice(0, maxLen) : next
+}
+
 // 把 VLM 精简概览拆成「主题句 + 分析要点」两部分
 function splitImageSummary(summary) {
   const lines = String(summary || '').split(/\n+/).map((s) => s.trim()).filter(Boolean)
@@ -8084,37 +9481,143 @@ function SaveSelect({ value, options, onChange, disabled }) {
   )
 }
 
+// 默认专题：扩展建议/回答默认沉淀到这里，避免只挂在阶段目录、专题页一片空白
+const DEFAULT_TOPIC_TITLE = 'AI 回答'
+// 弹窗里「默认专题」的下拉哨兵值：选中它表示入库时补建/复用默认专题
+const DEFAULT_TOPIC_OPTION = '__default__'
+
+// 存入弹窗内联新建（目录 / 业务分类 / 专题共用）：回车或点「确定」创建，成功后由上层回填选中
+function SaveInlineCreate({ value, onChange, onSubmit, onCancel, disabled, busy, placeholder, maxLength = 20 }) {
+  return (
+    <div className="mt-2 flex items-center gap-2">
+      <input
+        type="text"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') { e.preventDefault(); onSubmit?.() }
+          if (e.key === 'Escape') onCancel?.()
+        }}
+        disabled={disabled || busy}
+        maxLength={maxLength}
+        placeholder={placeholder}
+        autoFocus
+        className="h-8 min-w-0 flex-1 rounded-lg border border-gray-200 bg-white px-2.5 text-xs outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100 disabled:bg-gray-50"
+      />
+      <button
+        type="button"
+        onClick={onCancel}
+        disabled={disabled || busy}
+        className="h-8 shrink-0 rounded-lg border border-gray-200 bg-white px-2.5 text-xs text-gray-600 transition hover:bg-gray-50 disabled:opacity-50"
+      >
+        取消
+      </button>
+      <button
+        type="button"
+        onClick={onSubmit}
+        disabled={disabled || busy || !String(value || '').trim()}
+        className="h-8 shrink-0 rounded-lg bg-blue-600 px-2.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {busy ? '创建中…' : '确定'}
+      </button>
+    </div>
+  )
+}
+
 // 图片「存入知识库」弹窗（工作区只读；保存内容可按片段勾选；支持新建 / 更新 / 另存）
 function ImageSaveModal({
   open, onClose, form, onFormChange, options, optionsLoading, error, errorCancelled, saving, onConfirm, canConfirm,
-  segments, onSegmentToggle, onSegmentQuick, hasLatestQa, hasExpansion = false, workspaceLabel, mode = 'create', sourceType = 'image',
-  setupBusy = false, onQuickSetupAndSave, onCreateNode,
+  segments, onSegmentToggle, onSegmentQuick, hasLatestQa, hasExpansion = false, hasKbAnswer = false, workspaceLabel, mode = 'create', sourceType = 'image',
+  setupBusy = false, onQuickSetupAndSave, onCreateNode, onCreateCategory, onCreateTopic,
+  sessionBinding = null, appendChoice = 'append', onAppendChoiceChange,
 }) {
   // 无工作区 / 无目录时的行内新建目录输入状态（弹窗不关闭，创建完成后自动回填继续入库）
   const [nodeInputOpen, setNodeInputOpen] = useState(false)
   const [nodeName, setNodeName] = useState('')
+  // 已存入过的用户再次存入：弹窗内快捷新增业务场景分类 / 专题目录
+  const [catInputOpen, setCatInputOpen] = useState(false)
+  const [catName, setCatName] = useState('')
+  const [topicInputOpen, setTopicInputOpen] = useState(false)
+  const [topicTitle, setTopicTitle] = useState('')
+  useEffect(() => {
+    if (open) return
+    setNodeInputOpen(false)
+    setNodeName('')
+    setCatInputOpen(false)
+    setCatName('')
+    setTopicInputOpen(false)
+    setTopicTitle('')
+  }, [open])
+  // 切到「追加到同一篇」时收起所有行内新建输入（追加模式不展示新增入口）
+  useEffect(() => {
+    if (!open) return
+    const isAppendNow = sourceType === 'expansion' && mode === 'create' && !!sessionBinding
+      && (!!sessionBinding.article || !!sessionBinding.resource) && appendChoice === 'append'
+    if (!isAppendNow) return
+    setNodeInputOpen(false)
+    setNodeName('')
+    setCatInputOpen(false)
+    setCatName('')
+    setTopicInputOpen(false)
+    setTopicTitle('')
+  }, [open, sourceType, mode, sessionBinding, appendChoice])
   if (!open) return null
+  const submitCatName = async () => {
+    const name = catName.trim()
+    if (!name || setupBusy || saving) return
+    const ok = await onCreateCategory?.(name)
+    if (ok) {
+      setCatInputOpen(false)
+      setCatName('')
+    }
+  }
+  const submitTopicTitle = async () => {
+    const title = topicTitle.trim()
+    if (!title || setupBusy || saving || !form.nodeId) return
+    const ok = await onCreateTopic?.(title)
+    if (ok) {
+      setTopicInputOpen(false)
+      setTopicTitle('')
+    }
+  }
   const isDocSave = sourceType === 'doc'
   const isQaSave = sourceType === 'qa'
+  // 无附件场景：只有提问与扩展建议可勾选，没有「附件原文件」必存项
+  const isExpansionSave = sourceType === 'expansion'
   // 一个工作区都没有 / 有工作区但没有任何阶段目录：两种情况给出不同的空状态与操作入口
   const noWorkspace = (options.workspaceCount ?? options.workspaces?.length ?? 0) === 0
   const noNodes = !optionsLoading && !noWorkspace && options.nodes.length === 0
   const submitNodeName = async () => {
     const name = nodeName.trim()
-    if (!name || setupBusy) return
+    if (!name || setupBusy || saving) return
     const ok = await onCreateNode?.(name)
     if (ok) {
       setNodeInputOpen(false)
       setNodeName('')
     }
   }
-  const segmentItems = isQaSave ? SAVE_SEGMENT_ITEMS_QA : isDocSave ? SAVE_SEGMENT_ITEMS_DOC : SAVE_SEGMENT_ITEMS
+  const segmentItems = isExpansionSave ? SAVE_SEGMENT_ITEMS_EXPANSION : isQaSave ? SAVE_SEGMENT_ITEMS_QA : isDocSave ? SAVE_SEGMENT_ITEMS_DOC : SAVE_SEGMENT_ITEMS
   const MODE_TEXT = {
-    create: { title: '存入知识库', desc: isDocSave || isQaSave ? '确认保存位置后，才会上传附件并写入知识库' : '确认保存位置后，才会上传图片并写入知识库', confirm: '确认存入' },
+    create: {
+      title: '存入知识库',
+      desc: isExpansionSave
+        ? '确认保存位置后，只写入提问与扩展建议正文（不附加原文件）'
+        : isDocSave || isQaSave ? '确认保存位置后，才会上传附件并写入知识库' : '确认保存位置后，才会上传图片并写入知识库',
+      confirm: '确认存入',
+    },
     update: { title: '更新已存入内容', desc: isDocSave || isQaSave ? '只更新这一条资源的正文与信息，不新增记录' : '只更新这一条资源的正文与分析，不新增记录', confirm: '确认更新' },
     copy: { title: '另存为新条目', desc: '复用同一份文件，在知识库中新增一条资源', confirm: '确认另存' },
   }
   const modeText = MODE_TEXT[mode] || MODE_TEXT.create
+  // 同会话已绑定文章/资源：扩展建议默认「追加到同一篇」，用户明确选择才「另存为新条目」
+  const boundTitle = sessionBinding?.article?.title || sessionBinding?.resource?.name || ''
+  const canAppendSession = isExpansionSave && mode === 'create' && !!sessionBinding && (!!sessionBinding.article || !!sessionBinding.resource)
+  const appendMode = canAppendSession && appendChoice === 'append'
+  const effectiveTitle = appendMode ? '追加到同一篇' : modeText.title
+  const effectiveDesc = appendMode
+    ? `本轮提问与扩展建议将追加到「${boundTitle || '当前会话文章'}」正文，不新建文章`
+    : modeText.desc
+  const effectiveConfirm = appendMode ? '确认追加' : modeText.confirm
   return createPortal(
     <div
       data-image-save-modal
@@ -8130,8 +9633,8 @@ function ImageSaveModal({
       >
         <div className="flex shrink-0 items-start justify-between gap-3 px-5 pt-5">
           <div>
-            <h3 id="image-save-title" className="text-base font-semibold text-gray-900">{modeText.title}</h3>
-            <p className="mt-1 text-xs text-gray-400">{modeText.desc}</p>
+            <h3 id="image-save-title" className="text-base font-semibold text-gray-900">{effectiveTitle}</h3>
+            <p className="mt-1 text-xs text-gray-400">{effectiveDesc}</p>
           </div>
           <button
             type="button"
@@ -8172,6 +9675,39 @@ function ImageSaveModal({
 
           {/* 已有工作区：显示完整字段 */}
           {!noWorkspace && (
+          <>
+          {canAppendSession && (
+            <div className="mb-4 rounded-lg border border-blue-200 bg-blue-50/50 px-3.5 py-3">
+              <p className="text-sm font-medium text-gray-700">本会话已存入「{boundTitle || '同一篇文章'}」</p>
+              <p className="mt-1 text-xs leading-5 text-gray-500">同一会话继续提问并存入时，默认把本轮内容追加到同一篇文章，避免列表出现多篇重复内容。</p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onAppendChoiceChange?.('append')}
+                  disabled={saving}
+                  className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                    appendChoice === 'append'
+                      ? 'border-blue-500 bg-blue-600/10 text-blue-600'
+                      : 'border-gray-200 bg-white text-gray-600 hover:border-blue-300 hover:text-blue-600'
+                  }`}
+                >
+                  追加到同一篇（默认）
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onAppendChoiceChange?.('new')}
+                  disabled={saving}
+                  className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                    appendChoice === 'new'
+                      ? 'border-blue-500 bg-blue-600/10 text-blue-600'
+                      : 'border-gray-200 bg-white text-gray-600 hover:border-blue-300 hover:text-blue-600'
+                  }`}
+                >
+                  另存为新条目
+                </button>
+              </div>
+            </div>
+          )}
           <div className="grid grid-cols-1 gap-x-4 gap-y-[26px] md:grid-cols-2">
             <div>
               <label className="flex h-4 items-center text-xs font-medium text-gray-600">知识库 / 工作区</label>
@@ -8182,7 +9718,19 @@ function ImageSaveModal({
             </div>
 
             <div>
-              <label className="flex h-4 items-center text-xs font-medium text-gray-600">阶段目录 <span className="text-red-500">*</span></label>
+              <div className="flex h-4 items-center justify-between gap-2">
+                <label className="flex h-4 items-center text-xs font-medium text-gray-600">阶段目录 <span className="text-red-500">*</span></label>
+                {!noWorkspace && !noNodes && !appendMode && (
+                  <button
+                    type="button"
+                    onClick={() => { setCatInputOpen(false); setTopicInputOpen(false); setNodeInputOpen((v) => !v) }}
+                    disabled={saving || setupBusy || optionsLoading}
+                    className="text-[11px] font-medium leading-none text-blue-600 transition hover:text-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    + 新增目录
+                  </button>
+                )}
+              </div>
               <div className="mt-2">
                 {noWorkspace ? (
                   <div className="flex h-10 items-center rounded-lg border border-dashed border-gray-300 bg-white px-3 text-sm text-gray-400">默认目录</div>
@@ -8204,8 +9752,19 @@ function ImageSaveModal({
                   />
                 )}
               </div>
+              {!noNodes && !appendMode && nodeInputOpen && (
+                <SaveInlineCreate
+                  value={nodeName}
+                  onChange={setNodeName}
+                  onSubmit={submitNodeName}
+                  onCancel={() => { setNodeInputOpen(false); setNodeName('') }}
+                  disabled={saving}
+                  busy={setupBusy}
+                  placeholder="请输入目录名称（如：需求分析）"
+                />
+              )}
               {/* 空状态：有工作区但没有目录 → 行内新建目录 / 使用默认目录（确认时也会自动补齐） */}
-              {noNodes && (
+              {noNodes && !appendMode && (
                 <div className="mt-2 rounded-lg border border-dashed border-gray-200 bg-gray-50 px-3 py-3">
                   <p className="text-xs leading-5 text-gray-500">当前知识库还没有目录，可先新建；直接点「确认」会自动创建「默认目录」</p>
                   {nodeInputOpen ? (
@@ -8266,7 +9825,19 @@ function ImageSaveModal({
             </div>
 
             <div>
-              <label className="flex h-4 items-center text-xs font-medium text-gray-600">业务场景分类</label>
+              <div className="flex h-4 items-center justify-between gap-2">
+                <label className="flex h-4 items-center text-xs font-medium text-gray-600">业务场景分类</label>
+                {!noWorkspace && !appendMode && (
+                  <button
+                    type="button"
+                    onClick={() => { setNodeInputOpen(false); setTopicInputOpen(false); setCatInputOpen((v) => !v) }}
+                    disabled={saving || setupBusy || optionsLoading}
+                    className="text-[11px] font-medium leading-none text-blue-600 transition hover:text-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    + 新增分类
+                  </button>
+                )}
+              </div>
               <div className="mt-2">
                 {noWorkspace ? (
                   <div className="flex h-10 items-center rounded-lg border border-dashed border-gray-300 bg-white px-3 text-sm text-gray-400">其他分类</div>
@@ -8288,24 +9859,48 @@ function ImageSaveModal({
                   />
                 )}
               </div>
+              {!noWorkspace && !appendMode && catInputOpen && (
+                <SaveInlineCreate
+                  value={catName}
+                  onChange={setCatName}
+                  onSubmit={submitCatName}
+                  onCancel={() => { setCatInputOpen(false); setCatName('') }}
+                  disabled={saving}
+                  busy={setupBusy}
+                  placeholder="请输入分类名称（如：竞品分析）"
+                />
+              )}
             </div>
 
             {/* 所属专题目录（可选）：说明文案收进备注图标，hover 时显示，避免撑高弹窗 */}
             <div>
-              <label className="flex h-4 items-center gap-1 text-xs font-medium text-gray-600">
-                所属专题目录 <span className="font-normal text-gray-400">（可选）</span>
-                <span className="group relative inline-flex items-center">
-                  <InfoIcon className="h-3.5 w-3.5 cursor-help text-gray-400 transition group-hover:text-gray-600" />
-                  <span
-                    role="tooltip"
-                    className="pointer-events-none invisible absolute right-0 top-full z-10 mt-1.5 w-64 whitespace-normal break-words rounded-lg bg-gray-800 px-2.5 py-1.5 text-[11px] font-normal leading-5 text-white opacity-0 shadow-lg transition group-hover:visible group-hover:opacity-100"
-                  >
-                    {options.topics.length === 0
-                      ? '该阶段目录下暂无专题，可先在知识库中创建专题'
-                      : '选中后会把勾选的分析文字写成该专题下的一篇笔记，图片作为附件'}
+              <div className="flex h-4 items-center justify-between gap-2">
+                <label className="flex h-4 min-w-0 items-center gap-1 text-xs font-medium text-gray-600">
+                  所属专题目录 <span className="shrink-0 font-normal text-gray-400">（可选）</span>
+                  <span className="group relative inline-flex items-center">
+                    <InfoIcon className="h-3.5 w-3.5 cursor-help text-gray-400 transition group-hover:text-gray-600" />
+                    <span
+                      role="tooltip"
+                      className="pointer-events-none invisible absolute right-0 top-full z-10 mt-1.5 w-64 whitespace-normal break-words rounded-lg bg-gray-800 px-2.5 py-1.5 text-[11px] font-normal leading-5 text-white opacity-0 shadow-lg transition group-hover:visible group-hover:opacity-100"
+                    >
+                      {options.topics.length === 0 && !isExpansionSave
+                        ? '该阶段目录下暂无专题，可直接点「+ 新增专题」创建'
+                        : '选中后会把勾选的分析文字写成该专题下的一篇笔记，图片作为附件'}
+                    </span>
                   </span>
-                </span>
-              </label>
+                </label>
+                {!noWorkspace && !appendMode && (
+                  <button
+                    type="button"
+                    onClick={() => { setNodeInputOpen(false); setCatInputOpen(false); setTopicInputOpen((v) => !v) }}
+                    disabled={saving || setupBusy || optionsLoading || !form.nodeId}
+                    title={!form.nodeId ? '请先选择阶段目录' : undefined}
+                    className="shrink-0 text-[11px] font-medium leading-none text-blue-600 transition hover:text-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    + 新增专题
+                  </button>
+                )}
+              </div>
               <div className="mt-2">
                 {noWorkspace ? (
                   <div className="flex h-10 items-center rounded-lg border border-dashed border-gray-300 bg-white px-3 text-sm text-gray-400">不归入专题（仅存为手边表单）</div>
@@ -8313,16 +9908,31 @@ function ImageSaveModal({
                   <SaveSelect
                     value={form.topicId || ''}
                     onChange={(v) => onFormChange({ topicId: v })}
-                    disabled={saving || optionsLoading || !form.nodeId || options.topics.length === 0}
+                    disabled={saving || optionsLoading || !form.nodeId || (options.topics.length === 0 && !isExpansionSave)}
                     options={[
+                      // 扩展建议默认沉淀到默认专题（不存在时入库阶段自动补建）
+                      ...(isExpansionSave ? [{ value: DEFAULT_TOPIC_OPTION, label: '默认专题（AI 回答）' }] : []),
                       { value: '', label: '不归入专题（仅存为手边表单）' },
                       ...options.topics.map((t) => ({ value: t.id, label: t.title })),
                     ]}
                   />
                 )}
               </div>
+              {!noWorkspace && !appendMode && topicInputOpen && (
+                <SaveInlineCreate
+                  value={topicTitle}
+                  onChange={setTopicTitle}
+                  onSubmit={submitTopicTitle}
+                  onCancel={() => { setTopicInputOpen(false); setTopicTitle('') }}
+                  disabled={saving}
+                  busy={setupBusy}
+                  placeholder="请输入专题名称（如：需求分析方法）"
+                  maxLength={30}
+                />
+              )}
             </div>
           </div>
+          </>
           )}
 
         {!noWorkspace && (
@@ -8368,6 +9978,7 @@ function ImageSaveModal({
             {segmentItems.map((item) => {
               if (item.key === 'latest' && !hasLatestQa) return null
               if (item.key === 'expansion' && !hasExpansion) return null
+              if (item.key === 'kbAnswer' && !hasKbAnswer) return null
               const checked = item.key === 'image' ? true : !!segments[item.key]
               return (
                 <label
@@ -8393,9 +10004,13 @@ function ImageSaveModal({
             ? (!segments.summary && !segments.full && !(segments.latest && hasLatestQa) && !(segments.expansion && hasExpansion) && (
                 <p className="mt-1.5 text-[11px] text-red-500">至少保留一个文本片段，否则该附件无法被检索。</p>
               ))
-            : (!segments.overview && !segments.analysis && !(segments.latest && hasLatestQa) && !(segments.expansion && hasExpansion) && !segments.full && (
-                <p className="mt-1.5 text-[11px] text-red-500">至少保留一个文本片段，否则该图片无法被检索。</p>
-              ))}
+            : isExpansionSave
+              ? (!(segments.latest && hasLatestQa) && !(segments.expansion && hasExpansion) && !(segments.kbAnswer && hasKbAnswer) && (
+                  <p className="mt-1.5 text-[11px] text-red-500">至少保留一个文本片段，否则该条目无法被检索。</p>
+                ))
+              : (!segments.overview && !segments.analysis && !(segments.latest && hasLatestQa) && !(segments.expansion && hasExpansion) && !segments.full && (
+                  <p className="mt-1.5 text-[11px] text-red-500">至少保留一个文本片段，否则该图片无法被检索。</p>
+                ))}
         </div>
 
         {!!error && (
@@ -8430,13 +10045,151 @@ function ImageSaveModal({
             disabled={!canConfirm}
             className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {saving ? '保存中…' : modeText.confirm}
+            {saving ? '保存中…' : effectiveConfirm}
           </button>
           )}
         </div>
       </div>
     </div>,
     document.body
+  )
+}
+
+// 存入前查重命中：提示已有相似内容，让用户选择「替换 / 另存为新条目 / 取消」
+function DuplicateSaveDialog({ open, existingName, diff, busy, onReplace, onSaveNew, onCancel }) {
+  if (!open) return null
+  const beforeLen = diff?.beforeLen || 0
+  const afterLen = diff?.afterLen || 0
+  return createPortal(
+    <div
+      data-dup-save-modal
+      className="fixed inset-0 z-[140] flex items-center justify-center bg-black/40 p-4"
+      onClick={() => { if (!busy) onCancel() }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="dup-save-title"
+        className="w-full max-w-md overflow-hidden rounded-xl bg-white shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-5 pt-5">
+          <h3 id="dup-save-title" className="text-base font-semibold text-gray-900">知识库中已有相似内容</h3>
+          <p className="mt-2 text-sm leading-6 text-gray-600">
+            知识库中已有相似内容「
+            <span className="font-medium text-gray-900">{existingName || '未命名条目'}</span>
+            」，是否用本次内容替换？
+          </p>
+        </div>
+        <div className="mt-3 px-5">
+          <div className="rounded-lg border border-gray-100 bg-gray-50 px-3 py-2.5">
+            <p className="text-xs font-medium text-gray-600">差异说明</p>
+            <p className="mt-1 text-xs leading-5 text-gray-500">
+              原有正文 {beforeLen} 字 → 本次 {afterLen} 字
+              {diff?.preview ? `；原正文开头：${diff.preview}…` : ''}
+            </p>
+            <p className="mt-1 text-[11px] leading-5 text-gray-400">
+              替换会保留原条目的目录、分类、专题与 P0 状态，只更新正文与检索文本。
+            </p>
+          </div>
+        </div>
+        <div className="mt-4 flex flex-col-reverse gap-2 px-5 pb-5 sm:flex-row sm:justify-end">
+          <button
+            type="button"
+            onClick={onCancel}
+            disabled={busy}
+            className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            onClick={onSaveNew}
+            disabled={busy}
+            className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 transition hover:border-blue-300 hover:text-blue-600 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            另存为新条目
+          </button>
+          <button
+            type="button"
+            onClick={onReplace}
+            disabled={busy}
+            className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {busy ? '处理中…' : '替换原内容（推荐）'}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body
+  )
+}
+
+// 替换撤销：只保留最近一次替换的旧版本快照，10 分钟内可撤销（localStorage 兜底刷新后仍可恢复）
+const UNDO_REPLACE_TTL_MS = 10 * 60 * 1000
+const replaceUndoKey = (userId) => `kb_ai_replace_undo_${userId || 'guest'}`
+function readReplaceUndo(userId) {
+  try {
+    const raw = localStorage.getItem(replaceUndoKey(userId))
+    if (!raw) return null
+    const snap = JSON.parse(raw)
+    if (!snap || !snap.resourceId || !snap.ts) return null
+    if (Date.now() - snap.ts > UNDO_REPLACE_TTL_MS) {
+      localStorage.removeItem(replaceUndoKey(userId))
+      return null
+    }
+    return snap
+  } catch {
+    return null
+  }
+}
+function writeReplaceUndo(userId, snap) {
+  try { localStorage.setItem(replaceUndoKey(userId), JSON.stringify(snap)) } catch {}
+}
+function clearReplaceUndo(userId) {
+  try { localStorage.removeItem(replaceUndoKey(userId)) } catch {}
+}
+
+// 替换成功后的撤销卡片：展示「已用本次内容替换」，提供一次性撤销入口
+function SaveUndoCard({ name, expired, busy, onUndo, onDismiss }) {
+  return (
+    <div className="flex justify-start">
+      <div className="w-full max-w-[92%] rounded-2xl rounded-bl-sm border border-emerald-100 bg-emerald-50/60 px-3.5 py-3 shadow-sm">
+        <div className="flex items-center gap-1.5">
+          <XiaozhiSpark />
+          <span className="text-xs font-medium text-blue-600">小知</span>
+        </div>
+        <p className="mt-1.5 flex items-start gap-1.5 text-sm leading-relaxed text-gray-700">
+          <span className="kb-check-pop mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-emerald-50 text-emerald-600">
+            <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={3} strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          </span>
+          <span>已用本次内容替换「{name || '原条目'}」</span>
+        </p>
+        <p className="mt-1 text-[11px] text-gray-400">
+          {expired ? '撤销已过期（超过 10 分钟），旧版本不再保留。' : '10 分钟内可撤销，恢复替换前的正文与检索文本；连续替换只回退最近一次。'}
+        </p>
+        <div className="mt-2 flex items-center gap-2 border-t border-emerald-100 pt-2">
+          <button
+            type="button"
+            onClick={onUndo}
+            disabled={expired || busy}
+            className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {busy ? '撤销中…' : '撤销替换'}
+          </button>
+          <button
+            type="button"
+            onClick={onDismiss}
+            disabled={busy}
+            className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-600 transition hover:border-blue-300 hover:text-blue-600 disabled:opacity-50"
+          >
+            知道了
+          </button>
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -8486,7 +10239,7 @@ function SaveGuideCard({ label, onGoRename, onGoCreate, onContinue }) {
   )
 }
 
-function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, workspacesLoaded, aiReset }) {
+function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, onRefreshContent, workspacesLoaded, aiReset }) {
   const { currentPlatform, currentWorkspace, workspaces, createWorkspace } = usePlatform()
   const [open, setOpen] = useState(false)
   // 「显示 AI 知识助手」偏好：从本地 userPreferences 读取，控制右下角悬浮入口显隐。
@@ -8528,7 +10281,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     if (!open) return
     const onPointerDown = (e) => {
       // 预览与图片入库弹窗（portal 到 body）内的点击不算「点击其他功能」
-      if (e.target?.closest?.('[data-file-preview], [data-image-save-modal]')) return
+      if (e.target?.closest?.('[data-file-preview], [data-image-save-modal], [data-dup-save-modal]')) return
       if (panelRef.current && !panelRef.current.contains(e.target)) setOpen(false)
     }
     document.addEventListener('pointerdown', onPointerDown, true)
@@ -8550,12 +10303,16 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
   // 请求在途锁：ref 用于同一 tick 内同步防重复提交（状态读取有延迟），aiSending 仅驱动按钮/输入禁用
   const aiInFlightRef = useRef(false)
   const [aiSending, setAiSending] = useState(false)
+  // 当前流式回答的唯一消息 id：token 原地更新这条消息，超时/失败也按 id 收敛为一条
+  const streamRef = useRef(null)
   // 长回答折叠：按「Tab:index」记录哪些已展开（默认折叠，>6 段才显示「展开全文」按钮）
   const [expandedAnswers, setExpandedAnswers] = useState({})
   // 目录列表折叠：按「Tab:index」记录哪些已展开（默认折叠，>8 条才显示「查看全部」按钮）
   const [expandedDirLists, setExpandedDirLists] = useState({})
   // 扩展回答：按「Tab:index」记录哪些回答正在生成【扩展建议】（默认不生成，需用户点击）
   const [expandingAnswers, setExpandingAnswers] = useState({})
+  // 扩展回答的同步锁：state 更新有延迟，同一 tick 内的重复点击靠它挡住
+  const expandingRef = useRef({})
   // 图片消息：完整识别内容展开状态（按消息 id 记录，默认收起，只展示精简概览）
   const [expandedImageFull, setExpandedImageFull] = useState({})
   // 知识问答 Tab：待发送的附件（解析中 / 已解析 / 未解析正文，支持文档与图片）
@@ -8571,6 +10328,14 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
   // 当前对话对应的历史条目：ts + tab，用于把完整消息快照同步进 localStorage
   const activeHistoryTsRef = useRef(0)
   const activeHistoryTabRef = useRef('qa')
+  // 当前 AI 会话 ID：同一会话多次存入汇总到同一篇文章；新建对话 / 切换工作空间时更换
+  const conversationIdRef = useRef('')
+  const ensureConversationId = () => {
+    if (!conversationIdRef.current) {
+      conversationIdRef.current = `conv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+    }
+    return conversationIdRef.current
+  }
   // 当前图片会话的压缩缩略图（原图 base64 太大，只持久化缩略图）
   const sessionThumbRef = useRef('')
   // recordHistory 后触发一次快照同步（消息 state 更新不会自动触发该 effect）
@@ -8597,12 +10362,34 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
   const [imageSaveError, setImageSaveError] = useState('')
   // 取消（AbortError）与真实失败分开展示：取消用中性提示，不渲染成系统错误
   const [imageSaveCancelled, setImageSaveCancelled] = useState(false)
+  // 同会话绑定：当前会话首次存入后绑定的文章/资源，后续扩展建议默认追加到同一篇
+  const [sessionBinding, setSessionBinding] = useState(null)
+  const sessionBindingRef = useRef(null)
+  const bindingPromiseRef = useRef(null)
+  const bindingReqRef = useRef(0)
+  // 扩展建议入库方式：append 追加到同一篇（默认）/ new 另存为新条目
+  const [appendChoice, setAppendChoice] = useState('append')
   const [imageSaving, setImageSaving] = useState(false)
   const imageSavingRef = useRef(false)
   // 失败后重新打开弹窗时，保留失败原因：重新拉取目录/分类的 effect 不再清空错误文案
   const restoreSaveErrorRef = useRef(false)
   // 入库前置准备（创建默认知识库 / 新建目录）进行中：防止重复点击
   const [saveSetupBusy, setSaveSetupBusy] = useState(false)
+  // 入库查重：命中同名称 / 相似提问的已有条目时，先确认「替换 / 另存 / 取消」
+  const [dupTarget, setDupTarget] = useState(null)
+  const [dupDiff, setDupDiff] = useState(null)
+  // 用户对查重弹窗的选择：'replace' 替换原条目 / 'copy' 另存为新条目
+  const dupActionRef = useRef('')
+  // 查重请求在途锁：state 有延迟，挡住同一 tick 内的重复确认
+  const dupCheckingRef = useRef(false)
+  // 替换撤销：最近一次替换的旧版本快照（含旧正文），10 分钟内可撤销
+  const [undoReplace, setUndoReplace] = useState(() => readReplaceUndo(userId))
+  const [undoBusy, setUndoBusy] = useState(false)
+  const undoBusyRef = useRef(false)
+  // 账号切换时按账号隔离读取撤销快照
+  useEffect(() => {
+    setUndoReplace(readReplaceUndo(userId))
+  }, [userId])
   // 一键创建并存入：默认结构回填后置 true，由 effect 在表单就绪后触发一次真正入库
   const quickSavePendingRef = useRef(false)
   // 默认结构创建中（同步锁，防同一 tick 内重复点击造成重复建库/建目录）
@@ -8920,32 +10707,35 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
       ? `【用户上传的附件《${ctx.fileName || '未命名文档'}》内容节选】\n${attachmentText}\n\n【用户问题】${text}`
       : text
 
-    // 记录首字到达前的 messages 长度，便于精确替换「最后一条 AI 消息」
-    let aiMsgIndex = -1 // -1 表示尚未上屏
+    // 每条 RAG 回答都有稳定且唯一的 id：整个请求内只这一条助手消息，token 全部原地更新
+    const aiMsgId = `ai-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    // 流式状态登记到 ref：15s 兜底超时时按同一个 id 收敛为一条错误消息
+    const streamToken = { id: aiMsgId, tab: targetTab, cancelled: false }
+    streamRef.current = streamToken
     let streamedText = ''
+    // 是否已经在界面上占位（首字 / 超时兜底）：决定 catch 里是覆盖还是交给上层追加
+    let streamingStarted = false
 
-    const patchLastAiMessage = (patch) => {
+    // 幂等 upsert：按 id 原地更新，不存在才追加；不再按数组下标定位（下标在 setState 队列里不可靠）
+    const upsertAiMessage = (patch) => {
       applyMessages((prev) => {
-        if (aiMsgIndex < 0 || aiMsgIndex >= prev.length) return prev
+        const idx = prev.findIndex((m) => m.id === aiMsgId)
+        if (idx < 0) return [...prev, { role: 'ai', id: aiMsgId, ragAnswer: true, ...patch }]
         const next = prev.slice()
-        next[aiMsgIndex] = { ...next[aiMsgIndex], ...patch }
+        next[idx] = { ...next[idx], ...patch }
         return next
       })
     }
 
     const t0 = Date.now()
     const timer = setTimeout(() => {
-      if (aiMsgIndex < 0) {
-        // 首字未到即超时：先上屏兜底，并记录该消息下标；
-        // 之后若首字 / done 才到达，一律就地覆盖这一条，保证一次响应只有一条助手消息
-        applyMessages((prev) => {
-          aiMsgIndex = prev.length
-          return [...prev, { role: 'ai', content: '抱歉，小知思考超时了，你可以换个关键词再试一次。', ragAnswer: true }]
-        })
-        setIsAnalyzing(false)
-        setRobotState('answered')
-        scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
-      }
+      // 首字未到即超时：按同一个 id 上屏兜底；之后若 done 才到达，仍原地覆盖这一条
+      if (streamingStarted) return
+      streamingStarted = true
+      upsertAiMessage({ content: '抱歉，小知思考超时了，你可以换个关键词再试一次。' })
+      setIsAnalyzing(false)
+      setRobotState('answered')
+      scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
     }, RAG_CLIENT_TIMEOUT_MS)
 
     try {
@@ -8989,50 +10779,47 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
           try { evt = JSON.parse(payload) } catch { continue }
 
           if (evt?.type === 'token' && evt.text) {
-            // 首字到达：上屏空 AI 消息并切 answered
-            if (aiMsgIndex < 0) {
-              applyMessages((prev) => {
-                aiMsgIndex = prev.length
-                return [...prev, { role: 'ai', content: '', ragAnswer: true }]
-              })
+            // 已被上层判定超时/失败：丢弃后续 token，避免在错误消息之外再冒出碎片
+            if (streamToken.cancelled) continue
+            // 首字到达：只登记一次状态切换，消息由 upsert 按 id 原地更新
+            if (!streamingStarted) {
+              streamingStarted = true
               setIsAnalyzing(false)
               setRobotState('answered')
               console.log('[AI RAG] 首字到达，耗时ms:', Date.now() - t0)
             }
             streamedText += evt.text
-            patchLastAiMessage({ content: streamedText })
+            upsertAiMessage({ content: streamedText })
           } else if (evt?.type === 'done') {
             // done：用最终 content 覆盖（后端可能强制拒答），并挂来源卡片
             clearTimeout(timer)
+            settled = true
+            if (streamToken.cancelled) continue
             const finalContent = evt.content || streamedText
             // 未找到时只显示该提示 + 命中的来源卡片，不追加其他回答
             const finalResults = attachTemporaryImagePreview(evt.sources || [])
-            if (aiMsgIndex < 0) {
-              // 无 token（如直接拒答）：直接上屏
-              applyMessages((prev) => [...prev, { role: 'ai', content: finalContent, results: finalResults, ragAnswer: true }])
+            // 无 token（如直接拒答）也走同一 id：一次响应始终只有一条助手消息
+            upsertAiMessage({ content: finalContent, results: finalResults, ragAnswer: true })
+            if (!streamingStarted) {
+              streamingStarted = true
               setIsAnalyzing(false)
               setRobotState('answered')
-            } else {
-              patchLastAiMessage({ content: finalContent, results: finalResults, ragAnswer: true })
             }
             console.log('[AI RAG] done，总耗时ms:', Date.now() - t0, { 片段数: finalResults.length, refused: evt.refused })
             scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
-            settled = true
           } else if (evt?.type === 'fallback') {
             // 拒答/超时/后端错误：直接展示兜底文案
             clearTimeout(timer)
+            settled = true
+            if (streamToken.cancelled) continue
             const fbContent = evt.content || '知识库中未找到相关信息。'
             const fbResults = attachTemporaryImagePreview(evt.sources || [])
-            if (aiMsgIndex < 0) {
-              applyMessages((prev) => [...prev, { role: 'ai', content: fbContent, results: fbResults, ragAnswer: true }])
-            } else {
-              patchLastAiMessage({ content: fbContent, results: fbResults, ragAnswer: true })
-            }
+            upsertAiMessage({ content: fbContent, results: fbResults, ragAnswer: true })
+            if (!streamingStarted) streamingStarted = true
             setIsAnalyzing(false)
             setRobotState('answered')
             scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
             console.log('[AI RAG] fallback:', fbContent, '总耗时ms:', Date.now() - t0)
-            settled = true
           }
         }
       }
@@ -9040,6 +10827,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
       return { __streamed: true, results: [] }
     } catch (e) {
       clearTimeout(timer)
+      // 上层（15s 兜底）已判定超时并按同一 id 写入错误消息：这里不再重复写
+      if (streamToken.cancelled) return { __streamed: true, results: [] }
       console.warn('[AI RAG] SSE 调用失败，降级为纯检索卡片:', e?.message || e)
       // 降级：退回原有关键词检索卡片（后端不可用时不白屏）
       const results = await searchKnowledgeBase(text, currentPlatform, currentWorkspace?.id)
@@ -9052,9 +10841,9 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
         else content = `为你找到 ${results.length} 条相关内容：`
       }
       const finalResults = results || []
-      // 已经流式上屏过回答：就地覆盖，避免再追加一条助手消息
-      if (aiMsgIndex >= 0) {
-        patchLastAiMessage({ content, results: finalResults, ragAnswer: true })
+      // 已经流式上屏（或已用同一 id 上屏超时兜底）：原地覆盖这一条，避免再追加一条助手消息
+      if (streamingStarted) {
+        upsertAiMessage({ content, results: finalResults, ragAnswer: true })
         setIsAnalyzing(false)
         setRobotState('answered')
         scheduleAnsweredIdleFallback(answeredDurationRef.current + 1000)
@@ -9069,7 +10858,10 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
   const handleExpandAnswer = async (index, msg, targetTab = activeTab) => {
     const key = `${targetTab}:${index}`
     if (!msg || msg.expansion) return
-    if (expandingAnswers[key] || isAnalyzing || aiInFlightRef.current) return
+    // 只用本功能自己的同步锁：RAG 主请求的 aiInFlightRef 会比 isAnalyzing 晚释放，
+    // 旧逻辑在这里静默 return，导致第一次点击看起来没反应（要点第二次才生效）
+    if (expandingRef.current[key] || expandingAnswers[key]) return
+    expandingRef.current[key] = true
     const list = targetTab === 'qa' ? qaMessages : imageMessages
     const applyMessages = targetTab === 'qa' ? setQaMessages : setImageMessages
     // 该条回答对应的用户提问：向前找到最近一条用户消息
@@ -9120,6 +10912,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
       console.warn('[AI扩展] 生成失败:', e?.message || e)
       notify?.('扩展建议生成失败，请稍后重试')
     } finally {
+      delete expandingRef.current[key]
       setExpandingAnswers((prev) => {
         const next = { ...prev }
         delete next[key]
@@ -9134,6 +10927,11 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     // 断开与历史条目的同步，避免把空会话写回已保存的记录
     activeHistoryTsRef.current = 0
     sessionThumbRef.current = ''
+    conversationIdRef.current = ''
+    sessionBindingRef.current = null
+    bindingPromiseRef.current = null
+    setSessionBinding(null)
+    setAppendChoice('append')
     if (activeTab === 'image') {
       setImageMessages([])
       setImageInput('')
@@ -9164,6 +10962,10 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     activeHistoryTsRef.current = 0
     activeHistoryTabRef.current = 'qa'
     sessionThumbRef.current = ''
+    conversationIdRef.current = ''
+    sessionBindingRef.current = null
+    bindingPromiseRef.current = null
+    setSessionBinding(null)
   }, [historyKey])
 
   // 确认已无任何工作区时：清空历史询问残留（这些历史都属于已删除的工作区），
@@ -9175,6 +10977,10 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     activeHistoryTsRef.current = 0
     activeHistoryTabRef.current = 'qa'
     sessionThumbRef.current = ''
+    conversationIdRef.current = ''
+    sessionBindingRef.current = null
+    bindingPromiseRef.current = null
+    setSessionBinding(null)
     try {
       Object.keys(localStorage)
         .filter((k) => k.startsWith('kb_ai_history_'))
@@ -9207,6 +11013,11 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     sessionThumbRef.current = ''
     activeHistoryTsRef.current = 0
     activeHistoryTabRef.current = 'qa'
+    conversationIdRef.current = ''
+    sessionBindingRef.current = null
+    bindingPromiseRef.current = null
+    setSessionBinding(null)
+    setAppendChoice('append')
     setImageSaveTargetId('')
     saveTargetMsgRef.current = null
     setSaveModalOpen(false)
@@ -9245,6 +11056,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
         qaInput,
         imageInput,
         imageContext,
+        conversationId: conversationIdRef.current,
       })
     }
     prevSessionWsIdRef.current = nextId
@@ -9256,6 +11068,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
       setQaInput(cached.qaInput || '')
       setImageInput(cached.imageInput || '')
       setImageContext(cached.imageContext || null)
+      conversationIdRef.current = cached.conversationId || ''
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentWorkspace?.id])
@@ -9266,6 +11079,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     const normalized = String(text || '').trim()
     if (!normalized) return 0
     const ts = Date.now()
+    const conversationId = ensureConversationId()
     setHistory((prev) => {
       const next = [
         {
@@ -9276,6 +11090,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
           ts,
           title: extra.title || normalized,
           messages: [],
+          conversationId,
           ...extra,
         },
         ...prev.filter((h) => !(h.text === normalized && (h.tab || 'qa') === tab)),
@@ -9292,6 +11107,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
   useEffect(() => {
     const ts = activeHistoryTsRef.current
     if (!ts || activeHistoryTabRef.current !== activeTab) return
+    // 请求 / 流式在途时不落历史快照：只保存最终完整回答，不保存中间 token 片段
+    if (aiSending || isAnalyzing) return
     const msgs = activeTab === 'qa' ? qaMessages : imageMessages
     if (!msgs.length) return
     // 流式回答会高频更新消息，防抖后再落库，避免频繁写 localStorage
@@ -9326,7 +11143,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
       })
     }, 600)
     return () => clearTimeout(timer)
-  }, [qaMessages, imageMessages, imageContext, activeTab, historyKey, historySyncTick])
+  }, [qaMessages, imageMessages, imageContext, activeTab, historyKey, historySyncTick, aiSending, isAnalyzing])
 
   // 删除单条历史询问
   const removeHistory = (ts) => {
@@ -9359,6 +11176,11 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     setActiveTab(itemTab)
     activeHistoryTsRef.current = item.ts
     activeHistoryTabRef.current = itemTab
+    // 恢复该历史条目所属的 AI 会话 ID：后续存入继续汇总到同会话绑定的文章
+    conversationIdRef.current = String(item.conversationId || '')
+    sessionBindingRef.current = null
+    bindingPromiseRef.current = null
+    setSessionBinding(null)
 
     if (Array.isArray(item.messages) && item.messages.length) {
       if (itemTab === 'qa') {
@@ -9423,6 +11245,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     if (aiInFlightRef.current) return
     aiInFlightRef.current = true
     setAiSending(true)
+    // 清掉上一轮的流式登记：避免本轮异常时误覆盖上一条回答
+    streamRef.current = null
     const applyMessages = targetTab === 'qa' ? setQaMessages : setImageMessages
     startAnalyzing()
     console.log('[AI状态] → thinking')
@@ -9453,22 +11277,36 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
       .catch((err) => {
         // 查询异常或超时：给出兜底提示并恢复输入（回 idle，解除输入框/快捷按钮禁用）
         console.warn('[AI状态] 查询异常/超时 → idle', err?.message || err)
-        // 已经流式上屏过回答时不再追加新消息，只就地覆盖最后一条助手回答
-        applyMessages((prev) => {
-          const last = prev[prev.length - 1]
-          const content = '抱歉，检索暂时不可用或超时，请稍后再试。'
-          if (last && last.role === 'ai' && !last.kind) {
+        const content = '抱歉，检索暂时不可用或超时，请稍后再试。'
+        const streaming = streamRef.current
+        if (streaming?.id) {
+          // 已开始流式：标记取消（后续 token/done 不再写入），并按同一 id 收敛为一条错误消息
+          streaming.cancelled = true
+          applyMessages((prev) => {
+            const idx = prev.findIndex((m) => m.id === streaming.id)
+            if (idx < 0) return [...prev, { role: 'ai', id: streaming.id, content, ragAnswer: true }]
             const next = prev.slice()
-            next[next.length - 1] = { ...last, content, results: [] }
+            next[idx] = { ...prev[idx], content, results: [], ragAnswer: true }
             return next
-          }
-          return [...prev, { role: 'ai', content }]
-        })
+          })
+        } else {
+          // 未进入流式（纯检索类回答）：覆盖最后一条助手消息，避免追加第二条
+          applyMessages((prev) => {
+            const last = prev[prev.length - 1]
+            if (last && last.role === 'ai' && !last.kind) {
+              const next = prev.slice()
+              next[next.length - 1] = { ...last, content, results: [] }
+              return next
+            }
+            return [...prev, { role: 'ai', content }]
+          })
+        }
         settleAnalyzing()
       })
       .finally(() => {
         aiInFlightRef.current = false
         setAiSending(false)
+        streamRef.current = null
       })
   }
 
@@ -9825,6 +11663,29 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     return answer ? { question, answer, expansion } : null
   }
 
+  // 无附件场景：扩展建议挂在 RAG 回答本身，原始提问在该条消息之前（与 collectLatestQa 方向相反）
+  // target 既接受消息 id，也接受消息对象：老会话 / 刚上屏的消息可能没有 id，用对象引用兜底
+  const collectExpansionQa = (target, tab = 'qa') => {
+    const list = messagesOfTab(tab)
+    const isObj = !!target && typeof target === 'object'
+    const idx = isObj
+      ? (target.id ? list.findIndex((m) => m.id === target.id) : list.indexOf(target))
+      : list.findIndex((m) => m.id === target)
+    const msgObj = idx >= 0 ? list[idx] : (isObj ? target : null)
+    const expansion = String(msgObj?.expansion || '').trim()
+    if (!expansion) return null
+    let question = ''
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      const m = list[i]
+      if (m.role === 'user' && String(m.content || '').trim()) {
+        question = String(m.content).trim()
+        break
+      }
+      if (m.role === 'ai' && !m.kind) break
+    }
+    return { question, answer: String(msgObj?.content || '').trim(), expansion }
+  }
+
   // 知识问答附件之后的第一条助手回答，作为「问答摘要」（没有回答时回退到附件正文前 300 字）
   const collectQaSummary = (msgId) => {
     const startIdx = qaMessages.findIndex((m) => m.id === msgId)
@@ -9847,9 +11708,12 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     const tab = sourceTab === 'qa' ? 'qa' : 'image'
     const isDocMsg = msg?.kind === 'doc-chat'
     const isQaMsg = isDocMsg && tab === 'qa'
-    if (!msg?.description && !msg?.fullText) return
+    // 无附件场景：知识库为空时的回答 + 扩展建议，只写入提问与扩展建议正文
+    const isExpansionMsg = !isDocMsg && !!String(msg?.expansion || '').trim()
+    const expansionQa = isExpansionMsg ? collectExpansionQa(msg, tab) : null
+    if (!msg?.description && !msg?.fullText && !isExpansionMsg) return
     // 从历史恢复的会话只有概览/文字，原文件已过期时无法重新入库，给出明确提示而不是无反应
-    if (!msg?.file) {
+    if (!msg?.file && !isExpansionMsg) {
       notify?.(isDocMsg ? '原附件已过期，请重新上传后再存入知识库' : '原图已过期，请重新上传图片后再存入知识库')
       return
     }
@@ -9861,20 +11725,60 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
       ? workspaces.find((w) => w.id === saved?.workspaceId) || currentWorkspace || null
       : currentWorkspace || null
     const currentNodeId = activeView.startsWith('node:') ? activeView.split(':').slice(1).join(':') : ''
-    const defaultSegments = isQaMsg ? DEFAULT_QA_SAVE_SEGMENTS : isDocMsg ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS
-    const defaultName = String(msg.fileName || '').replace(/\.[^.]+$/, '') || msg.fileName || (isDocMsg ? '附件资料' : '图片资料')
+    const defaultSegments = isExpansionMsg ? DEFAULT_EXPANSION_SAVE_SEGMENTS : isQaMsg ? DEFAULT_QA_SAVE_SEGMENTS : isDocMsg ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS
+    const defaultName = isExpansionMsg
+      ? (String(expansionQa?.question || '').replace(/\s+/g, ' ').trim()
+        ? `扩展建议：${String(expansionQa.question).replace(/\s+/g, ' ').trim().slice(0, 16)}`
+        : '扩展建议：通用经验')
+      : String(msg.fileName || '').replace(/\.[^.]+$/, '') || msg.fileName || (isDocMsg ? '附件资料' : '图片资料')
     saveTargetMsgRef.current = msg
     // 每次打开弹窗都重置一键存入的待执行标记，避免上次残留导致本次打开即被自动提交/关闭
     quickSavePendingRef.current = false
+    // 每次打开弹窗都重置查重选择，避免上次的「替换 / 另存」沿用到另一条内容
+    dupActionRef.current = ''
+    setDupTarget(null)
+    setDupDiff(null)
+    // 同会话绑定：每次打开弹窗重置；仅扩展建议首次存入时查询当前会话是否已绑定文章/资源
+    bindingReqRef.current += 1
+    sessionBindingRef.current = null
+    bindingPromiseRef.current = null
+    setSessionBinding(null)
+    setAppendChoice('append')
+    if (isExpansionMsg && mode === 'create') {
+      const reqId = bindingReqRef.current
+      const convId = ensureConversationId()
+      bindingPromiseRef.current = findConversationBinding(convId)
+        .then((binding) => {
+          if (reqId !== bindingReqRef.current) return null
+          sessionBindingRef.current = binding || null
+          setSessionBinding(binding || null)
+          // 追加模式：下方选择区默认对齐「上次存入」的目录 / 分类 / 专题
+          if (binding) {
+            const boundNodeId = binding.resource?.stage_no || ''
+            const boundCategory = binding.resource?.category || ''
+            const boundTopicId = binding.article?.topic_id || ''
+            setImageSaveForm((prev) => ({
+              ...prev,
+              ...(boundNodeId ? { nodeId: boundNodeId } : {}),
+              ...(boundCategory ? { category: boundCategory } : {}),
+              ...(boundTopicId ? { topicId: boundTopicId } : {}),
+            }))
+          }
+          return binding || null
+        })
+        .catch(() => null)
+    }
     setSaveSourceTab(tab)
-    setSaveSourceType(isQaMsg ? 'qa' : isDocMsg ? 'doc' : 'image')
+    setSaveSourceType(isExpansionMsg ? 'expansion' : isQaMsg ? 'qa' : isDocMsg ? 'doc' : 'image')
     setImageSaveMode(mode)
     setImageSaveTargetId(msg.id)
     setImageSaveForm({
       workspaceId: workspace?.id || '',
       nodeId: mode === 'create' ? currentNodeId : (saved?.nodeId || ''),
-      // 专题目录：新建默认不归入专题，更新/另存回填上次选择
-      topicId: mode === 'create' ? '' : (saved?.topicId || ''),
+      // 专题目录：扩展建议默认挂默认专题；其他场景新建默认不归入，更新/另存回填上次选择
+      topicId: mode === 'create'
+        ? (isExpansionMsg ? DEFAULT_TOPIC_OPTION : '')
+        : (saved?.topicId || (isExpansionMsg ? DEFAULT_TOPIC_OPTION : '')),
       category: mode === 'create' ? '其他分类' : (saved?.category || '其他分类'),
       // 资源名称默认取文件名（去掉扩展名）；更新/另存默认沿用原名称
       name: mode === 'create' ? defaultName : (saved?.name || defaultName),
@@ -9887,6 +11791,22 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     setImageSaveError('')
     setImageSaveCancelled(false)
     setSaveModalOpen(true)
+  }
+
+  // 弹窗内切换「追加到同一篇 / 另存为新条目」：切回追加时，选择区恢复为上次存入的目录 / 分类 / 专题
+  const handleAppendChoiceChange = (choice) => {
+    setAppendChoice(choice)
+    const binding = sessionBindingRef.current
+    if (choice !== 'append' || !binding) return
+    const boundNodeId = binding.resource?.stage_no || ''
+    const boundCategory = binding.resource?.category || ''
+    const boundTopicId = binding.article?.topic_id || ''
+    setImageSaveForm((prev) => ({
+      ...prev,
+      ...(boundNodeId ? { nodeId: boundNodeId } : {}),
+      ...(boundCategory ? { category: boundCategory } : {}),
+      topicId: boundTopicId || DEFAULT_TOPIC_OPTION,
+    }))
   }
 
   // 入库前置创建的目录同步到左侧目录树：失效缓存 + 乐观追加，避免侧边栏看不到新目录
@@ -9902,6 +11822,25 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
   const DEFAULT_NODE_NAME = '默认目录'
   const DEFAULT_NODE_ALIAS = '未分类'
   const DEFAULT_CATEGORY_NAME = '其他分类'
+
+  // 默认专题：按标题复用，缺失才创建（幂等）；失败返回 null，不阻断入库
+  const ensureDefaultTopic = async (node) => {
+    if (!node?.id) return null
+    try {
+      const rows = (await fetchTopicsByStage(node.id)) || []
+      const hit = rows.find((t) => t.title === DEFAULT_TOPIC_TITLE)
+      if (hit) return hit
+      return await insertTopic({
+        title: DEFAULT_TOPIC_TITLE,
+        description: '知识库为空时沉淀的 AI 扩展建议',
+        stageId: node.id,
+        sortOrder: 999,
+      })
+    } catch (err) {
+      console.warn('[AI入库] 创建默认专题失败:', err)
+      return null
+    }
+  }
 
   // 一键补齐默认入库结构（幂等）：先查后建，命中即复用，重复点击不会重复创建
   const ensureDefaultSaveStructure = async (presetWorkspace = null) => {
@@ -9957,7 +11896,9 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
       }
       if (category) categories = [...categories.filter((c) => c.name !== DEFAULT_CATEGORY_NAME), category]
     }
-    return { workspace, node, category, nodes: nodeRows, categories }
+    // 4) 默认专题：扩展建议/回答默认归入这里，专题详情页才能看到
+    const topic = await ensureDefaultTopic(node)
+    return { workspace, node, category, topic, nodes: nodeRows, categories }
   }
 
   // 一键创建并存入：补齐默认结构 → 回填表单 → 由 pendingQuickSave effect 继续当前入库
@@ -9968,17 +11909,18 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     setImageSaveError('')
     setImageSaveCancelled(false)
     try {
-      const { workspace, node, category, nodes, categories } = await ensureDefaultSaveStructure()
+      const { workspace, node, category, topic, nodes, categories } = await ensureDefaultSaveStructure()
       setImageSaveOptions({
         nodes: node ? [node, ...nodes.filter((n) => n.id !== node.id)] : nodes,
         categories,
-        topics: [],
+        topics: topic ? [topic] : [],
       })
       setImageSaveForm({
         ...imageSaveForm,
         workspaceId: workspace.id,
         nodeId: node?.id || '',
-        topicId: '',
+        // 冷启动一键创建：扩展建议直接落到默认专题；其他场景仍默认不归入专题
+        topicId: saveSourceType === 'expansion' ? (topic?.id || DEFAULT_TOPIC_OPTION) : '',
         category: category?.name || DEFAULT_CATEGORY_NAME,
       })
       quickSavePendingRef.current = true
@@ -10021,11 +11963,105 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
         nodes: [...prev.nodes.filter((n) => n.id !== node.id), node],
         topics: [],
       }))
-      setImageSaveForm((prev) => ({ ...prev, nodeId: node.id, topicId: '' }))
+      setImageSaveForm((prev) => ({
+        ...prev,
+        nodeId: node.id,
+        // 扩展建议仍默认沉淀到默认专题（入库时自动补建）；其他场景保持不归入
+        topicId: saveSourceType === 'expansion' ? DEFAULT_TOPIC_OPTION : '',
+      }))
       notify?.(`已新建目录「${node.name}」`)
       return true
     } catch (err) {
       setImageSaveError(`新建目录失败：${err.message}`)
+      return false
+    } finally {
+      saveSetupRef.current = false
+      setSaveSetupBusy(false)
+    }
+  }
+
+  // 弹窗内快捷新增业务场景分类：写入 kb_categories，成功后回填选项并选中（同名则直接复用）
+  const handleCreateSaveCategory = async (name) => {
+    if (saveSetupRef.current || saveSetupBusy) return false
+    const workspace = workspaces.find((w) => w.id === imageSaveForm.workspaceId)
+    if (!workspace?.id) {
+      setImageSaveError('请先选择知识库')
+      return false
+    }
+    const trimmed = String(name || '').trim().slice(0, 20)
+    if (!trimmed) return false
+    const dup = (imageSaveOptions.categories || []).find((c) => String(c.name || '').trim().toLowerCase() === trimmed.toLowerCase())
+    if (dup) {
+      setImageSaveForm((prev) => ({ ...prev, category: dup.name }))
+      notify?.(`已选择已有分类「${dup.name}」`)
+      return true
+    }
+    saveSetupRef.current = true
+    setSaveSetupBusy(true)
+    setImageSaveError('')
+    try {
+      const created = await insertCategory({
+        name: trimmed,
+        platform: workspace.platform,
+        workspaceId: workspace.id,
+        sortOrder: 999,
+      })
+      const categoryName = created?.name || trimmed
+      setImageSaveOptions((prev) => ({
+        ...prev,
+        categories: [
+          ...(prev.categories || []).filter((c) => c.name !== categoryName),
+          created || { name: categoryName, is_active: true },
+        ],
+      }))
+      setImageSaveForm((prev) => ({ ...prev, category: categoryName }))
+      notify?.(`已新增分类「${categoryName}」`)
+      return true
+    } catch (err) {
+      setImageSaveError(`新增分类失败：${err.message}`)
+      return false
+    } finally {
+      saveSetupRef.current = false
+      setSaveSetupBusy(false)
+    }
+  }
+
+  // 弹窗内快捷新增专题目录：挂到当前阶段目录下，成功后回填选项并选中（同名则直接复用）
+  const handleCreateSaveTopic = async (title) => {
+    if (saveSetupRef.current || saveSetupBusy) return false
+    const workspace = workspaces.find((w) => w.id === imageSaveForm.workspaceId)
+    const nodeId = imageSaveForm.nodeId
+    if (!workspace?.id || !nodeId) {
+      setImageSaveError('请先选择阶段目录，再新增专题')
+      return false
+    }
+    const trimmed = String(title || '').trim().slice(0, 30)
+    if (!trimmed) return false
+    const dup = (imageSaveOptions.topics || []).find((t) => String(t.title || '').trim().toLowerCase() === trimmed.toLowerCase())
+    if (dup) {
+      setImageSaveForm((prev) => ({ ...prev, topicId: dup.id }))
+      notify?.(`已选择已有专题「${dup.title}」`)
+      return true
+    }
+    saveSetupRef.current = true
+    setSaveSetupBusy(true)
+    setImageSaveError('')
+    try {
+      const created = await insertTopic({
+        stageId: nodeId,
+        title: trimmed,
+        description: '',
+        sortOrder: 999,
+      })
+      setImageSaveOptions((prev) => ({
+        ...prev,
+        topics: [...(prev.topics || []).filter((t) => t.id !== created.id), created],
+      }))
+      setImageSaveForm((prev) => (prev.nodeId === nodeId ? { ...prev, topicId: created.id } : prev))
+      notify?.(`已新增专题「${created.title || trimmed}」`)
+      return true
+    } catch (err) {
+      setImageSaveError(`新增专题失败：${err.message}`)
       return false
     } finally {
       saveSetupRef.current = false
@@ -10038,6 +12074,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     const saved = msg?.saved
     if (!saved) return ''
     const seg = saved.segments || DEFAULT_SAVE_SEGMENTS
+    // 无附件场景：正文只由提问与扩展建议拼成，签名逻辑与之保持一致
+    if (saved.expansionOnly) return buildExpansionSearchText(seg, { qa: collectExpansionQa(msg, sourceTab) })
     const qa = collectLatestQa(msg.id, sourceTab)
     // 知识问答附件：问答摘要 + 最新回答
     if (msg?.kind === 'doc-chat' && sourceTab === 'qa') {
@@ -10083,6 +12121,11 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
   const handleUpdateSavedImage = (msg, sourceTab = 'image') => {
     if (!msg?.saved) {
       openImageSave(msg, 'create', sourceTab)
+      return
+    }
+    // 同会话追加后的消息：正文已并入整篇文章，禁止用单轮内容覆盖整篇
+    if (msg.saved.appended) {
+      notify?.('该内容已追加到同一篇文章，如需修改请到文章详情页编辑或使用「AI 一键整理」')
       return
     }
     if (!hasNewSavedContent(msg, sourceTab)) {
@@ -10169,8 +12212,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
         setImageSaveOptions((prev) => ({ ...prev, topics: rows || [] }))
         setImageSaveForm((prev) => {
           if (prev.nodeId !== nodeId || !prev.topicId) return prev
-          // 已选专题不在当前目录下时清空，避免把笔记写到错的专题
-          const exists = (rows || []).some((t) => t.id === prev.topicId)
+          // 已选专题不在当前目录下时清空，避免把笔记写到错的专题；「默认专题」哨兵值不依赖已有专题列表
+          const exists = prev.topicId === DEFAULT_TOPIC_OPTION || (rows || []).some((t) => t.id === prev.topicId)
           return exists ? prev : { ...prev, topicId: '' }
         })
       })
@@ -10181,9 +12224,12 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
   }, [saveModalOpen, imageSaveForm.nodeId, imageSaveForm.workspaceId, workspaces, currentPlatform])
 
   // 入库结果写回目标消息：按来源 Tab 落到对应消息列表
-  const patchSaveTargetMessage = (id, patch) => {
-    if (saveSourceTab === 'qa') setQaMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)))
-    else patchImageMessage(id, patch)
+  // target 可传消息 id 或消息对象：老会话消息没有 id 时按对象引用精确回写，避免写到别的消息上
+  const patchSaveTargetMessage = (target, patch) => {
+    const isObj = !!target && typeof target === 'object'
+    const hit = (m) => (isObj ? m === target : m.id === target)
+    if (saveSourceTab === 'qa') setQaMessages((prev) => prev.map((m) => (hit(m) ? { ...m, ...patch } : m)))
+    else setImageMessages((prev) => prev.map((m) => (hit(m) ? { ...m, ...patch } : m)))
   }
 
   // 入库提示：图片识别 Tab 追加对话提示；知识问答 Tab 用 Toast，避免被当成检索回答
@@ -10219,14 +12265,20 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
   const handleImageSave = async () => {
     if (imageSavingRef.current) return
     // 目标消息按来源 Tab 查找，找不到时退回打开弹窗时记录的引用
-    const image = messagesOfTab(saveSourceTab).find((m) => m.id === imageSaveTargetId) || saveTargetMsgRef.current
+    // id 为空（老会话消息）时不做 id 匹配，避免误命中列表首条无关消息
+    const image = (!!imageSaveTargetId && messagesOfTab(saveSourceTab).find((m) => m.id === imageSaveTargetId)) || saveTargetMsgRef.current
     const workspace = workspaces.find((w) => w.id === imageSaveForm.workspaceId)
       // 一键创建后 workspaces 上下文可能晚一拍：兜底使用刚创建/复用的工作区，避免误报「请选择工作区」
       || (quickSetupWorkspaceRef.current?.id === imageSaveForm.workspaceId ? quickSetupWorkspaceRef.current : null)
     let node = imageSaveOptions.nodes.find((n) => n.id === imageSaveForm.nodeId)
     const resourceName = imageSaveForm.name.trim()
-    if (!image || (image.kind === 'doc-chat' ? (image.docStatus !== 'ready' || !image.file || !image.fullText) : (image.imageStatus !== 'ready' || !image.file || !image.description))) {
-      setImageSaveError('识别结果不可用，请重新上传后再存入')
+    // 无附件场景：只存提问与扩展建议正文，不校验也不上传任何文件
+    const expansionOnly = saveSourceType === 'expansion'
+    const expansionQa = expansionOnly && image ? collectExpansionQa(image, saveSourceTab) : null
+    if (!image || (expansionOnly
+      ? !expansionQa
+      : (image.kind === 'doc-chat' ? (image.docStatus !== 'ready' || !image.file || !image.fullText) : (image.imageStatus !== 'ready' || !image.file || !image.description)))) {
+      setImageSaveError(expansionOnly ? '扩展建议正文为空，请重新生成后再存入' : '识别结果不可用，请重新上传后再存入')
       return
     }
     if (imageSaveMode === 'create' && image.saved) return
@@ -10271,17 +12323,21 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     // 按勾选片段拼检索正文：未勾选的内容不写库（图片 / 文档 / 知识问答附件走各自的拼接规则）
     const isQa = saveSourceType === 'qa'
     const isDoc = image.kind === 'doc-chat'
-    // 专题笔记摘要：图片取概览主题句，文档取正文前 120 字，知识问答取问答摘要
-    const articleTheme = isQa
-      ? (collectQaSummary(image.id) || String(image.fullText || '').slice(0, 120))
-      : isDoc
-        ? String(image.fullText || '').slice(0, 120)
-        : splitImageSummary(image.summary || image.content).theme
-    const defaultSegments = isQa ? DEFAULT_QA_SAVE_SEGMENTS : isDoc ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS
+    // 专题笔记摘要：图片取概览主题句，文档取正文前 120 字，知识问答取问答摘要，扩展建议取原始提问
+    const articleTheme = expansionOnly
+      ? String(expansionQa?.question || '').slice(0, 120)
+      : isQa
+        ? (collectQaSummary(image.id) || String(image.fullText || '').slice(0, 120))
+        : isDoc
+          ? String(image.fullText || '').slice(0, 120)
+          : splitImageSummary(image.summary || image.content).theme
+    const defaultSegments = expansionOnly ? DEFAULT_EXPANSION_SAVE_SEGMENTS : isQa ? DEFAULT_QA_SAVE_SEGMENTS : isDoc ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS
     const segments = imageSaveForm.segments || defaultSegments
-    const latestQa = collectLatestQa(image.id, saveSourceTab)
+    const latestQa = expansionOnly ? expansionQa : collectLatestQa(image.id, saveSourceTab)
     let searchText = ''
-    if (isQa) {
+    if (expansionOnly) {
+      searchText = buildExpansionSearchText(segments, { qa: latestQa })
+    } else if (isQa) {
       searchText = buildQaSearchText(
         { ...segments, latest: !!segments.latest && !!latestQa },
         { summary: collectQaSummary(image.id), full: image.fullText, qa: latestQa },
@@ -10299,11 +12355,57 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
       )
     }
     if (!String(searchText || '').trim()) {
-      setImageSaveError('至少保留一个文本片段，否则该图片无法被检索')
+      setImageSaveError(expansionOnly ? '至少保留一个文本片段，否则该条目无法被检索' : '至少保留一个文本片段，否则该图片无法被检索')
       return
     }
     // 本次是否写入了扩展建议：入库后用于在会话卡片上标注「含扩展建议（非知识库内容）」
     const includesExpansion = !!(segments.expansion && latestQa?.expansion)
+
+    // 同会话追加：等待打开弹窗时的绑定查询完成（默认追加到同一篇）
+    if (expansionOnly && imageSaveMode === 'create' && appendChoice === 'append' && bindingPromiseRef.current) {
+      try { await bindingPromiseRef.current } catch (_) { /* 查询失败按首次存入处理 */ }
+    }
+    const hasSessionBinding = !!(sessionBindingRef.current?.article || sessionBindingRef.current?.resource)
+
+    // 查重：同一问题反复存入时先确认「替换 / 另存 / 取消」，避免堆重复条目与重复文章
+    // 同会话已绑定文章时改走「追加到同一篇 / 另存为新条目」选择，不再查重
+    if (imageSaveMode === 'create' && !dupActionRef.current && !(expansionOnly && hasSessionBinding)) {
+      if (dupCheckingRef.current) return
+      dupCheckingRef.current = true
+      try {
+        const dup = await findDuplicateSaveTarget({
+          name: resourceName,
+          question: expansionOnly ? expansionQa?.question : latestQa?.question,
+          excludeResourceId: image.saved?.resourceId || '',
+        })
+        if (dup?.resource) {
+          setDupDiff({
+            beforeLen: String(dup.resource.search_text || '').length,
+            afterLen: String(searchText || '').length,
+            preview: String(dup.resource.search_text || '').replace(/\s+/g, ' ').trim().slice(0, 40),
+          })
+          setDupTarget({
+            resourceId: dup.resource.id,
+            name: dup.resource.name || resourceName,
+            nodeId: dup.resource.stage_no || '',
+            category: dup.resource.category || '',
+            isP0: String(dup.resource.tags || '').toUpperCase() === 'P0',
+            article: dup.article || null,
+            // 旧正文快照：替换成功后用于「撤销替换」恢复
+            oldSearchText: String(dup.resource.search_text || ''),
+            fileType: dup.resource.file_type || '',
+            fileName: dup.resource.file_name || '',
+            fileUrl: dup.resource.file_url || '',
+            storagePath: dup.resource.storage_path || '',
+          })
+          return
+        }
+      } finally {
+        dupCheckingRef.current = false
+      }
+    }
+    // 查重选择「另存为新条目」或弹窗内明确选择「另存为新条目」：借用现有 copy 分支，只新增不覆盖
+    const saveMode = imageSaveMode === 'create' && (dupActionRef.current === 'copy' || (expansionOnly && hasSessionBinding && appendChoice === 'new')) ? 'copy' : imageSaveMode
 
     imageSavingRef.current = true
     setImageSaving(true)
@@ -10311,34 +12413,282 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     setImageSaveCancelled(false)
     // 校验已全部通过：立即收起弹窗，保存过程只保留轻量提示，不整屏挂着一个弹窗
     setSaveModalOpen(false)
-    const selectedTopic = imageSaveOptions.topics.find((t) => t.id === imageSaveForm.topicId) || null
+    const selectedTopic = imageSaveOptions.topics.find((t) => t.id === imageSaveForm.topicId)
+      // 扩展建议选了「默认专题」或该专题还没建：补建/复用默认专题后再写文章
+      || (expansionOnly && imageSaveForm.topicId === DEFAULT_TOPIC_OPTION ? await ensureDefaultTopic(node) : null)
+      || null
     const baseLabel = `${workspace.name || workspace.platform} / ${node.name} / ${imageSaveForm.category || '其他分类'}`
     const savedLabel = selectedTopic ? `${baseLabel} / 专题：${selectedTopic.title}` : baseLabel
     // 专题笔记：选中专题时，把勾选的分析文字同步写成一篇文章（图片作为附件）
-    const syncTopicArticle = async ({ fileUrl, path, existingArticleId }) => {
+    const syncTopicArticle = async ({ fileUrl, path, existingArticleId, bindConversation = false }) => {
       if (!selectedTopic) return existingArticleId || ''
       const payload = {
         topicId: selectedTopic.id,
         title: resourceName,
-        // 专题笔记正文与资源 search_text 同源；超长文档截到 5 万字，避免文章页渲染过重
-        content: String(searchText || '').slice(0, 50000),
+        // 专题笔记正文：search_text（纯文本，RAG 口径）转成 HTML 入库；超长截到 5 万字，避免文章页渲染过重
+        content: markdownLiteToHtml(String(searchText || '').slice(0, 50000)),
         summary: articleTheme || String(searchText).slice(0, 120),
         tags: imageSaveForm.isP0 ? 'P0' : null,
         wordCount: String(searchText).length,
         attachmentPath: path,
         attachmentUrl: fileUrl,
-        attachmentName: image.file.name,
+        attachmentName: image.file?.name || null,
+        // 首次存入：文章与当前 AI 会话绑定，后续追问存入默认追加到这一篇
+        ...(bindConversation ? { aiConversationId: ensureConversationId() } : {}),
       }
       if (existingArticleId) {
         await updateKbArticle(existingArticleId, payload)
+        await syncTopicArticleCount(selectedTopic.id)
         return existingArticleId
       }
       const created = await insertKbArticle(payload)
+      // 专题卡片「篇正文」按真实文章数重算，新增后立即同步
+      await syncTopicArticleCount(selectedTopic.id)
       return created?.id || ''
     }
     // 保存失败需要把弹窗重新打开（恢复勾选与表单内容）；成功后不复原
     let reopenModalOnFail = false
     try {
+      // 同会话追加：当前会话已绑定文章/资源 → 本轮「提问 + 扩展建议」追加到同一篇，不新建资源/文章
+      if (expansionOnly && imageSaveMode === 'create' && appendChoice === 'append' && hasSessionBinding) {
+        const binding = sessionBindingRef.current
+        const oldResource = binding?.resource || null
+        const oldArticle = binding?.article || null
+        const baseText = String(oldResource?.search_text ?? oldArticle?.content ?? '')
+        const round = countExpansionRounds(baseText) + 1
+        const block = buildExpansionRoundBlock(round, searchText)
+        const nextText = appendTextBlock(baseText, block)
+        let updatedResource = null
+        if (oldResource?.id) {
+          updatedResource = await updateStageResource(oldResource.id, { searchText: nextText })
+        }
+        let articleId = oldArticle?.id || ''
+        let articleTitle = oldArticle?.title || ''
+        let boundArticle = oldArticle
+        let articleError = ''
+        if (oldArticle?.id) {
+          try {
+            // 文章正文按 HTML 块追加：旧内容（存量纯文本先转 HTML）与轮次块之间保留分段，避免标题与上段粘连
+            const oldArticleHtml = articleContentToHtml(String(oldArticle.content || baseText)).trim()
+            const blockHtml = markdownLiteToHtml(block)
+            const nextContent = (oldArticleHtml && blockHtml ? `${oldArticleHtml}\n${blockHtml}` : (oldArticleHtml || blockHtml)).slice(0, 50000)
+            await updateKbArticle(oldArticle.id, {
+              content: nextContent,
+              wordCount: htmlToPlainText(nextText).length,
+            })
+            if (oldArticle.topic_id) await syncTopicArticleCount(oldArticle.topic_id)
+          } catch (articleErr) {
+            articleError = articleErr?.message || '专题笔记追加失败'
+            console.error('[AI图片入库] 追加时专题笔记更新失败:', articleErr)
+          }
+        } else if (selectedTopic) {
+          // 首次存入未选专题（仅资源），本次选了专题：补建一篇文章并沿用会话绑定
+          try {
+            const created = await insertKbArticle({
+              topicId: selectedTopic.id,
+              title: resourceName,
+              content: markdownLiteToHtml(nextText.slice(0, 50000)),
+              summary: articleTheme || nextText.slice(0, 120),
+              tags: imageSaveForm.isP0 ? 'P0' : null,
+              wordCount: htmlToPlainText(nextText).length,
+              aiConversationId: ensureConversationId(),
+            })
+            articleId = created?.id || ''
+            articleTitle = created?.title || resourceName
+            boundArticle = created || null
+            await syncTopicArticleCount(selectedTopic.id)
+          } catch (articleErr) {
+            articleError = articleErr?.message || '专题笔记写入失败'
+            console.error('[AI图片入库] 追加时补建专题笔记失败:', articleErr)
+          }
+        }
+        const nextBinding = {
+          article: boundArticle,
+          resource: updatedResource ? { ...oldResource, ...updatedResource } : oldResource,
+        }
+        if (nextBinding.article || nextBinding.resource) {
+          sessionBindingRef.current = nextBinding
+          setSessionBinding(nextBinding)
+        }
+        const appendCategory = updatedResource?.category || oldResource?.category || imageSaveForm.category || '其他分类'
+        const appendLabel = `${workspace.name || workspace.platform} / ${node.name} / ${appendCategory}`
+        patchSaveTargetMessage(image, {
+          saved: {
+            resourceId: oldResource?.id || '',
+            nodeId: oldResource?.stage_no || node.id,
+            workspaceId: workspace.id,
+            platform: workspace.platform,
+            name: updatedResource?.name || oldResource?.name || articleTitle || resourceName,
+            category: appendCategory,
+            isP0: String(oldResource?.tags || '').toUpperCase() === 'P0',
+            topicId: oldArticle?.topic_id || selectedTopic?.id || '',
+            articleId,
+            fileType: oldResource?.file_type || 'note',
+            fileName: oldResource?.file_name || '',
+            fileUrl: oldResource?.file_url || '',
+            storagePath: oldResource?.storage_path || '',
+            segments: { ...segments },
+            searchText: nextText,
+            label: appendLabel,
+            expansionOnly: true,
+            // 追加后的消息只保留「查看已存入」：避免单轮「更新」覆盖整篇正文
+            appended: true,
+          },
+          saveError: '',
+        })
+        const appendTitle = articleTitle || oldResource?.name || resourceName
+        appendSaveHint(`已追加到${articleTitle ? '文章' : '资源'}「${appendTitle}」（第 ${round} 轮）${includesExpansion ? '（含扩展建议，非知识库内容）' : ''}${articleError ? `（专题笔记追加失败：${articleError}）` : ''}`)
+        setImageSaveTargetId('')
+        dupActionRef.current = ''
+        setSaveModalOpen(false)
+        setOpen(false)
+        try {
+          onImageSaved?.({
+            entry: {
+              id: oldResource?.id || '',
+              nodeId: oldResource?.stage_no || node.id,
+              title: updatedResource?.name || oldResource?.name || resourceName,
+              category: appendCategory,
+              updated: formatDate(updatedResource?.created_at || new Date().toISOString()),
+              type: '上传',
+              fileType: oldResource?.file_type || 'note',
+              fileName: oldResource?.file_name || '',
+              fileUrl: oldResource?.file_url || '',
+              objectPath: oldResource?.storage_path || '',
+              view: 'forms',
+              downloadable: false,
+              source: 'kb_stage_resources',
+            },
+            platform: workspace.platform,
+            workspaceId: workspace.id,
+            nodeId: oldResource?.stage_no || node.id,
+            mode: 'update',
+          })
+        } catch (refreshErr) {
+          console.warn('[AI图片入库] 追加成功，但局部刷新失败:', refreshErr)
+        }
+        return
+      }
+
+      // 替换已有相似条目：保留原 id / 目录 / 分类 / P0，只更新正文与 search_text，不新增记录
+      if (imageSaveMode === 'create' && dupActionRef.current === 'replace' && dupTarget) {
+        const dup = dupTarget
+        const dupNode = imageSaveOptions.nodes.find((n) => n.id === dup.nodeId) || node
+        // 替换前保存旧版本快照：原正文 + 同名专题文章全文（撤销时恢复），只保留最近一次
+        let undoSnap = null
+        try {
+          const oldArticle = dup.article?.id ? await fetchKbArticleById(dup.article.id) : null
+          undoSnap = {
+            ts: Date.now(),
+            resourceId: dup.resourceId,
+            nodeId: dup.nodeId,
+            workspaceId: workspace.id,
+            platform: workspace.platform,
+            name: dup.name,
+            category: dup.category || '',
+            isP0: dup.isP0,
+            fileType: dup.fileType || '',
+            fileName: dup.fileName || '',
+            fileUrl: dup.fileUrl || '',
+            storagePath: dup.storagePath || '',
+            msgId: image?.id || '',
+            tab: saveSourceTab,
+            oldSearchText: String(dup.oldSearchText || ''),
+            oldArticle: oldArticle
+              ? {
+                  id: oldArticle.id,
+                  content: oldArticle.content || '',
+                  summary: oldArticle.summary || '',
+                  wordCount: oldArticle.word_count ?? 0,
+                  topicId: oldArticle.topic_id || '',
+                }
+              : null,
+          }
+        } catch (snapErr) {
+          // 快照失败不阻断替换，只是本次不可撤销
+          console.warn('[AI图片入库] 替换前保存旧版本快照失败:', snapErr)
+        }
+        const updated = await updateStageResource(dup.resourceId, { searchText })
+        // 同名专题文章存在时同步更新正文（不存在不新建，避免又堆一篇）
+        let articleId = dup.article?.id || ''
+        let articleError = ''
+        if (dup.article?.id) {
+          try {
+            await updateKbArticle(dup.article.id, {
+              content: markdownLiteToHtml(String(searchText || '').slice(0, 50000)),
+              summary: articleTheme || String(searchText).slice(0, 120),
+              wordCount: String(searchText).length,
+            })
+            // 专题「篇正文」按真实文章数重算，替换后立即同步
+            if (dup.article.topic_id) await syncTopicArticleCount(dup.article.topic_id)
+          } catch (articleErr) {
+            articleError = articleErr?.message || '专题笔记更新失败'
+            console.error('[AI图片入库] 替换时专题笔记更新失败:', articleErr)
+          }
+        }
+        const dupLabel = `${workspace.name || workspace.platform} / ${dupNode?.name || '原目录'} / ${updated?.category || dup.category || '其他分类'}`
+        patchSaveTargetMessage(image, {
+          saved: {
+            resourceId: dup.resourceId,
+            nodeId: dup.nodeId,
+            workspaceId: workspace.id,
+            platform: workspace.platform,
+            name: updated?.name || dup.name,
+            category: updated?.category || dup.category || '其他分类',
+            isP0: dup.isP0,
+            topicId: dup.article?.topic_id || '',
+            articleId,
+            fileType: updated?.file_type || (expansionOnly ? 'note' : 'png'),
+            fileName: updated?.file_name || image.file?.name || '',
+            fileUrl: updated?.file_url || '',
+            storagePath: updated?.storage_path || '',
+            segments: { ...segments },
+            searchText,
+            label: dupLabel,
+            expansionOnly,
+          },
+          saveError: '',
+        })
+        appendSaveHint(`已用本次内容替换「${dup.name}」（${dupLabel}）${includesExpansion ? '（含扩展建议，非知识库内容）' : ''}${articleError ? `（专题笔记更新失败：${articleError}）` : ''}`)
+        // 登记撤销快照：覆盖上一条，连续替换只回退最近一次
+        if (undoSnap) {
+          writeReplaceUndo(userId, undoSnap)
+          setUndoReplace(undoSnap)
+        }
+        setImageSaveTargetId('')
+        setDupTarget(null)
+        setDupDiff(null)
+        dupActionRef.current = ''
+        setSaveModalOpen(false)
+        // 保持面板打开，展示「已用本次内容替换」与撤销入口
+        try {
+          onImageSaved?.({
+            entry: {
+              id: dup.resourceId,
+              nodeId: dup.nodeId,
+              title: updated?.name || dup.name,
+              category: updated?.category || dup.category || '其他分类',
+              updated: formatDate(updated?.created_at || new Date().toISOString()),
+              type: '上传',
+              fileType: updated?.file_type || (expansionOnly ? 'note' : 'png'),
+              fileName: updated?.file_name || image.fileName,
+              fileUrl: updated?.file_url || '',
+              objectPath: updated?.storage_path || '',
+              view: 'forms',
+              downloadable: !expansionOnly,
+              source: 'kb_stage_resources',
+            },
+            platform: workspace.platform,
+            workspaceId: workspace.id,
+            nodeId: dup.nodeId,
+            mode: 'update',
+          })
+        } catch (refreshErr) {
+          console.warn('[AI图片入库] 替换成功，但局部刷新失败:', refreshErr)
+        }
+        return
+      }
+
       // 更新：只改这一条资源的正文与元信息，不重传文件、不新增记录
       if (imageSaveMode === 'update') {
         const updated = await updateStageResource(image.saved.resourceId, {
@@ -10361,7 +12711,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
           articleError = articleErr?.message || '专题笔记写入失败'
           console.error('[AI图片入库] 专题笔记更新失败:', articleErr)
         }
-        patchSaveTargetMessage(image.id, {
+        patchSaveTargetMessage(image, {
           saved: {
             ...image.saved,
             nodeId: node.id,
@@ -10390,12 +12740,12 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
               category: imageSaveForm.category || '其他分类',
               updated: formatDate(updated?.created_at || new Date().toISOString()),
               type: '上传',
-              fileType: image.saved.fileType || 'png',
+              fileType: image.saved.fileType || (expansionOnly ? 'note' : 'png'),
               fileName: image.saved.fileName || image.fileName,
               fileUrl: image.saved.fileUrl,
               objectPath: image.saved.storagePath,
               view: 'forms',
-              downloadable: true,
+              downloadable: !expansionOnly,
               source: 'kb_stage_resources',
             },
             platform: workspace.platform,
@@ -10410,11 +12760,14 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
       }
 
       // 新建 / 另存：另存复用已上传的文件，不重复占存储
-      let fileUrl = imageSaveMode === 'copy' ? (image.saved?.fileUrl || '') : ''
-      let path = imageSaveMode === 'copy' ? (image.saved?.storagePath || '') : ''
-      let ext = imageSaveMode === 'copy' ? (image.saved?.fileType || 'png') : ''
+      let fileUrl = saveMode === 'copy' ? (image.saved?.fileUrl || '') : ''
+      let path = saveMode === 'copy' ? (image.saved?.storagePath || '') : ''
+      let ext = saveMode === 'copy' ? (image.saved?.fileType || 'png') : ''
       let uploadedByThisSave = false
-      if (!fileUrl || !path) {
+      if (expansionOnly) {
+        // 无附件：不占存储，file_name / file_url / storage_path / size 全部留空（正确性由正文与分类承载）
+        ext = 'note'
+      } else if (!fileUrl || !path) {
         ext = (image.file.name.split('.').pop() || 'png').toLowerCase()
         const rand = Math.random().toString(36).slice(2, 8)
         const objectPath = `stage-resources/${Date.now()}-${rand}.${ext}`
@@ -10430,14 +12783,16 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
           platform: workspace.platform,
           nodeId: node.id,
           name: resourceName,
-          fileName: image.file.name,
+          fileName: expansionOnly ? null : image.file.name,
           fileType: ext,
-          size: `${(image.file.size / 1024).toFixed(1)} KB`,
+          size: expansionOnly ? null : `${(image.file.size / 1024).toFixed(1)} KB`,
           fileUrl,
           storagePath: path,
           category: imageSaveForm.category || '其他分类',
           searchText,
           tags: imageSaveForm.isP0 ? 'P0' : null,
+          // 扩展建议首次存入：资源写入会话 ID；「另存为新条目」不改变原会话绑定
+          aiConversationId: expansionOnly && saveMode !== 'copy' ? ensureConversationId() : null,
         })
       } catch (dbErr) {
         if (uploadedByThisSave) {
@@ -10459,6 +12814,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
           fileUrl: saved.file_url || fileUrl,
           path: saved.storage_path || path,
           existingArticleId: '',
+          bindConversation: expansionOnly && saveMode !== 'copy',
         })
       } catch (articleErr) {
         articleError = articleErr?.message || '专题笔记写入失败'
@@ -10473,46 +12829,56 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
         updated: formatDate(saved.created_at),
         type: '上传',
         fileType: saved.file_type || ext,
-        fileName: saved.file_name || image.file.name,
+        fileName: saved.file_name || image.file?.name || '',
         fileUrl: saved.file_url || fileUrl,
         objectPath: saved.storage_path || path,
         view: 'forms',
-        downloadable: true,
+        downloadable: !expansionOnly,
         source: 'kb_stage_resources',
       }
-      if (imageSaveMode === 'copy') {
+      const savedMeta = {
+        resourceId: saved.id,
+        nodeId: node.id,
+        workspaceId: workspace.id,
+        platform: workspace.platform,
+        name: saved.name || resourceName,
+        category: saved.category || imageSaveForm.category || '其他分类',
+        isP0: !!imageSaveForm.isP0,
+        topicId: selectedTopic?.id || '',
+        articleId,
+        fileType: saved.file_type || ext,
+        fileName: saved.file_name || image.file?.name || '',
+        fileUrl: saved.file_url || fileUrl,
+        storagePath: saved.storage_path || path,
+        segments: { ...segments },
+        searchText,
+        label: savedLabel,
+        expansionOnly,
+      }
+      if (saveMode === 'copy') {
         // 另存只新增记录，不改变原资源的「已存入」指向
-        patchSaveTargetMessage(image.id, { saveError: '' })
+        // 查重里选择「另存为新条目」时，把该消息指向新条目，后续更新始终落在同一条
+        patchSaveTargetMessage(image, imageSaveMode === 'create' ? { saved: savedMeta, saveError: '' } : { saveError: '' })
         appendSaveHint(`已另存为：${savedLabel}${includesExpansion ? '（含扩展建议，非知识库内容）' : ''}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`)
       } else {
         // 入库结果写回该条消息（含内容签名，用于判断后续是否有新分析）
-        patchSaveTargetMessage(image.id, {
-          saved: {
-            resourceId: saved.id,
-            nodeId: node.id,
-            workspaceId: workspace.id,
-            platform: workspace.platform,
-            name: saved.name || resourceName,
-            category: saved.category || imageSaveForm.category || '其他分类',
-            isP0: !!imageSaveForm.isP0,
-            topicId: selectedTopic?.id || '',
-            articleId,
-            fileType: saved.file_type || ext,
-            fileName: saved.file_name || image.file.name,
-            fileUrl: saved.file_url || fileUrl,
-            storagePath: saved.storage_path || path,
-            segments: { ...segments },
-            searchText,
-            label: savedLabel,
-          },
-          saveError: '',
-        })
+        patchSaveTargetMessage(image, { saved: savedMeta, saveError: '' })
         appendSaveHint(`已存入：${savedLabel}${includesExpansion ? '（含扩展建议，非知识库内容）' : ''}${articleError ? `（专题笔记写入失败：${articleError}）` : ''}`)
         // 存入成功后的引导：提示保存路径 + 去改名 / 新建 / 继续提问（先存入，结构可后整理）
         if (imageSaveMode === 'create') appendSaveGuide(savedLabel, { nodeId: node.id, workspaceId: workspace.id })
+        // 扩展建议首次存入成功：记录会话绑定，后续追问存入默认追加到这一篇
+        if (expansionOnly) {
+          const nextBinding = {
+            article: articleId ? { id: articleId, title: resourceName, topic_id: selectedTopic?.id || '', content: String(searchText || '').slice(0, 50000) } : null,
+            resource: saved,
+          }
+          sessionBindingRef.current = nextBinding
+          setSessionBinding(nextBinding)
+        }
       }
       setImageSaveTargetId('')
       setSaveModalOpen(false)
+      dupActionRef.current = ''
       // 一键创建并存入成功：弹窗关闭后派发一次左侧目录引导（指向新建的默认目录）
       if (structGuidePendingRef.current) {
         const guideDetail = structGuidePendingRef.current
@@ -10522,13 +12888,15 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
         }, 300)
       }
       // 存入成功（非另存为）：收起 AI 助手面板，把注意力交给左侧新建的目录与引导
-      if (imageSaveMode !== 'copy') setOpen(false)
+      if (saveMode !== 'copy') setOpen(false)
       try {
         onImageSaved?.({ entry, platform: workspace.platform, workspaceId: workspace.id, nodeId: node.id })
       } catch (refreshErr) {
         console.warn('[AI图片入库] 保存成功，但局部刷新失败:', refreshErr)
       }
     } catch (err) {
+      // 失败/取消时收起查重弹窗，露出弹窗内的错误提示；dupActionRef 保留，重试直接沿用上次选择
+      setDupTarget(null)
       // 主动取消（AbortError）不算入库失败：不写红色系统错误，也不把消息标记为保存失败
       if (err?.name === 'AbortError') {
         console.warn('[AI图片入库] 保存已取消:', err)
@@ -10541,7 +12909,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
         setImageSaveCancelled(false)
         setImageSaveError(failMsg)
         // 失败原因也回到对话区，并保留该消息供重试（存储文件已回滚，不会写半条数据）
-        if (image?.id) patchSaveTargetMessage(image.id, { saveError: failMsg })
+        if (image) patchSaveTargetMessage(image, { saveError: failMsg })
         reopenModalOnFail = true
       }
     } finally {
@@ -10555,6 +12923,99 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
         setSaveModalOpen(true)
       }
     }
+  }
+
+  // 查重弹窗操作：替换原内容（保留原条目）/ 另存为新条目 / 取消（表单与图片原样保留）
+  const handleDupReplace = () => {
+    if (!dupTarget || imageSavingRef.current || dupCheckingRef.current) return
+    dupActionRef.current = 'replace'
+    handleImageSave()
+  }
+  const handleDupSaveNew = () => {
+    if (!dupTarget || imageSavingRef.current || dupCheckingRef.current) return
+    dupActionRef.current = 'copy'
+    handleImageSave()
+  }
+  const handleDupCancel = () => {
+    if (imageSavingRef.current) return
+    dupActionRef.current = ''
+    setDupTarget(null)
+    setDupDiff(null)
+  }
+
+  // 撤销替换：恢复旧正文与旧专题文章，刷新专题计数与列表；过期或失败给出明确提示
+  const handleUndoReplace = async () => {
+    const snap = undoReplace
+    if (!snap || !snap.resourceId || undoBusyRef.current) return
+    if (Date.now() - snap.ts > UNDO_REPLACE_TTL_MS) {
+      clearReplaceUndo(userId)
+      setUndoReplace(null)
+      notify?.('撤销已过期，旧版本不再保留')
+      return
+    }
+    undoBusyRef.current = true
+    setUndoBusy(true)
+    try {
+      // 只回写正文与检索文本，名称 / 目录 / 分类 / P0 保持原条目不变
+      await updateStageResource(snap.resourceId, { searchText: snap.oldSearchText })
+      if (snap.oldArticle?.id) {
+        await updateKbArticle(snap.oldArticle.id, {
+          content: snap.oldArticle.content,
+          summary: snap.oldArticle.summary,
+          wordCount: snap.oldArticle.wordCount,
+        })
+        if (snap.oldArticle.topicId) await syncTopicArticleCount(snap.oldArticle.topicId)
+      }
+      // 会话内「已存入」签名同步回旧值，避免后续「更新」误判为无变化
+      if (snap.msgId) {
+        const patch = (list) => list.map((m) => (m.id === snap.msgId && m.saved ? { ...m, saved: { ...m.saved, searchText: snap.oldSearchText } } : m))
+        if (snap.tab === 'qa') setQaMessages(patch)
+        else setImageMessages(patch)
+      }
+      clearReplaceUndo(userId)
+      setUndoReplace(null)
+      notify?.(`已撤销替换：「${snap.name}」已恢复为替换前内容`)
+      // 通知专题 / 文章页重新拉取，刷新正文与「篇正文」计数
+      onRefreshContent?.()
+      try {
+        onImageSaved?.({
+          entry: {
+            id: snap.resourceId,
+            nodeId: snap.nodeId,
+            title: snap.name,
+            category: snap.category || '其他分类',
+            updated: formatDate(new Date().toISOString()),
+            type: '上传',
+            fileType: snap.fileType || 'note',
+            fileName: snap.fileName || '',
+            fileUrl: snap.fileUrl || '',
+            objectPath: snap.storagePath || '',
+            view: 'forms',
+            downloadable: !!snap.fileUrl,
+            source: 'kb_stage_resources',
+          },
+          platform: snap.platform || currentPlatform,
+          workspaceId: snap.workspaceId,
+          nodeId: snap.nodeId,
+          mode: 'update',
+        })
+      } catch (refreshErr) {
+        console.warn('[AI图片入库] 撤销成功，但局部刷新失败:', refreshErr)
+      }
+    } catch (err) {
+      console.error('[AI图片入库] 撤销替换失败:', err)
+      notify?.(`撤销失败：${err?.message || '请稍后重试'}`)
+    } finally {
+      undoBusyRef.current = false
+      setUndoBusy(false)
+    }
+  }
+
+  // 关闭撤销卡片：快照一并清除，避免之后再次出现
+  const dismissUndoReplace = () => {
+    if (undoBusyRef.current) return
+    clearReplaceUndo(userId)
+    setUndoReplace(null)
   }
 
   // 一键创建并存入：默认结构回填到 state 后再触发一次真正入库（此时读到的 workspace/node 才是新值）
@@ -10847,7 +13308,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
   // 附件图标：按真实文件后缀取图标与配色（与附件列表保持一致）
   const resourceIconMeta = (r) => {
     const ext = String(r.fileName || r.title || '').split('.').pop().toLowerCase()
-    const meta = FILE_TYPE_META[ext]
+    // 文本笔记没有文件名，图标按 file_type 取
+    const meta = FILE_TYPE_META[r.fileType === 'note' ? 'note' : ext]
     if (meta) return { Icon: meta.Icon, cls: meta.iconClass, bg: meta.badgeClass.split(' ')[0] }
     return { Icon: FileIcon, cls: 'text-sky-600', bg: 'bg-sky-50' }
   }
@@ -10911,8 +13373,10 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
     }
 
     const { Icon, cls, bg } = resourceIconMeta(r)
+    // 文本笔记（扩展建议）没有原文件：按 note 类型走正文预览，不算「缺少预览字段」
+    const isNote = r.fileType === 'note'
     // 判断预览所需字段是否齐全
-    const canPreview = !!(r.id && (r.fileUrl || r.fileName))
+    const canPreview = isNote ? !!r.id : !!(r.id && (r.fileUrl || r.fileName))
     const handleCardClick = () => {
       if (!canPreview) {
         console.warn('[RAG source] 附件缺少预览字段，无法定位来源:', r)
@@ -10920,7 +13384,13 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
         return
       }
       try {
-        setPreviewResource({ id: r.id, fileName: r.fileName || r.title, name: r.title, fileUrl: r.fileUrl || '' })
+        setPreviewResource({
+          id: r.id,
+          fileName: isNote ? '' : (r.fileName || r.title),
+          fileType: r.fileType || '',
+          name: r.title,
+          fileUrl: r.fileUrl || '',
+        })
       } catch (err) {
         console.warn('[RAG source] 打开预览失败:', err)
         notify?.('打开文件预览失败')
@@ -10944,13 +13414,13 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
             <div className="truncate text-sm font-medium text-gray-800">{r.title}</div>
             {canPreview ? (
               <>
-                <div className="mt-0.5 truncate text-xs text-gray-400">{r.fileName || r.summary}</div>
+                <div className="mt-0.5 truncate text-xs text-gray-400">{isNote ? '文本笔记 · 非知识库内容' : (r.fileName || r.summary)}</div>
                 <span className="mt-1.5 inline-block rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-blue-600">
                   {r.category || '其他分类'}
                 </span>
                 {/* 真实类型：表格 / 图片 / 演示 / 文档 / 附件（按文件扩展名判断，不统一显示为附件） */}
                 <span className="ml-1 mt-1.5 inline-block rounded bg-gray-100 px-1.5 py-0.5 text-[10px] font-medium text-gray-500">
-                  {resourceTypeLabel(r.fileName || r.title)}
+                  {resourceTypeLabel(r.fileName || r.title, r.fileType)}
                 </span>
                 {/* 仅文件名/标题命中、没有可解析正文的附件：明确标注 + 提供单张重新解析入口 */}
                 {r.hasContent === false && !retriedSourceIds[r.id] && (
@@ -10992,18 +13462,21 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
               className="flex items-center gap-1 rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-xs font-medium text-blue-600 transition hover:bg-blue-50"
             >
               <EyeIcon className="h-3.5 w-3.5" />
-              预览
+              {isNote ? '查看' : '预览'}
             </button>
-            <button
-              onClick={(e) => {
-                e.stopPropagation()
-                downloadFile({ fileUrl: r.fileUrl, fileName: r.fileName, title: r.title })
-              }}
-              className="flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-500 transition hover:border-blue-200 hover:text-blue-600"
-            >
-              <DownloadIcon className="h-3.5 w-3.5" />
-              下载
-            </button>
+            {/* 文本笔记没有原文件：不提供下载 */}
+            {!isNote && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation()
+                  downloadFile({ fileUrl: r.fileUrl, fileName: r.fileName, title: r.title })
+                }}
+                className="flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-500 transition hover:border-blue-200 hover:text-blue-600"
+              >
+                <DownloadIcon className="h-3.5 w-3.5" />
+                下载
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -11085,18 +13558,30 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
 
   // 入库弹窗派生状态：当前勾选片段、是否有最新问答、是否至少保留一个文本片段
   const saveSegments = imageSaveForm.segments
-    || (saveSourceType === 'qa' ? DEFAULT_QA_SAVE_SEGMENTS : saveSourceType === 'doc' ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS)
-  const saveTargetMessage = messagesOfTab(saveSourceTab).find((m) => m.id === imageSaveTargetId) || saveTargetMsgRef.current || null
-  const saveLatestQa = saveTargetMessage ? collectLatestQa(saveTargetMessage.id, saveSourceTab) : null
-  const saveHasTextSegment = saveSourceType === 'qa'
-    ? !!(saveSegments.summary || saveSegments.full || (saveSegments.latest && saveLatestQa) || (saveSegments.expansion && saveLatestQa?.expansion))
-    : !!(
-      saveSegments.overview
-      || saveSegments.analysis
-      || (saveSegments.latest && saveLatestQa)
-      || (saveSegments.expansion && saveLatestQa?.expansion)
-      || saveSegments.full
-    )
+    || (saveSourceType === 'expansion' ? DEFAULT_EXPANSION_SAVE_SEGMENTS : saveSourceType === 'qa' ? DEFAULT_QA_SAVE_SEGMENTS : saveSourceType === 'doc' ? DEFAULT_DOC_SAVE_SEGMENTS : DEFAULT_SAVE_SEGMENTS)
+  // 目标消息：id 为空时直接回退到打开弹窗时记录的对象，避免误命中列表首条无关消息
+  const saveTargetMessage = (!!imageSaveTargetId && messagesOfTab(saveSourceTab).find((m) => m.id === imageSaveTargetId)) || saveTargetMsgRef.current || null
+  // 扩展建议挂在回答本身，问题在该条消息之前，取法与其他片段相反
+  const saveLatestQa = saveTargetMessage
+    ? (saveSourceType === 'expansion'
+      ? collectExpansionQa(saveTargetMessage, saveSourceTab)
+      : collectLatestQa(saveTargetMessage.id, saveSourceTab))
+    : null
+  // 扩展建议场景里的「基于知识库回答」：非空且不是拒答兜底文案时才算有知识库依据
+  const saveKbAnswerAvailable = saveSourceType === 'expansion'
+    && !!String(saveLatestQa?.answer || '').trim()
+    && !/未找到|没有找到|未检索到/.test(String(saveLatestQa.answer))
+  const saveHasTextSegment = saveSourceType === 'expansion'
+    ? !!(saveSegments.latest || (saveSegments.expansion && saveLatestQa?.expansion) || (saveSegments.kbAnswer && saveKbAnswerAvailable))
+    : saveSourceType === 'qa'
+      ? !!(saveSegments.summary || saveSegments.full || (saveSegments.latest && saveLatestQa) || (saveSegments.expansion && saveLatestQa?.expansion))
+      : !!(
+        saveSegments.overview
+        || saveSegments.analysis
+        || (saveSegments.latest && saveLatestQa)
+        || (saveSegments.expansion && saveLatestQa?.expansion)
+        || saveSegments.full
+      )
 
   return (
     <>
@@ -11368,7 +13853,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
                           <div className="flex flex-wrap items-center gap-1.5">
                             <XiaozhiSpark />
                             <span className="text-xs font-medium text-blue-600">{isParsing ? '小知正在解析文档…' : '小知回答'}</span>
-                            <span className="rounded bg-gray-100 px-1.5 py-0.5 text-[10px] font-medium text-gray-500">{resourceTypeLabel(m.fileName)}</span>
+                            <span className="rounded bg-gray-100 px-1.5 py-0.5 text-[10px] font-medium text-gray-500">{resourceTypeLabel(m.fileName, m.fileType)}</span>
                             {!isParsing && !isErr && !!m.fullText && (
                               <>
                                 <span className="text-[11px] text-gray-400">{String(m.fullText).length} 字</span>
@@ -11960,6 +14445,40 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
                                   <p key={k} className="whitespace-pre-wrap text-xs leading-[1.6] text-gray-600">{renderInlineMarkdown(p)}</p>
                                 ))}
                               </div>
+                              {/* 扩展建议可单独沉淀：入库后带「非知识库内容」前缀，不与知识库依据混写 */}
+                              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-amber-200/50 pt-2">
+                                <span className="text-[10px] text-amber-600/70">存入后仍标记为非知识库内容，不会当成知识库事实引用</span>
+                                <div className="flex shrink-0 items-center gap-2">
+                                  {m.saved ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleViewSavedImage(m)}
+                                        className="rounded-lg border border-amber-200 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-700 transition hover:bg-amber-50"
+                                      >
+                                        查看已存入
+                                      </button>
+                                      {!m.saved.appended && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleUpdateSavedImage(m, activeTab)}
+                                          className="rounded-lg border border-amber-200 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-700 transition hover:bg-amber-50"
+                                        >
+                                          更新
+                                        </button>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => openImageSave(m, 'create', activeTab)}
+                                      className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-amber-600"
+                                    >
+                                      存入知识库
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
                             </div>
                           ) : (
                             <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-gray-100 pt-2">
@@ -11967,7 +14486,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
                               <button
                                 type="button"
                                 onClick={() => handleExpandAnswer(i, m)}
-                                disabled={!!expandingAnswers[`${activeTab}:${i}`] || isAnalyzing}
+                                disabled={!!expandingAnswers[`${activeTab}:${i}`]}
                                 title="生成非知识库内容的通用建议，仅供参考"
                                 className="rounded-lg border border-amber-200 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-700 transition hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-60"
                               >
@@ -12035,6 +14554,18 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
                 {isAnalyzing && !(activeTab === 'image' && imageProcessing) && (
                   <AiTypingPlaceholder text={activeTab === 'image' ? '小知正在思考…' : '小知正在检索知识库…'} />
                 )}
+              </div>
+            )}
+            {/* 替换成功后的撤销入口：只在替换发生的 Tab 展示，10 分钟内可撤销（刷新后也可恢复） */}
+            {!showHistory && undoReplace && undoReplace.tab === activeTab && (
+              <div className="mt-3">
+                <SaveUndoCard
+                  name={undoReplace.name}
+                  expired={Date.now() - undoReplace.ts > UNDO_REPLACE_TTL_MS}
+                  busy={undoBusy}
+                  onUndo={handleUndoReplace}
+                  onDismiss={dismissUndoReplace}
+                />
               </div>
             )}
           </div>
@@ -12285,6 +14816,8 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
         setupBusy={saveSetupBusy}
         onQuickSetupAndSave={handleQuickSetupAndSave}
         onCreateNode={handleCreateSaveNode}
+        onCreateCategory={handleCreateSaveCategory}
+        onCreateTopic={handleCreateSaveTopic}
         error={imageSaveError}
         errorCancelled={imageSaveCancelled}
         saving={imageSaving}
@@ -12300,7 +14833,12 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
         onSegmentQuick={(mode) => {
           const canExpand = !!saveLatestQa?.expansion
           let next
-          if (saveSourceType === 'qa') {
+          if (saveSourceType === 'expansion') {
+            // 无附件场景：提问 / 知识库回答 / 扩展建议三项，默认勾选提问与扩展建议
+            next = mode === 'clear'
+              ? { latest: false, kbAnswer: false, expansion: false }
+              : { latest: true, kbAnswer: mode === 'all' && saveKbAnswerAvailable, expansion: true }
+          } else if (saveSourceType === 'qa') {
             // 知识问答附件：附件必存，问答摘要 / 最新回答按快捷项切换；扩展建议只在「全选」时带上
             next = mode === 'clear'
               ? { image: true, summary: false, full: false, latest: false, expansion: false }
@@ -12312,8 +14850,12 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
         }}
         hasLatestQa={!!saveLatestQa}
         hasExpansion={!!saveLatestQa?.expansion}
+        hasKbAnswer={saveKbAnswerAvailable}
         sourceType={saveSourceType}
         mode={imageSaveMode}
+        sessionBinding={sessionBinding}
+        appendChoice={appendChoice}
+        onAppendChoiceChange={handleAppendChoiceChange}
         workspaceLabel={
           workspaces.find((w) => w.id === imageSaveForm.workspaceId)?.name
           || currentWorkspace?.name
@@ -12326,6 +14868,17 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, wo
           && !!imageSaveForm.name.trim()
           && saveHasTextSegment
         }
+      />
+
+      {/* 存入前查重：已有相似内容时先确认替换 / 另存 / 取消，避免堆重复条目与重复文章 */}
+      <DuplicateSaveDialog
+        open={!!dupTarget}
+        existingName={dupTarget?.name || ''}
+        diff={dupDiff}
+        busy={imageSaving}
+        onReplace={handleDupReplace}
+        onSaveNew={handleDupSaveNew}
+        onCancel={handleDupCancel}
       />
 
       {/* 对话内附件「预览」弹窗 */}
@@ -12413,6 +14966,8 @@ export default function App() {
   // 避免冷启动/深链时把尚未加载完的空列表误判为无工作空间而弹回总览
   const [workspacesLoaded, setWorkspacesLoaded] = useState(false)
   const [sidebarRefreshSignal, setSidebarRefreshSignal] = useState(0) // 文章/附件变化时 +1，触发 Sidebar 重新拉角标
+  // 专题 / 文章页内容刷新信号：撤销替换等后台写入后 +1，让当前页面重新拉取正文与计数
+  const [contentRefreshSignal, setContentRefreshSignal] = useState(0)
   const mainRef = useRef(null)
   // 文章编辑页离开守卫：ArticleView 编辑时写入 { isEditing, isDirty, isSaving }，卸载/退出编辑后清空
   const leaveGuardRef = useRef(null)
@@ -12449,6 +15004,7 @@ export default function App() {
     if (path === '/p0') return 'p0'
     if (path === '/pending') return 'pending'
     if (path === '/recent') return 'recent'
+    if (path === '/help') return 'help'
     if (path.startsWith('/stage/')) return `stage:${path.split('/')[2]}`
     if (path.startsWith('/topic/')) {
       const parts = path.split('/').filter(Boolean) // ['topic', '00', '01']
@@ -12499,6 +15055,8 @@ export default function App() {
     if (v === 'p0') return '/p0'
     if (v === 'pending') return '/pending'
     if (v === 'recent') return '/recent'
+    if (v === 'help') return '/help'
+    if (v.startsWith('help:')) return `/help?module=${v.split(':')[1]}`
     if (v.startsWith('stage:')) return `/stage/${v.split(':')[1]}`
     if (v.startsWith('topic:')) {
       const [, stageNo, topicNo] = v.split(':')
@@ -12688,7 +15246,7 @@ export default function App() {
       if (token !== switchLockRef.current) return
 
       const stageResourceEntries = (stageResourceRows || [])
-        .filter((r) => r.name || r.file_name)
+        .filter((r) => (r.name || r.file_name) && r.file_type !== 'note')
         .map((r) => ({
           id: r.id,
           nodeId: r.stage_no,
@@ -12703,7 +15261,9 @@ export default function App() {
           view: 'forms',
           downloadable: !!r.file_url,
           // 供「手边表单」等列表标注「未解析正文」
-          hasContent: !!String(r.search_text || '').trim(),
+          hasContent: !!String(r.search_text || '').trim() || !!r.edited_content,
+          hasEdited: !!(r.edited_at || r.edited_content),
+          editedAt: r.edited_at || null,
           source: 'kb_stage_resources',
         }))
       setUploadedForms(stageResourceEntries)
@@ -12908,7 +15468,7 @@ export default function App() {
     try {
       const stageResourceRows = await fetchAllStageResources()
       const stageResourceEntries = (stageResourceRows || [])
-        .filter((r) => r.name || r.file_name)
+        .filter((r) => (r.name || r.file_name) && r.file_type !== 'note')
         .map((r) => ({
           id: r.id,
           nodeId: r.stage_no,
@@ -12923,7 +15483,9 @@ export default function App() {
           view: 'forms',
           downloadable: !!r.file_url,
           // 供「手边表单」等列表标注「未解析正文」
-          hasContent: !!String(r.search_text || '').trim(),
+          hasContent: !!String(r.search_text || '').trim() || !!r.edited_content,
+          hasEdited: !!(r.edited_at || r.edited_content),
+          editedAt: r.edited_at || null,
           source: 'kb_stage_resources',
         }))
       setUploadedForms(stageResourceEntries)
@@ -12982,7 +15544,7 @@ export default function App() {
   }
 
   // AI 图片确认入库后的局部联动：目标工作空间失效缓存；当前工作空间立即刷新目录、手边表单与 P0
-  const handleAIImageSaved = ({ entry, platform, workspaceId, nodeId }) => {
+  const handleAIImageSaved = ({ entry, platform, workspaceId, nodeId, mode = 'create' }) => {
     platformCacheRef.current.delete(platform)
     platformCacheTSRef.current.delete(platform)
     const treeStore = useTreeStore.getState()
@@ -12992,8 +15554,11 @@ export default function App() {
     const isCurrentWorkspace = workspaceId ? workspaceId === currentWorkspace?.id : platform === currentPlatform
     if (!isCurrentWorkspace) return
     setUploadedForms((prev) => [entry, ...prev.filter((f) => f.id !== entry.id)])
-    if (nodeId) treeStore.updateNodeBadge(nodeId, { resourceCount: 1 })
+    // 替换 / 更新不新增资源，目录角标数量不变
+    if (nodeId && mode !== 'update') treeStore.updateNodeBadge(nodeId, { resourceCount: 1 })
     setSidebarRefreshSignal((n) => n + 1)
+    // 存入/追加/另存/更新成功后，立即刷新专题页与文章详情页（文章列表、正文、字数与篇数）
+    setContentRefreshSignal((n) => n + 1)
     refreshOverviewStatsSilent()
   }
 
@@ -13170,7 +15735,7 @@ export default function App() {
     // 工作空间列表尚未完成首次真实拉取时（冷启动/深链首帧）不做判断，
     // 否则会把「加载中的空数组」误当成「确实没有工作空间」，把深链页面弹回总览
     if (!authReady || isInitialLoading || !workspacesLoaded) return
-    if (workspaces.length === 0 && view !== 'overview' && view !== 'admin' && view !== 'admin-users') {
+    if (workspaces.length === 0 && view !== 'overview' && view !== 'admin' && view !== 'admin-users' && view !== 'help' && !view.startsWith('help:')) {
       navigate('overview')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -13193,6 +15758,7 @@ export default function App() {
     if (view === 'admin') return <AdminView user={user} notify={setAppToast} onNavigate={navigate} onWorkspacesChanged={refreshWorkspaces} onCategoriesChanged={refreshOverviewStatsSilent} onWorkspaceDeleted={handleWorkspaceDeleted} />
     if (view === 'admin-users') return <AdminUsersView user={user} notify={setAppToast} onNavigate={navigate} />
     if (view === 'profile') return <ProfileView user={user} notify={setAppToast} onBack={goOverview} onUserUpdated={setUser} />
+    if (view === 'help' || view.startsWith('help:')) return <HelpCenterView user={user} />
     if (view === 'overview') return <OverviewView onNavigate={navigate} formCount={uploadedForms.length} overviewStats={overviewStats} dynamicCategories={dynamicCategories} notify={setAppToast} onWorkspaceCreated={handleCreateWorkspace} isInitialLoading={isInitialLoading} />
     if (view === 'pending')
       return (
@@ -13327,6 +15893,7 @@ export default function App() {
         <TopicView
           stageNo={stageNo}
           topicNo={topicNo}
+          refreshSignal={contentRefreshSignal}
           onBack={() => navigate(backTarget)}
           onNavigate={navigate}
           notify={setAppToast}
@@ -13345,6 +15912,7 @@ export default function App() {
           topicNo={topicNo}
           articleIdx={idxOrCustom}
           articleId={articleId}
+          refreshSignal={contentRefreshSignal}
           onBack={() => navigate(`topic:${stageNo}:${topicNo}`)}
           onNavigate={navigate}
           notify={setAppToast}
@@ -13434,6 +16002,7 @@ export default function App() {
           userId={user.id}
           notify={setAppToast}
           onImageSaved={handleAIImageSaved}
+          onRefreshContent={() => setContentRefreshSignal((n) => n + 1)}
           workspacesLoaded={workspacesLoaded}
           aiReset={aiReset}
         />

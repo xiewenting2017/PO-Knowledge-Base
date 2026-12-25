@@ -109,3 +109,125 @@ export function generateSafePath(category, fileName) {
   const rand = Math.random().toString(36).slice(2, 8)
   return `${category}/${Date.now()}-${rand}.${ext}`
 }
+
+// ============ 附件在线编辑：读取/保存/撤销/恢复/导出编辑后文件 ============
+const EDIT_REQUEST_TIMEOUT_MS = 30000
+
+function editAuthHeaders(extra = {}) {
+  const token = getToken()
+  const headers = { ...extra }
+  if (token) headers.Authorization = `Bearer ${token}`
+  return headers
+}
+
+async function editRequestJson(url, init = {}, fallback = '操作失败') {
+  const resp = await fetchWithTimeout(url, init, EDIT_REQUEST_TIMEOUT_MS)
+  let data = null
+  try { data = await resp.json() } catch {}
+  if (!resp.ok) throw new Error(friendlyError(data?.error ? new Error(data.error) : null, fallback))
+  return data
+}
+
+// 读取编辑状态：GET /api/files/:id/edit
+export async function fetchResourceEdit(id) {
+  if (!id) throw new Error('缺少文件 ID')
+  return editRequestJson(`/api/files/${encodeURIComponent(id)}/edit`, {
+    method: 'GET',
+    headers: editAuthHeaders(),
+  }, '读取编辑状态失败')
+}
+
+// 保存编辑：PUT /api/files/:id/edit
+export async function saveResourceEdit(id, editedContent) {
+  if (!id) throw new Error('缺少文件 ID')
+  return editRequestJson(`/api/files/${encodeURIComponent(id)}/edit`, {
+    method: 'PUT',
+    headers: editAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ editedContent }),
+  }, '保存编辑失败')
+}
+
+// 撤销上次保存：POST /api/files/:id/edit/undo
+export async function undoResourceEdit(id) {
+  if (!id) throw new Error('缺少文件 ID')
+  return editRequestJson(`/api/files/${encodeURIComponent(id)}/edit/undo`, {
+    method: 'POST',
+    headers: editAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: '{}',
+  }, '撤销编辑失败')
+}
+
+// 恢复原文件：POST /api/files/:id/edit/reset
+export async function resetResourceEdit(id) {
+  if (!id) throw new Error('缺少文件 ID')
+  return editRequestJson(`/api/files/${encodeURIComponent(id)}/edit/reset`, {
+    method: 'POST',
+    headers: editAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: '{}',
+  }, '恢复原文件失败')
+}
+
+function parseDownloadFileName(disposition, fallback = 'download') {
+  const value = String(disposition || '')
+  const star = value.match(/filename\*\s*=\s*UTF-8''([^;]+)/i)
+  if (star?.[1]) {
+    try { return decodeURIComponent(star[1].trim().replace(/^"|"$/g, '')) } catch {}
+  }
+  const plain = value.match(/filename\s*=\s*"?([^";]+)"?/i)
+  return plain?.[1]?.trim() || fallback
+}
+
+// 导出编辑后文件：GET /api/files/:id/export
+export async function exportEditedResource(id, fallbackName = 'download') {
+  if (!id) throw new Error('缺少文件 ID')
+  const resp = await fetchWithTimeout(`/api/files/${encodeURIComponent(id)}/export`, {
+    method: 'GET',
+    headers: editAuthHeaders(),
+  }, EDIT_REQUEST_TIMEOUT_MS)
+  if (!resp.ok) {
+    let data = null
+    try { data = await resp.json() } catch {}
+    throw new Error(friendlyError(data?.error ? new Error(data.error) : null, '下载编辑后文件失败'))
+  }
+  const blob = await resp.blob()
+  const fileName = parseDownloadFileName(resp.headers.get('Content-Disposition'), fallbackName)
+  return { blob, fileName }
+}
+
+// 帮助中心媒体上传（仅管理员）：专用接口 /api/admin/help/upload
+// - kind: 'image' | 'video'；支持进度回调 onProgress(0-100)
+// - 图片 ≤10MB、视频 ≤100MB 由后端校验，视频超时放宽到 5 分钟
+const HELP_UPLOAD_TIMEOUT_MS = 300000
+export function uploadHelpMedia(file, { kind = 'image', onProgress } = {}) {
+  return new Promise((resolve, reject) => {
+    if (!file) return reject(new Error('未选择文件'))
+    const form = new FormData()
+    form.append('file', file)
+    form.append('kind', kind)
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', '/api/admin/help/upload')
+    const token = getToken()
+    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+    xhr.timeout = HELP_UPLOAD_TIMEOUT_MS
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && typeof onProgress === 'function') {
+        onProgress(Math.min(100, Math.round((evt.loaded / evt.total) * 100)))
+      }
+    }
+    xhr.onload = () => {
+      let data = null
+      try { data = JSON.parse(xhr.responseText || 'null') } catch {}
+      if (xhr.status >= 200 && xhr.status < 300 && data?.path) {
+        if (typeof onProgress === 'function') onProgress(100)
+        resolve({ path: data.path, url: data.url || '', signedUrl: data.signedUrl || '' })
+      } else {
+        const msg = data?.error || (xhr.status === 403 ? '仅管理员可上传帮助中心媒体' : '上传失败，请稍后重试')
+        reject(new Error(msg))
+      }
+    }
+    xhr.onerror = () => reject(new Error('上传失败：请检查网络或确认后端服务已启动'))
+    xhr.ontimeout = () => reject(new Error(`上传超时（${HELP_UPLOAD_TIMEOUT_MS / 1000} 秒），请检查网络后重试`))
+    xhr.onabort = () => reject(new Error('上传已取消'))
+    xhr.send(form)
+  })
+}

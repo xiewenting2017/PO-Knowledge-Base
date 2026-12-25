@@ -19,6 +19,10 @@ import {
   adminCreateUser,
   adminResetPassword,
   adminSetUserActive,
+  listHelpArticles,
+  listAllHelpArticles,
+  upsertHelpArticle,
+  deleteHelpArticle,
   BUCKET_DIR,
   STORAGE_ROOT,
   PROJECT_ROOT,
@@ -174,6 +178,7 @@ const PROTECTED_PATHS = [
   '/api/templates',
   '/api/auth/update',
   '/api/admin',
+  '/api/help',
 ]
 
 async function requireAuth(req, res, next) {
@@ -361,6 +366,115 @@ app.post('/api/admin/users/:id/status', requireAdmin, async (req, res) => {
 })
 
 // ============================================================
+// 帮助中心：所有登录用户只读已发布内容；仅管理员可保存
+// ============================================================
+
+// 列表：GET /api/help/articles
+app.get('/api/help/articles', async (req, res) => {
+  try {
+    res.json({ articles: await listHelpArticles() })
+  } catch (e) {
+    console.error('[API] /api/help/articles 错误:', e.message)
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// 管理员获取全部帮助模块（含未发布）：GET /api/admin/help/articles
+app.get('/api/admin/help/articles', requireAdmin, async (req, res) => {
+  try {
+    res.json({ articles: await listAllHelpArticles() })
+  } catch (e) {
+    console.error('[API] /api/admin/help/articles 错误:', e.message)
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// 删除帮助模块：DELETE /api/admin/help/articles/:key
+app.delete('/api/admin/help/articles/:key', requireAdmin, async (req, res) => {
+  try {
+    const ok = await deleteHelpArticle(req.params.key)
+    if (!ok) return res.status(404).json({ error: '模块不存在或已被删除' })
+    res.json({ ok: true })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// 保存：POST /api/admin/help/articles  body: { module_key, title, content, media_url, sort_order, is_published }
+app.post('/api/admin/help/articles', requireAdmin, async (req, res) => {
+  try {
+    const article = await upsertHelpArticle(req.body || {}, req.authUser?.id)
+    res.json({ article })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// 帮助中心媒体上传：POST /api/admin/help/upload  multipart: file + kind(image|video)
+// 仅管理员可调用；复用 Supabase Storage（attachments bucket）的 help/ 前缀；不做转码
+const HELP_IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp'])
+const HELP_VIDEO_EXTS = new Set(['mp4', 'webm'])
+const HELP_IMAGE_MAX_MB = 10
+const HELP_VIDEO_MAX_MB = 100
+const HELP_UPLOAD_MIME = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+}
+const helpMediaUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: HELP_VIDEO_MAX_MB * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const ext = (path.extname(normalizeFilename(file.originalname || '')) || '').replace(/^\./, '').toLowerCase()
+    if (!HELP_IMAGE_EXTS.has(ext) && !HELP_VIDEO_EXTS.has(ext)) {
+      return cb(new Error('仅支持 jpg/png/webp 图片或 mp4/webm 视频'))
+    }
+    cb(null, true)
+  },
+})
+
+app.post('/api/admin/help/upload', requireAdmin, (req, res, next) => {
+  helpMediaUpload.single('file')(req, res, (err) => {
+    if (!err) return next()
+    const msg = err.code === 'LIMIT_FILE_SIZE'
+      ? `文件不能超过 ${HELP_VIDEO_MAX_MB}MB，请压缩后重试`
+      : (err.message || '文件上传失败')
+    return res.status(400).json({ error: msg })
+  })
+}, async (req, res) => {
+  try {
+    if (!UPLOADS_ENABLED) return res.status(503).json({ error: '当前环境未启用文件上传' })
+    if (!req.file) return res.status(400).json({ error: '未收到文件' })
+    const kind = String(req.body?.kind || '').trim().toLowerCase()
+    const ext = (path.extname(normalizeFilename(req.file.originalname || '')) || '').replace(/^\./, '').toLowerCase()
+    const isImage = HELP_IMAGE_EXTS.has(ext)
+    const isVideo = HELP_VIDEO_EXTS.has(ext)
+    if (!isImage && !isVideo) return res.status(400).json({ error: '仅支持 jpg/png/webp 图片或 mp4/webm 视频' })
+    if (kind && kind !== 'image' && kind !== 'video') return res.status(400).json({ error: '上传类型不正确' })
+    if (kind === 'image' && !isImage) return res.status(400).json({ error: '上传图片仅支持 jpg/png/webp' })
+    if (kind === 'video' && !isVideo) return res.status(400).json({ error: '上传视频仅支持 mp4/webm' })
+    if (isImage && req.file.size > HELP_IMAGE_MAX_MB * 1024 * 1024) {
+      return res.status(400).json({ error: `图片不能超过 ${HELP_IMAGE_MAX_MB}MB，请压缩后重试` })
+    }
+    const rand = Math.random().toString(36).slice(2, 10)
+    const objectPath = `help/${Date.now()}-${rand}.${ext}`
+    const saved = await storageSave(objectPath, req.file.buffer, HELP_UPLOAD_MIME[ext] || req.file.mimetype)
+    let signedUrl = ''
+    try {
+      signedUrl = (await createSignedFileUrl(saved.path)).url
+    } catch (signErr) {
+      console.warn('[help-upload] 生成预览签名失败:', signErr?.message)
+    }
+    res.json({ path: saved.path, url: saved.url, signedUrl })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// ============================================================
 // 本地文件存储 API（替代 Supabase Storage）
 // ============================================================
 
@@ -434,6 +548,8 @@ app.post('/api/storage/remove', async (req, res) => {
 app.post('/api/storage/sign', async (req, res) => {
   try {
     const storagePath = normalizeStoragePath(req.body?.path)
+    // 帮助中心媒体（help/ 前缀）为全局只读内容：登录用户均可获取短期访问地址
+    if (storagePath.startsWith('help/')) return res.json(await createSignedFileUrl(storagePath))
     const userId = String(req.authUser?.id || '')
     const { rows } = await query(
       `SELECT 1 FROM kb_stage_resources WHERE user_id = $1 AND storage_path = $2
@@ -579,6 +695,360 @@ app.get('/api/files/:id', async (req, res) => {
     res.setHeader('Content-Type', FILE_MIME_BY_EXT[ext] || 'application/octet-stream')
     res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(name)}`)
     fs.createReadStream(full).pipe(res)
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// ============ 附件在线编辑：持久化编辑结构 + 导出编辑后文件 ============
+// 说明：
+//   - 原始文件仍保留在 Storage，不覆盖 file_url / storage_path
+//   - edited_content 存编辑后的表格/文本 JSON；search_text 同步更新，供现有检索使用
+//   - edit_history 保存最近 5 版快照，支持撤销；original_search_text 支持恢复原文件
+const EDIT_MAX_JSON_BYTES = 5 * 1024 * 1024
+const EDIT_MAX_ROWS = 5000
+const EDIT_MAX_COLS = 200
+const EDIT_MAX_CELLS = 50000
+const EDIT_MAX_TEXT_LENGTH = 2 * 1024 * 1024
+const EDIT_HISTORY_LIMIT = 5
+
+function stageResourceFileName(row) {
+  return String(row?.file_name || row?.name || 'file')
+}
+
+function stageResourceExt(row) {
+  const fileName = String(row?.file_name || '').trim()
+  if (fileName.includes('.')) return fileName.split('.').pop().toLowerCase().replace(/^\./, '')
+  const name = String(row?.name || '').trim()
+  if (name.includes('.')) return name.split('.').pop().toLowerCase().replace(/^\./, '')
+  return String(row?.file_type || '').toLowerCase().replace(/^\./, '')
+}
+
+function editableKindFromExt(ext) {
+  if (ext === 'xlsx' || ext === 'xls') return 'xlsx'
+  if (ext === 'csv') return 'csv'
+  if (ext === 'md' || ext === 'txt') return 'text'
+  return ''
+}
+
+function parseJsonValue(value) {
+  if (value == null || value === '') return null
+  if (typeof value === 'object') return value
+  try { return JSON.parse(String(value)) } catch { return null }
+}
+
+function parseEditHistory(value) {
+  const parsed = parseJsonValue(value)
+  return Array.isArray(parsed) ? parsed.filter((item) => item && typeof item === 'object') : []
+}
+
+function normalizeEditedContent(raw, row) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('编辑内容格式错误')
+  const ext = stageResourceExt(row)
+  const kind = editableKindFromExt(ext)
+  if (!kind) throw new Error('该文件类型不支持在线编辑')
+  if (raw.kind && raw.kind !== kind) throw new Error('编辑内容类型与文件类型不一致')
+
+  const base = {
+    version: 1,
+    kind,
+    fileExt: ext,
+    fileName: stageResourceFileName(row),
+    updatedAt: new Date().toISOString(),
+  }
+  if (kind === 'text') {
+    if (typeof raw.text !== 'string') throw new Error('正文内容格式错误')
+    if (raw.text.length > EDIT_MAX_TEXT_LENGTH) throw new Error('正文内容过大，请精简后保存')
+    return { ...base, sheets: [], text: raw.text }
+  }
+
+  const rawSheets = Array.isArray(raw.sheets) && raw.sheets.length ? raw.sheets : [{ name: 'Sheet1', rows: [] }]
+  if (rawSheets.length > 20) throw new Error('工作表数量过多，最多支持 20 个')
+  let totalCells = 0
+  const sheets = rawSheets.map((sheet, si) => {
+    if (!sheet || typeof sheet !== 'object' || Array.isArray(sheet)) throw new Error('工作表内容格式错误')
+    const rawRows = Array.isArray(sheet.rows) ? sheet.rows : []
+    if (rawRows.length > EDIT_MAX_ROWS) throw new Error(`表格行数过多，最多支持 ${EDIT_MAX_ROWS} 行`)
+    const rows = rawRows.map((r) => {
+      if (!Array.isArray(r)) throw new Error('表格行格式错误')
+      if (r.length > EDIT_MAX_COLS) throw new Error(`表格列数过多，最多支持 ${EDIT_MAX_COLS} 列`)
+      totalCells += r.length
+      return r.map((c) => (c == null ? '' : String(c)))
+    })
+    if (totalCells > EDIT_MAX_CELLS) throw new Error(`表格内容过大，最多支持 ${EDIT_MAX_CELLS} 个单元格`)
+    return { name: String(sheet.name || `Sheet${si + 1}`).slice(0, 80), rows }
+  })
+  return { ...base, sheets, text: null }
+}
+
+function buildEditedSearchText(content) {
+  if (!content) return ''
+  if (content.kind === 'text') return String(content.text || '').trim()
+  const sheets = Array.isArray(content.sheets) ? content.sheets : []
+  return sheets
+    .map((sheet) => (Array.isArray(sheet?.rows) ? sheet.rows : [])
+      .map((row) => (Array.isArray(row) ? row : []).map((c) => (c == null ? '' : String(c))).join('\t'))
+      .join('\n'))
+    .filter((t) => t.trim())
+    .join('\n\n')
+    .trim()
+}
+
+function editedExportStamp(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
+}
+
+function safeEditedBaseName(row, content) {
+  const raw = String(content?.fileName || stageResourceFileName(row) || 'file')
+  const noExt = raw.replace(/\.[^.]+$/, '') || 'file'
+  return noExt.replace(/[\\/:*?"<>|]/g, '_')
+}
+
+function buildEditedCsv(content) {
+  const rows = Array.isArray(content?.sheets?.[0]?.rows) ? content.sheets[0].rows : []
+  const escapeCell = (cell) => {
+    const s = cell == null ? '' : String(cell)
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+  }
+  return rows.map((row) => (Array.isArray(row) ? row : []).map(escapeCell).join(',')).join('\r\n')
+}
+
+async function buildEditedXlsxBuffer(content) {
+  const mod = await import('exceljs')
+  const ExcelJS = mod.default || mod
+  const wb = new ExcelJS.Workbook()
+  const sheets = Array.isArray(content?.sheets) && content.sheets.length ? content.sheets : [{ name: 'Sheet1', rows: [] }]
+  const usedNames = new Set()
+  sheets.forEach((sheet, index) => {
+    let name = String(sheet?.name || `Sheet${index + 1}`).replace(/[\\/?*[\]:]/g, ' ').trim().slice(0, 31) || `Sheet${index + 1}`
+    let candidate = name
+    let suffix = 1
+    while (usedNames.has(candidate.toLowerCase())) {
+      const trimmed = name.slice(0, 31 - String(suffix).length - 1)
+      candidate = `${trimmed}(${suffix})`
+      suffix += 1
+    }
+    usedNames.add(candidate.toLowerCase())
+    const ws = wb.addWorksheet(candidate)
+    const rows = Array.isArray(sheet?.rows) ? sheet.rows : []
+    rows.forEach((row) => ws.addRow(Array.isArray(row) ? row : []))
+  })
+  const arrayBuffer = await wb.xlsx.writeBuffer()
+  return Buffer.from(arrayBuffer)
+}
+
+async function loadStageResourceForRequest(id, req) {
+  const supabaseMode = isSupabaseStorage()
+  const { rows } = await query(
+    supabaseMode
+      ? 'SELECT * FROM kb_stage_resources WHERE id = $1 AND user_id = $2'
+      : 'SELECT * FROM kb_stage_resources WHERE id = $1',
+    supabaseMode ? [id, String(req.authUser?.id || '')] : [id],
+  )
+  return rows[0] || null
+}
+
+function withOwnerFilter(req, params) {
+  if (!isSupabaseStorage()) return { clause: '', params }
+  return {
+    clause: ` AND user_id = $${params.length + 1}`,
+    params: [...params, String(req.authUser?.id || '')],
+  }
+}
+
+function editStateResponse(row) {
+  const content = parseJsonValue(row?.edited_content)
+  const history = parseEditHistory(row?.edit_history)
+  return {
+    hasEdits: !!content,
+    editedContent: content,
+    editedAt: row?.edited_at || null,
+    searchText: row?.search_text || '',
+    canUndo: history.length > 0,
+    historyCount: history.length,
+  }
+}
+
+// 读取编辑状态：GET /api/files/:id/edit
+app.get('/api/files/:id/edit', async (req, res) => {
+  try {
+    const row = await loadStageResourceForRequest(String(req.params.id || '').trim(), req)
+    if (!row) return res.status(404).json({ error: '文件记录不存在或无权访问' })
+    res.json(editStateResponse(row))
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// 保存编辑：PUT /api/files/:id/edit  body: { editedContent }
+app.put('/api/files/:id/edit', async (req, res) => {
+  try {
+    const row = await loadStageResourceForRequest(String(req.params.id || '').trim(), req)
+    if (!row) return res.status(404).json({ error: '文件记录不存在或无权访问' })
+
+    let content
+    try {
+      content = normalizeEditedContent(req.body?.editedContent, row)
+    } catch (err) {
+      return res.status(400).json({ error: err.message })
+    }
+    const contentJson = JSON.stringify(content)
+    if (Buffer.byteLength(contentJson, 'utf8') > EDIT_MAX_JSON_BYTES) {
+      return res.status(413).json({ error: '编辑内容过大，请精简后保存' })
+    }
+
+    const searchText = buildEditedSearchText(content)
+    const prevContent = parseJsonValue(row.edited_content)
+    const prevSearchText = row.search_text == null ? '' : String(row.search_text)
+    const history = parseEditHistory(row.edit_history)
+    history.push({
+      editedContent: prevContent,
+      editedAt: row.edited_at || null,
+      searchText: prevSearchText,
+      savedAt: new Date().toISOString(),
+    })
+    const nextHistory = history.slice(-EDIT_HISTORY_LIMIT)
+    const originalSearchText = row.original_search_text != null ? row.original_search_text : prevSearchText
+    const now = new Date().toISOString()
+
+    const { clause, params } = withOwnerFilter(req, [
+      contentJson,
+      now,
+      JSON.stringify(nextHistory),
+      originalSearchText,
+      searchText || null,
+      row.id,
+    ])
+    const { rows } = await query(
+      `UPDATE kb_stage_resources
+       SET edited_content = $1, edited_at = $2, edit_history = $3, original_search_text = $4, search_text = $5
+       WHERE id = $6${clause}
+       RETURNING id, edited_at, search_text`,
+      params,
+    )
+    res.json({
+      ok: true,
+      id: rows[0]?.id || row.id,
+      hasEdits: true,
+      editedContent: content,
+      editedAt: rows[0]?.edited_at || now,
+      searchText: rows[0]?.search_text || '',
+      canUndo: nextHistory.length > 0,
+      historyCount: nextHistory.length,
+    })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// 撤销上次保存：POST /api/files/:id/edit/undo
+app.post('/api/files/:id/edit/undo', async (req, res) => {
+  try {
+    const row = await loadStageResourceForRequest(String(req.params.id || '').trim(), req)
+    if (!row) return res.status(404).json({ error: '文件记录不存在或无权访问' })
+
+    const history = parseEditHistory(row.edit_history)
+    if (!history.length) return res.status(400).json({ error: '没有可撤销的编辑版本' })
+
+    const snapshot = history.pop()
+    const prevContent = snapshot.editedContent == null ? null : JSON.stringify(snapshot.editedContent)
+    const prevSearchText = snapshot.searchText == null ? null : String(snapshot.searchText)
+    const prevEditedAt = snapshot.editedAt || null
+    const { clause, params } = withOwnerFilter(req, [
+      prevContent,
+      prevEditedAt,
+      JSON.stringify(history),
+      prevSearchText,
+      row.id,
+    ])
+    const { rows } = await query(
+      `UPDATE kb_stage_resources
+       SET edited_content = $1, edited_at = $2, edit_history = $3, search_text = $4
+       WHERE id = $5${clause}
+       RETURNING *`,
+      params,
+    )
+    const updated = rows[0] || { ...row, edited_content: prevContent, edited_at: prevEditedAt, edit_history: JSON.stringify(history), search_text: prevSearchText }
+    res.json({ ok: true, ...editStateResponse(updated) })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// 恢复原文件：POST /api/files/:id/edit/reset
+app.post('/api/files/:id/edit/reset', async (req, res) => {
+  try {
+    const row = await loadStageResourceForRequest(String(req.params.id || '').trim(), req)
+    if (!row) return res.status(404).json({ error: '文件记录不存在或无权访问' })
+
+    const history = parseEditHistory(row.edit_history)
+    const prevContent = parseJsonValue(row.edited_content)
+    if (prevContent) {
+      history.push({
+        editedContent: prevContent,
+        editedAt: row.edited_at || null,
+        searchText: row.search_text == null ? '' : String(row.search_text),
+        savedAt: new Date().toISOString(),
+      })
+    }
+    const nextHistory = history.slice(-EDIT_HISTORY_LIMIT)
+    const originalSearchText = row.original_search_text != null
+      ? row.original_search_text
+      : (row.search_text == null ? null : String(row.search_text))
+    const { clause, params } = withOwnerFilter(req, [
+      JSON.stringify(nextHistory),
+      originalSearchText || null,
+      row.id,
+    ])
+    const { rows } = await query(
+      `UPDATE kb_stage_resources
+       SET edited_content = NULL, edited_at = NULL, edit_history = $1, search_text = $2
+       WHERE id = $3${clause}
+       RETURNING *`,
+      params,
+    )
+    const updated = rows[0] || { ...row, edited_content: null, edited_at: null, edit_history: JSON.stringify(nextHistory), search_text: originalSearchText || null }
+    res.json({ ok: true, ...editStateResponse(updated) })
+  } catch (e) {
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// 导出编辑后文件：GET /api/files/:id/export
+app.get('/api/files/:id/export', async (req, res) => {
+  try {
+    const row = await loadStageResourceForRequest(String(req.params.id || '').trim(), req)
+    if (!row) return res.status(404).json({ error: '文件记录不存在或无权访问' })
+
+    const content = parseJsonValue(row.edited_content)
+    if (!content) return res.status(409).json({ error: '尚未保存编辑内容，请先编辑并保存' })
+
+    const kind = content.kind || editableKindFromExt(stageResourceExt(row))
+    let buffer
+    let outExt
+    let contentType
+    if (kind === 'xlsx') {
+      buffer = await buildEditedXlsxBuffer(content)
+      outExt = 'xlsx'
+      contentType = FILE_MIME_BY_EXT.xlsx
+    } else if (kind === 'csv') {
+      buffer = Buffer.from(`\uFEFF${buildEditedCsv(content)}`, 'utf8')
+      outExt = 'csv'
+      contentType = FILE_MIME_BY_EXT.csv
+    } else if (kind === 'text') {
+      buffer = Buffer.from(String(content.text || ''), 'utf8')
+      outExt = content.fileExt === 'md' ? 'md' : (content.fileExt === 'txt' ? 'txt' : (stageResourceExt(row) || 'txt'))
+      contentType = outExt === 'md' ? FILE_MIME_BY_EXT.md : FILE_MIME_BY_EXT.txt
+    } else {
+      return res.status(400).json({ error: '该文件类型不支持导出编辑后文件' })
+    }
+
+    const outName = `${safeEditedBaseName(row, content)}_已编辑_${editedExportStamp()}.${outExt}`
+    res.setHeader('Content-Type', contentType)
+    res.setHeader('Content-Length', buffer.length)
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(outName)}`)
+    res.end(buffer)
   } catch (e) {
     res.status(500).json({ error: e.message })
   }
@@ -1062,6 +1532,88 @@ async function ragCallLlm({ apiKey, llmUrl, model, systemPrompt, question, histo
     return { ok: false, reason: isTimeout ? 'TIMEOUT' : 'FETCH_FAILED', content: '' }
   }
 }
+
+// ============ 文章「AI 一键整理」：多轮问答 / 扩展内容 → 结构化正文 ============
+// 独立于 RAG 检索主链路（不改 /api/ai/rag-answer）；失败时返回 ok:false，由前端降级为本地规则整理
+const AI_ORGANIZE_TIMEOUT_MS = 20000
+const AI_ORGANIZE_PROMPT = [
+  '你是产品经理的知识库编辑助手。用户会把一篇由多轮「用户提问 + 扩展建议」沉淀的文章交给你，请整理成结构化正文。',
+  '【整理规则】',
+  '1. 只能使用原文已有的信息，禁止编造新的事实、数字、案例或来源。',
+  '2. 保留每一轮的用户提问；把多轮内容按主题合并去重，形成清晰的小节。',
+  '3. 来自「扩展建议/非知识库内容」的部分必须保留「非知识库内容」标注，不能与知识库事实混写。',
+  '4. 只输出 HTML 片段，仅允许 <h2> <h3> <p> <ul> <li> <ol> <strong> <blockquote>；不要输出 <html> <body> <script> <style>，不要输出 Markdown 代码块。',
+  '5. 结构建议：先用 <h2>核心结论</h2> 给 2-4 条要点，再用 <h2>分轮问答整理</h2> 按轮次或主题展开（<h3>问题：…</h3> + 要点列表）。',
+  '6. 保持原文语言（中文）。',
+].join('\n')
+
+function stripOrganizeHtml(html) {
+  return String(html || '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<\/(p|h[1-6]|li|blockquote)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+app.post('/api/ai/organize-article', async (req, res) => {
+  const title = String(req.body?.title || '').trim()
+  const content = String(req.body?.content || '').trim()
+  if (!content) return res.status(400).json({ ok: false, reason: 'EMPTY_CONTENT' })
+  const apiKey = process.env.LLM_API_KEY
+  const baseUrl = (process.env.LLM_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, '')
+  const model = process.env.LLM_MODEL || 'deepseek-chat'
+  if (!apiKey) {
+    console.error('[ai/organize-article] 整理未执行：LLM_API_KEY 未配置')
+    return res.json({ ok: false, reason: 'LLM_KEY_MISSING' })
+  }
+  const t0 = Date.now()
+  const question = `文章标题：${title || '未命名'}\n\n文章正文：\n${content.slice(0, 12000)}`
+  const r = await ragCallLlm({
+    apiKey,
+    llmUrl: `${baseUrl}/chat/completions`,
+    model,
+    systemPrompt: AI_ORGANIZE_PROMPT,
+    question,
+    history: [],
+    stream: false,
+    timeoutMs: AI_ORGANIZE_TIMEOUT_MS,
+  })
+  if (!r.ok) {
+    console.warn('[ai/organize-article] 整理失败:', { reason: r.reason, 耗时ms: Date.now() - t0 })
+    return res.json({ ok: false, reason: r.reason || 'LLM_FAILED' })
+  }
+  // 剥掉模型可能包裹的代码块围栏与危险标签/事件属性
+  let contentHtml = String(r.content || '').trim()
+    .replace(/^```(?:html)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/\son\w+\s*=\s*"[^"]*"/gi, '')
+    .replace(/\son\w+\s*=\s*'[^']*'/gi, '')
+    .replace(/javascript:/gi, '')
+    .trim()
+  const searchText = stripOrganizeHtml(contentHtml)
+  if (!searchText) {
+    console.warn('[ai/organize-article] 整理结果为空:', { 耗时ms: Date.now() - t0 })
+    return res.json({ ok: false, reason: 'EMPTY' })
+  }
+  const summary = searchText.slice(0, 120)
+  console.log('[ai/organize-article] 整理完成:', { 原始字数: content.length, 整理后字数: searchText.length, 耗时ms: Date.now() - t0 })
+  return res.json({
+    ok: true,
+    mode: 'llm',
+    contentHtml,
+    searchText,
+    summary,
+    wordCount: searchText.length,
+  })
+})
 
 // ============ 图片视觉理解（VLM，OpenAI 兼容；与 DeepSeek RAG 主链路完全独立） ============
 // 环境变量仅后端读取：VLM_API_KEY / VLM_BASE_URL / VLM_MODEL

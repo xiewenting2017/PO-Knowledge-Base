@@ -508,6 +508,114 @@ export async function adminSetUserActive(userId, isActive, operatorId) {
   return adminUserRow(res.rows[0])
 }
 
+// ============ 帮助中心（kb_help_articles） ============
+// 仅通过专用接口读写：该表不加入 ALLOWED_TABLES，避免普通用户经通用 /api/db 绕过管理员校验
+function normalizeHelpRow(row) {
+  if (!row) return null
+  let content = row.content
+  if (typeof content === 'string') {
+    try { content = JSON.parse(content) } catch { content = {} }
+  }
+  return {
+    id: row.id,
+    module_key: row.module_key,
+    title: row.title,
+    content: content && typeof content === 'object' && !Array.isArray(content) ? content : {},
+    media_url: row.media_url || '',
+    screenshot_url: row.screenshot_url || '',
+    video_url: row.video_url || '',
+    video_caption: row.video_caption || '',
+    video_duration: row.video_duration || '',
+    sort_order: Number(row.sort_order) || 0,
+    is_published: row.is_published !== false,
+    updated_by: row.updated_by || '',
+    updated_at: row.updated_at,
+    created_at: row.created_at,
+  }
+}
+
+/** 已发布的帮助模块列表（按 sort_order 升序） */
+export async function listHelpArticles() {
+  const res = await pool.query(
+    `SELECT id, module_key, title, content, media_url, screenshot_url, video_url, video_caption, video_duration,
+            sort_order, is_published, updated_by, updated_at, created_at
+     FROM kb_help_articles
+     WHERE is_published = TRUE
+     ORDER BY sort_order ASC, created_at ASC`,
+  )
+  return res.rows.map(normalizeHelpRow)
+}
+
+/** 全部帮助模块列表（含未发布，仅管理员使用） */
+export async function listAllHelpArticles() {
+  const res = await pool.query(
+    `SELECT id, module_key, title, content, media_url, screenshot_url, video_url, video_caption, video_duration,
+            sort_order, is_published, updated_by, updated_at, created_at
+     FROM kb_help_articles
+     ORDER BY sort_order ASC, created_at ASC`,
+  )
+  return res.rows.map(normalizeHelpRow)
+}
+
+/** 管理员保存帮助模块（按 module_key upsert），写入 updated_by / updated_at */
+export async function upsertHelpArticle({
+  module_key,
+  title,
+  content,
+  media_url,
+  screenshot_url,
+  video_url,
+  video_caption,
+  video_duration,
+  sort_order,
+  is_published,
+} = {}, operatorId) {
+  const key = String(module_key || '').trim()
+  if (!/^[a-z0-9_-]{1,40}$/i.test(key)) throw new Error('非法的模块标识')
+  const t = String(title || '').trim()
+  if (!t) throw new Error('标题不能为空')
+  if (t.length > 80) throw new Error('标题不能超过 80 字')
+  const payload = content && typeof content === 'object' && !Array.isArray(content) ? content : {}
+  const payloadText = JSON.stringify(payload)
+  if (payloadText.length > 200000) throw new Error('内容过大（上限 200KB）')
+  const clip = (v) => String(v || '').trim().slice(0, 1000)
+  const media = clip(media_url)
+  const screenshot = clip(screenshot_url)
+  const video = clip(video_url)
+  const videoCap = String(video_caption || '').trim().slice(0, 200)
+  const videoDur = String(video_duration || '').trim().slice(0, 40)
+  const order = Number.isFinite(Number(sort_order)) ? Math.trunc(Number(sort_order)) : 0
+  const published = is_published !== false
+  const res = await pool.query(
+    `INSERT INTO kb_help_articles
+       (module_key, title, content, media_url, screenshot_url, video_url, video_caption, video_duration, sort_order, is_published, updated_by, updated_at)
+     VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9, $10, $11, now())
+     ON CONFLICT (module_key) DO UPDATE SET
+       title = EXCLUDED.title,
+       content = EXCLUDED.content,
+       media_url = EXCLUDED.media_url,
+       screenshot_url = EXCLUDED.screenshot_url,
+       video_url = EXCLUDED.video_url,
+       video_caption = EXCLUDED.video_caption,
+       video_duration = EXCLUDED.video_duration,
+       sort_order = EXCLUDED.sort_order,
+       is_published = EXCLUDED.is_published,
+       updated_by = EXCLUDED.updated_by,
+       updated_at = now()
+     RETURNING *`,
+    [key, t, payloadText, media || null, screenshot || null, video || null, videoCap || null, videoDur || null, order, published, operatorId || null],
+  )
+  return normalizeHelpRow(res.rows[0])
+}
+
+/** 管理员删除帮助模块（按 module_key） */
+export async function deleteHelpArticle(moduleKey) {
+  const key = String(moduleKey || '').trim()
+  if (!/^[a-z0-9_-]{1,40}$/i.test(key)) throw new Error('非法的模块标识')
+  const res = await pool.query('DELETE FROM kb_help_articles WHERE module_key = $1 RETURNING id', [key])
+  return res.rowCount > 0
+}
+
 // ============ 本地文件存储（替代 Supabase Storage） ============
 
 export function safeStoragePath(objectPath) {

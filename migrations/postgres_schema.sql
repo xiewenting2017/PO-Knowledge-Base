@@ -204,3 +204,7 @@ CREATE TABLE IF NOT EXISTS kb_storage_purge_queue (
 -- 12. 与 SQLite 现网对齐的增量列（幂等；SQLite 曾用 ALTER 补齐）
 ALTER TABLE kb_stage_resources ADD COLUMN IF NOT EXISTS search_text TEXT;  -- 附件正文/表格文本，供 AI 助手检索
 ALTER TABLE kb_stage_resources ADD COLUMN IF NOT EXISTS tags TEXT;         -- P0 必查资源标记，与 kb_articles.tags 语义一致
+ALTER TABLE kb_stage_resources ADD COLUMN IF NOT EXISTS edited_content TEXT;         -- 在线编辑后的表格/文本结构 JSON
+ALTER TABLE kb_stage_resources ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ;       -- 最近一次保存编辑的时间
+ALTER TABLE kb_stage_resources ADD COLUMN IF NOT EXISTS edit_history TEXT;           -- 旧版本快照 JSON 数组，用于撤销
+ALTER TABLE kb_stage_resources ADD COLUMN IF NOT EXISTS original_search_text TEXT;   -- 首次编辑前的 search_text，用于恢复原文件

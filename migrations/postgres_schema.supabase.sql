@@ -110,6 +110,7 @@ CREATE TABLE IF NOT EXISTS kb_articles (
   attachment_url  TEXT,
   attachment_name TEXT,
   embedding       TEXT,
+  ai_conversation_id TEXT,
   is_deleted      BOOLEAN NOT NULL DEFAULT false,
   deleted_at      TIMESTAMPTZ,
   created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -118,6 +119,7 @@ CREATE TABLE IF NOT EXISTS kb_articles (
 CREATE INDEX IF NOT EXISTS idx_kb_articles_topic ON kb_articles(topic_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_kb_articles_platform ON kb_articles(platform);
 CREATE INDEX IF NOT EXISTS idx_kb_articles_user ON kb_articles(user_id);
+CREATE INDEX IF NOT EXISTS idx_kb_articles_ai_conv ON kb_articles(ai_conversation_id);
 
 -- 6. 阶段配套资源
 CREATE TABLE IF NOT EXISTS kb_stage_resources (
@@ -132,6 +134,7 @@ CREATE TABLE IF NOT EXISTS kb_stage_resources (
   file_url     TEXT,
   storage_path TEXT,
   category     TEXT DEFAULT '其他分类',
+  ai_conversation_id TEXT,
   is_deleted   BOOLEAN NOT NULL DEFAULT false,
   deleted_at   TIMESTAMPTZ,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -139,6 +142,7 @@ CREATE TABLE IF NOT EXISTS kb_stage_resources (
 CREATE INDEX IF NOT EXISTS idx_kb_stage_resources_stage ON kb_stage_resources(stage_no, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_kb_stage_resources_platform ON kb_stage_resources(platform);
 CREATE INDEX IF NOT EXISTS idx_kb_stage_resources_user ON kb_stage_resources(user_id);
+CREATE INDEX IF NOT EXISTS idx_kb_stage_resources_ai_conv ON kb_stage_resources(ai_conversation_id);
 
 -- 7. 通用条目
 CREATE TABLE IF NOT EXISTS kb_entries (

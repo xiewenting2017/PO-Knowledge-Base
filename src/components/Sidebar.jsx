@@ -150,6 +150,9 @@ function buildTree(nodes) {
   return roots.sort((a, b) => a.sort_order - b.sort_order)
 }
 
+// 当前已打开的目录「⋯」菜单关闭函数：保证同一时刻只存在一个菜单
+let activeNodeMenuCloser = null
+
 // ============ 单个树节点行（含 hover 菜单 / 内联编辑 / 拖拽） ============
 function TreeNodeRow({
   node,
@@ -172,6 +175,7 @@ function TreeNodeRow({
   const confirm = useConfirm()
   const inputRef = useRef(null)
   const menuBtnRef = useRef(null)
+  const menuRef = useRef(null)
   const [menuPos, setMenuPos] = useState(null) // 「⋯」下拉菜单的 fixed 坐标（Portal 到 body）
   const rowRef = useRef(null)
   const [guidePos, setGuidePos] = useState(null) // 引导气泡的 fixed 坐标（Portal 到 body，避免被目录树滚动区裁切）
@@ -345,6 +349,39 @@ function TreeNodeRow({
   // 系统节点（is_system=true）只允许"新增子目录"，不允许重命名/删除/同级新增
   const locked = node.is_system
 
+  // 目录菜单：点击外部 / Esc / 滚动 / 缩放 / 路由切换时关闭，并保证只存在一个菜单
+  useEffect(() => {
+    if (!menuOpen) return
+    const close = () => setMenuOpen(false)
+    activeNodeMenuCloser = close
+    const onDocMouseDown = (e) => {
+      const target = e.target
+      if (menuRef.current?.contains(target)) return
+      if (menuBtnRef.current?.contains(target)) return
+      close()
+    }
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') close()
+    }
+    const onScrollOrResize = () => close()
+    document.addEventListener('mousedown', onDocMouseDown, true)
+    document.addEventListener('keydown', onKeyDown)
+    window.addEventListener('scroll', onScrollOrResize, true)
+    window.addEventListener('resize', onScrollOrResize)
+    return () => {
+      document.removeEventListener('mousedown', onDocMouseDown, true)
+      document.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('scroll', onScrollOrResize, true)
+      window.removeEventListener('resize', onScrollOrResize)
+      if (activeNodeMenuCloser === close) activeNodeMenuCloser = null
+    }
+  }, [menuOpen, menuPos])
+
+  // 路由切换（节点/专题/文章）时收起菜单
+  useEffect(() => {
+    setMenuOpen(false)
+  }, [activeView])
+
   // 外部触发重命名（如 AI 助手「去修改目录名称」派发 kb-open-rename-node）：直接打开该目录的重命名输入框
   useEffect(() => {
     const onOpenRename = (e) => {
@@ -466,6 +503,8 @@ function TreeNodeRow({
             onPointerDown={(e) => e.stopPropagation()}
             onClick={() => {
               if (!menuOpen) {
+                // 打开本菜单前先关闭其他目录已打开的菜单
+                activeNodeMenuCloser?.()
                 const rect = menuBtnRef.current?.getBoundingClientRect()
                 if (rect) {
                   const menuWidth = 144 // w-36 = 9rem
@@ -488,6 +527,7 @@ function TreeNodeRow({
           </button>
           {menuOpen && menuPos && createPortal(
             <div
+              ref={menuRef}
               className="fixed z-[9999] w-36 rounded-lg border border-gray-200 bg-white py-1 shadow-lg"
               style={{ top: menuPos.top, left: menuPos.left }}
             >
@@ -1000,6 +1040,13 @@ export function PlatformSwitcher({ onHome }) {
 // ============ Sidebar 主组件 ============
 export default function Sidebar({ activeView, onNavigate, search, onSearch, notify, formCount, overviewStats, refreshSignal, switching = false }) {
   const { currentPlatform, currentWorkspace, workspaces, createWorkspace } = usePlatform()
+  // /help 路由下主菜单默认收起：进入帮助中心时自动收起，离开后自动恢复原展开状态
+  const isHelpView = activeView === 'help' || String(activeView || '').startsWith('help:')
+  const [helpMenuOpen, setHelpMenuOpen] = useState(false)
+  useEffect(() => {
+    if (isHelpView) setHelpMenuOpen(false)
+  }, [isHelpView])
+  const menuCollapsed = isHelpView && !helpMenuOpen
   const [collapsed, setCollapsed] = useState(() => new Set())
   const [expandedStages, setExpandedStages] = useState(() => new Set())
   const [expandedTree, setExpandedTree] = useState(() => new Set())
@@ -1273,8 +1320,44 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
     }
   }
 
+  // 帮助中心下主菜单收起：只保留展开按钮，展开后恢复完整菜单
+  if (menuCollapsed) {
+    return (
+      <aside className="flex h-full w-[56px] shrink-0 flex-col items-center border-r border-gray-200 bg-white py-3">
+        <button
+          type="button"
+          onClick={() => setHelpMenuOpen(true)}
+          title="展开主菜单"
+          aria-label="展开主菜单"
+          className="flex h-9 w-9 items-center justify-center rounded-lg text-gray-500 transition hover:bg-gray-100 hover:text-gray-800"
+        >
+          <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2" />
+            <line x1="9" y1="3" x2="9" y2="21" />
+          </svg>
+        </button>
+      </aside>
+    )
+  }
+
   return (
     <aside className="flex h-full w-[260px] shrink-0 flex-col border-r border-gray-200 bg-white">
+      {isHelpView && (
+        <div className="flex justify-end px-3 pt-2">
+          <button
+            type="button"
+            onClick={() => setHelpMenuOpen(false)}
+            title="收起主菜单"
+            aria-label="收起主菜单"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 transition hover:bg-gray-100 hover:text-gray-700"
+          >
+            <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <line x1="9" y1="3" x2="9" y2="21" />
+            </svg>
+          </button>
+        </div>
+      )}
       {/* Logo + 多端切换 */}
       <PlatformSwitcher onHome={() => onNavigate('overview')} />
 

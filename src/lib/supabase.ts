@@ -404,6 +404,38 @@ export async function adminSetUserActive(id, isActive) {
 }
 
 // ============================================================
+// 帮助中心（kb_help_articles）
+// 读：所有登录用户；写：仅管理员（后端 requireAdmin 校验）
+// ============================================================
+export async function fetchHelpArticles() {
+  const data = await apiJson('/api/help/articles', { token: getToken() })
+  return data.articles || []
+}
+
+// 管理员：获取全部帮助模块（含未发布）
+export async function fetchAdminHelpArticles() {
+  const data = await apiJson('/api/admin/help/articles', { token: getToken() })
+  return data.articles || []
+}
+
+export async function saveHelpArticle(payload) {
+  const data = await apiJson('/api/admin/help/articles', {
+    method: 'POST',
+    body: payload,
+    token: getToken(),
+  })
+  return data.article
+}
+
+// 管理员：删除帮助模块（含其中条目）
+export async function deleteHelpArticle(moduleKey) {
+  await apiJson(`/api/admin/help/articles/${encodeURIComponent(moduleKey)}`, {
+    method: 'DELETE',
+    token: getToken(),
+  })
+}
+
+// ============================================================
 // Auth 后端切换开关（local / supabase）
 // 当前默认 local：本地 SQLite 认证（kb_users 表）。
 // 迁移到线上 Supabase 时，把 AUTH_BACKEND 改为 'supabase'，
@@ -749,10 +781,12 @@ function mapKbArticlePayload(payload) {
   if (payload.attachmentPath !== undefined) out.attachment_path = payload.attachmentPath
   if (payload.attachmentUrl !== undefined) out.attachment_url = payload.attachmentUrl
   if (payload.attachmentName !== undefined) out.attachment_name = payload.attachmentName
+  if (payload.aiConversationId !== undefined) out.ai_conversation_id = payload.aiConversationId
   const passthrough = [
     'title', 'summary', 'content', 'tags',
     'topic_id', 'word_count',
     'attachment_path', 'attachment_url', 'attachment_name',
+    'ai_conversation_id',
   ]
   for (const k of passthrough) {
     if (payload[k] !== undefined) out[k] = payload[k]
@@ -822,6 +856,14 @@ export async function fetchStageResources(nodeId) {
   return data ?? []
 }
 
+// 文本笔记（无原文件的资源）预览：只取正文，不碰文件字段
+export async function fetchStageResourceText(id: string) {
+  if (!id) return ''
+  const { data, error } = await local.from('kb_stage_resources').select('id, search_text').eq('id', id).single()
+  if (error) return ''
+  return String(data?.search_text || '')
+}
+
 export async function fetchAllStageResources(workspaceId = null) {
   const uid = await getCurrentUserId()
   console.log('[fetchAllStageResources] 入参:', { uid, platform: currentPlatform, workspaceId })
@@ -882,9 +924,36 @@ export async function insertStageResource(payload) {
     category: payload.category || '其他分类',
     search_text: searchText,
     tags: payload.tags || null,
+    ai_conversation_id: payload.aiConversationId || null,
   }).select().single()
   if (error) throw new Error(friendlyError(error, '上传资源失败'))
   return data
+}
+
+// 按 AI 会话 ID 查已绑定的文章与资源：同一会话后续存入默认追加到同一篇
+export async function findConversationBinding(conversationId: string) {
+  if (!conversationId) return null
+  const uid = await getCurrentUserId()
+  if (!uid) return null
+  try {
+    const { data: articles } = await local.from('kb_articles').select('*')
+      .eq('user_id', uid).eq('platform', currentPlatform)
+      .eq('ai_conversation_id', conversationId)
+      .or('is_deleted.is.null,is_deleted.eq.false')
+      .order('updated_at', { ascending: false }).limit(1)
+    const { data: resources } = await local.from('kb_stage_resources').select('*')
+      .eq('user_id', uid).eq('platform', currentPlatform)
+      .eq('ai_conversation_id', conversationId)
+      .or('is_deleted.is.null,is_deleted.eq.false')
+      .order('created_at', { ascending: false }).limit(1)
+    const article = (articles || [])[0] || null
+    const resource = (resources || [])[0] || null
+    if (!article && !resource) return null
+    return { article, resource }
+  } catch (err) {
+    if (!isAbortedRequestError(err)) console.warn('[会话绑定] 查询失败:', err)
+    return null
+  }
 }
 
 // 更新已入库资源：只改正文 / 名称 / 分类 / 目录 / P0 标记，不动文件本身
@@ -912,6 +981,100 @@ export async function updateStageResource(id: string, payload: {
     .single()
   if (error) throw new Error(friendlyError(error, '更新资源失败'))
   return data
+}
+
+// ============ 入库重复检测（同一问题反复存入时避免堆重复条目 / 重复文章） ============
+
+// 归一化：全角转半角、去「扩展建议：」前缀、合并空白、小写、去结尾标点
+function normalizeDupKey(text) {
+  return String(text || '')
+    .replace(/\u3000/g, ' ')
+    .replace(/[！-～]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/^扩展建议[:：]\s*/i, '')
+    .replace(/[【】]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .replace(/[。．.，,、；;：:!?！？"'“”‘’()（）\[\]\-\s]+$/, '')
+}
+
+// 问句相似：完全相同 / 互相包含（较短方 ≥ 8 字）/ 字符二元组 Jaccard ≥ 0.6
+function isSimilarQuestion(a, b) {
+  // 中文问句里空格不影响语义，比对时统一去掉，避免「如何做 P0 自查 / 如何做P0自查」被判成不同问题
+  const squash = (s: string) => normalizeDupKey(s).replace(/\s+/g, '')
+  const x = squash(a)
+  const y = squash(b)
+  if (!x || !y) return false
+  if (x === y) return true
+  if (x.length >= 8 && y.length >= 8 && (x.includes(y) || y.includes(x))) return true
+  if (x.length < 6 || y.length < 6) return false
+  const grams = (s: string) => {
+    const set = new Set<string>()
+    for (let i = 0; i < s.length - 1; i += 1) set.add(s.slice(i, i + 2))
+    return set
+  }
+  const gx = grams(x)
+  const gy = grams(y)
+  if (!gx.size || !gy.size) return false
+  let inter = 0
+  gx.forEach((g) => { if (gy.has(g)) inter += 1 })
+  return inter / (gx.size + gy.size - inter) >= 0.6
+}
+
+// 资源正文里取「【用户提问】」段，作为问句比对键
+function extractResourceQuestion(searchText) {
+  const hit = String(searchText || '').match(/【用户提问】\s*([\s\S]*?)(?:\n\s*\n|【|$)/)
+  return hit ? hit[1] : ''
+}
+
+/**
+ * 存入前查重：当前工作空间内「同名称」或「相似提问」的已有条目。
+ * 只返回仍存在（未删除）的资源，并附带同名专题文章（替换时同步更新正文用）。
+ */
+export async function findDuplicateSaveTarget({ name, question, excludeResourceId = '' }) {
+  const uid = await getCurrentUserId()
+  if (!uid) return null
+  const nameKey = normalizeDupKey(name)
+  const questionKey = normalizeDupKey(question || name)
+  if (!nameKey && !questionKey) return null
+  try {
+    const resources = (await fetchAllStageResources()) || []
+    const alive = resources.filter((r) => r.id !== excludeResourceId)
+    let resource = alive.find((r) => normalizeDupKey(r.name) === nameKey) || null
+    let reason = resource ? 'sameName' : ''
+    if (!resource && questionKey) {
+      resource = alive.find((r) => isSimilarQuestion(
+        extractResourceQuestion(r.search_text) || r.name,
+        questionKey,
+      )) || null
+      if (resource) reason = 'similarQuestion'
+    }
+    if (!resource) return null
+
+    // 同名专题文章：替换时只更新正文，不再新增一篇
+    let article = null
+    const { data: nodes } = await local.from('kb_tree_nodes').select('id')
+      .eq('user_id', uid).eq('platform', currentPlatform).eq('is_deleted', false)
+    const nodeIds = (nodes || []).map((n) => n.id)
+    if (nodeIds.length > 0) {
+      const { data: topics } = await local.from('kb_topics').select('id')
+        .eq('user_id', uid).eq('platform', currentPlatform)
+        .or('is_deleted.is.null,is_deleted.eq.false')
+        .in('stage_id', nodeIds)
+      const topicIds = (topics || []).map((t) => t.id)
+      if (topicIds.length > 0) {
+        const { data: articles } = await local.from('kb_articles')
+          .select('id, title, topic_id, word_count, summary')
+          .eq('user_id', uid).eq('platform', currentPlatform).in('topic_id', topicIds)
+        const articleKey = normalizeDupKey(resource.name)
+        article = (articles || []).find((a) => normalizeDupKey(a.title) === articleKey) || null
+      }
+    }
+    return { reason, resource, article }
+  } catch (err) {
+    if (!isAbortedRequestError(err)) console.warn('[入库重复检测] 检测失败，按新条目继续:', err)
+    return null
+  }
 }
 
 // 图片扩展名（走 VLM 视觉理解，其余格式走本地解析）
@@ -1233,8 +1396,7 @@ export async function insertTopic(payload) {
   return data
 }
 
-export async function updateTopic(topicId, payload) {
-  const update = { updated_at: new Date().toISOString() }
+export async function updateTopic(topicId, payload) {  const update = { updated_at: new Date().toISOString() }
   if (payload.title !== undefined) update.title = payload.title
   if (payload.description !== undefined) update.description = payload.description
   if (payload.status !== undefined) update.status = payload.status
@@ -1246,6 +1408,22 @@ export async function updateTopic(topicId, payload) {
     .eq('id', topicId).eq('user_id', uid).select().single()
   if (error) throw new Error(friendlyError(error, '更新专题失败'))
   return data
+}
+
+// 按真实文章数重算并回写 kb_topics.article_count（幂等，不做 +1 累加，避免计数漂移）
+export async function syncTopicArticleCount(topicId) {
+  if (!topicId) return 0
+  const uid = await getCurrentUserId()
+  if (!uid) return 0
+  const { data, error } = await local.from('kb_articles').select('id').eq('user_id', uid).eq('topic_id', topicId)
+  if (error) return 0
+  const count = (data || []).length
+  try {
+    await updateTopic(topicId, { articleCount: count })
+  } catch (err) {
+    console.warn('[syncTopicArticleCount] 回写计数失败:', err?.message || err)
+  }
+  return count
 }
 
 export async function softDeleteTopic(topicId) {
@@ -1540,6 +1718,7 @@ export async function searchKnowledgeBase(queryText, platform = currentPlatform,
       summary: r.file_name || r.name || '',
       category: r.category || '其他分类',
       fileName: r.file_name || r.name || 'download',
+      fileType: r.file_type || '',
       fileUrl: r.file_url || r.storage_path || '',
       content: (r.search_text || '').slice(0, 800), // 附件正文索引片段（无正文时为空字符串，不伪造）
       score,

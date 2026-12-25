@@ -115,7 +115,8 @@ export function serializeMessages(messages) {
 function serializeSaved(saved) {
   const out = {}
   const keys = ['resourceId', 'nodeId', 'workspaceId', 'platform', 'name', 'category', 'isP0',
-    'topicId', 'articleId', 'fileType', 'fileName', 'fileUrl', 'storagePath', 'label']
+    'topicId', 'articleId', 'fileType', 'fileName', 'fileUrl', 'storagePath', 'label', 'expansionOnly']
+  if (saved?.appended) out.appended = true
   keys.forEach((k) => {
     const v = saved?.[k]
     if (v !== undefined && v !== null && v !== '') out[k] = v

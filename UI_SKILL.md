@@ -259,7 +259,44 @@ import { Button, Input, Textarea, Select, FieldLabel, FieldError, Card } from '.
 
 ---
 
-## 7. 文件索引
+## 7. 提示卡片（TipCard，全站统一的右侧提示样式）
+
+> 基准实现：P0 必查页「自查提示」卡（`src/App.jsx` 自查提示卡片）与手边表单页空态右侧提示卡，两处必须保持一致，不得再另起样式。
+
+### 7.1 布局与宽度
+
+- 仅作为页面右侧辅助栏使用，栏宽固定 `360px`：外层栅格用 `grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_360px]`。
+- 右侧栏内多张提示卡纵向排列，间距 `space-y-4`；卡片宽度随栏宽撑满 360px，不得压缩或拉伸。
+
+### 7.2 卡片样式
+
+| 元素 | 规范 |
+|---|---|
+| 容器 | `rounded-2xl border border-blue-100 bg-gradient-to-br from-blue-50 to-blue-100/50 p-5 shadow-sm` |
+| 头部 | `flex items-center gap-2` |
+| 图标容器 | `flex h-8 w-8 items-center justify-center rounded-lg bg-white/70` |
+| 图标 | `InfoIcon h-4 w-4 text-blue-600` |
+| 标题 | `text-sm font-semibold text-gray-900`，格式为「2 字动作 + 提示」（如：自查提示、上传提示、手边表单提示） |
+| 正文 | `mt-3 text-xs leading-relaxed text-gray-600`，1 句话说明「先…，再…。进度会随…实时更新。」不超过 40 字 |
+| 引导链接 | `mt-3 flex items-center gap-1 text-xs font-medium text-blue-600 transition hover:text-blue-800`，文案固定 `查看使用指南 →`，点击统一跳转帮助中心 `/help?module=xxx`，不得再打开单页临时说明 |
+
+### 7.3 强制规则
+
+- 禁止给提示卡换底色、换圆角、加阴影变体或加编号步骤列表、插画等额外装饰。
+- 空态引导按钮（如「了解添加方式 →」）可滚动定位并短暂高亮提示卡，高亮态用 `border-blue-300 ring-2 ring-blue-100`，不得改变卡片本身结构。
+- 正文文案只替换业务内容，句式、字号、行距、间距必须与基准一致。
+
+### 7.4 帮助中心（/help）
+
+- 顶栏右上角问号图标与各页面「查看使用指南 →」统一进入帮助中心（`/help?module=xxx`），各页面不再写长说明。
+- 普通用户只读，不显示编辑按钮；仅 `role=admin` 显示「编辑」，通过弹窗编辑模块标题、简介、步骤、截图/视频链接、常见问题。
+- 内容存储在 `kb_help_articles`（一个模块一行），仅允许管理员通过 `/api/admin/help/articles` 写入，不加入通用 `/api/db` 白名单。
+- 视频仅支持链接/嵌入（直链用 `video`，其它链接用 `iframe`）；管理员编辑弹窗支持本地上传图片（jpg/png/webp ≤10MB）与视频（mp4/webm ≤100MB，不做转码），复用 attachments bucket 的 `help/` 前缀，手动粘贴链接保留；无媒体时保留占位。
+- 管理员保存后立即生效并可在 10 分钟内「撤销本次修改」（仅保留最近一次快照，sessionStorage）。
+
+---
+
+## 8. 文件索引
 
 | 文件 | 作用 |
 |---|---|
@@ -270,4 +307,6 @@ import { Button, Input, Textarea, Select, FieldLabel, FieldError, Card } from '.
 | [src/store/confirmStore.js](src/store/confirmStore.js) | 全局 confirm / prompt 命令式 API |
 | [src/components/GlobalConfirmDialog.jsx](src/components/GlobalConfirmDialog.jsx) | 全局确认弹窗（自动挂载一次） |
 | [src/components/GlobalPromptDialog.jsx](src/components/GlobalPromptDialog.jsx) | 全局输入弹窗 |
-| [src/App.jsx](src/App.jsx) | `ImageSaveModal` / `SaveSelect`：表单弹窗、自绘下拉的基准实现 |
+| [src/App.jsx](src/App.jsx) | `ImageSaveModal` / `SaveSelect`：表单弹窗、自绘下拉的基准实现；「自查提示」卡：全局提示卡片（TipCard）的基准实现 |
+| [src/helpContent.js](src/helpContent.js) | 帮助中心静态兜底数据 + `kb_help_articles` 行数据转换 |
+| [src/components/HelpCenterView.jsx](src/components/HelpCenterView.jsx) | 帮助中心页面（只读展示 + 管理员编辑/撤销） |

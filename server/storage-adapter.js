@@ -34,8 +34,8 @@ function logicalFileUrl(path) {
 }
 
 function assertSupabaseDocumentUpload(path) {
-  if (!path.startsWith('stage-resources/') && !path.startsWith('attachments/')) {
-    throw new Error('Supabase 模式本期仅开放手边表单和附件上传')
+  if (!path.startsWith('stage-resources/') && !path.startsWith('attachments/') && !path.startsWith('help/')) {
+    throw new Error('Supabase 模式本期仅开放手边表单、附件和帮助中心媒体上传')
   }
 }
 

@@ -7382,6 +7382,11 @@ function LoginView({ onClose, notify, onLoginStart, onLoginAbort }) {
     return () => timers.forEach((t) => clearTimeout(t))
   }, [mode])
 
+  // 公网后端（Render 等）空闲会休眠：登录页打开即预热健康检查，降低首次登录冷启动等待
+  useEffect(() => {
+    fetch('/api/health').catch(() => {})
+  }, [])
+
   // 用户开始聚焦任意输入框：立即展示全部文字并停止动画
   const skipTyping = () => {
     setTypedTitle(LOGIN_TITLE_FULL)

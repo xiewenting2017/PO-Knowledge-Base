@@ -28,6 +28,8 @@ export function abortAllRequests() {
 
 // 写操作超时：insert/update/upsert/delete 提交后不能像查询一样被 8s 超时误杀
 const WRITE_TIMEOUT_MS = 30000
+// 认证请求超时：公网后端（Render）空闲休眠后首次冷启动可能超过 8s，登录/注册/找回密码需放宽等待并跳过全局中止
+const AUTH_TIMEOUT_MS = 60000
 
 function fetchWithTimeout(input, init = {}, { timeoutMs = REQUEST_TIMEOUT_MS, skipGlobalAbort = false } = {}) {
   const controller = new AbortController()
@@ -288,12 +290,13 @@ function friendlyAuthError(err) {
   if (/invalid login credentials/i.test(msg)) return '邮箱或密码错误'
   if (/user not found/i.test(msg)) return '该邮箱尚未注册'
   if (/valid email|invalid email|Invalid email/i.test(msg)) return '请输入有效的邮箱地址'
+  if (err?.name === 'AbortError' || /signal is aborted|aborted|abort|timeout/i.test(msg)) return '服务正在唤醒或网络较慢，请稍候重试'
   return `认证失败：${msg || '未知错误'}`
 }
 
 export async function signUpUser(email, password, name, options = {}) {
   try {
-    const data = await apiJson('/api/auth/signup', { method: 'POST', body: { email, password, name } })
+    const data = await apiJson('/api/auth/signup', { method: 'POST', body: { email, password, name }, timeoutMs: AUTH_TIMEOUT_MS, skipGlobalAbort: true })
     if (options.autoLogin !== false) {
       setLocalAuth(data.session?.access_token, data.user)
       emitAuth('SIGNED_IN', data.session)
@@ -306,7 +309,7 @@ export async function signUpUser(email, password, name, options = {}) {
 
 export async function signInUser(email, password) {
   try {
-    const data = await apiJson('/api/auth/signin', { method: 'POST', body: { email, password } })
+    const data = await apiJson('/api/auth/signin', { method: 'POST', body: { email, password }, timeoutMs: AUTH_TIMEOUT_MS, skipGlobalAbort: true })
     setLocalAuth(data.session?.access_token, data.user)
     emitAuth('SIGNED_IN', data.session)
     return data
@@ -349,7 +352,7 @@ export function onAuthStateChange(cb) {
 
 export async function resetPasswordForEmail(email) {
   try {
-    await apiJson('/api/auth/reset-password', { method: 'POST', body: { email } })
+    await apiJson('/api/auth/reset-password', { method: 'POST', body: { email }, timeoutMs: AUTH_TIMEOUT_MS, skipGlobalAbort: true })
   } catch (e) {
     throw new Error(friendlyAuthError(e))
   }

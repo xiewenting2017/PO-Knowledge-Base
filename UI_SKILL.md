@@ -296,7 +296,33 @@ import { Button, Input, Textarea, Select, FieldLabel, FieldError, Card } from '.
 
 ---
 
-## 8. 文件索引
+## 8. 搜索框（SearchBox，全站统一搜索与清除按钮）
+
+> 基准实现：`src/components/SearchClearButton.jsx`（全局搜索框、手边表单搜索、帮助中心搜索共用的清除按钮）。**只要有搜索输入框，清除按钮必须复用该组件，不得再写「清除」文字按钮、不得复制粘贴样式或另造图标。**
+
+### 8.1 清除按钮
+
+| 元素 | 规范 |
+|---|---|
+| 组件 | `<SearchClearButton onClick={...} />`，禁止内联重写 |
+| 显示时机 | 输入框有内容时显示，清空后隐藏 |
+| 形状尺寸 | 20×20 圆形：`flex h-5 w-5 shrink-0 items-center justify-center rounded-full` |
+| 颜色 | 底 `bg-gray-200`、图标 `text-gray-500`；hover：`bg-gray-300` + `text-gray-700` |
+| 图标 | 3px 粗 ×：`h-3 w-3`、`strokeWidth={3}`、`d="M6 18L18 6M6 6l12 12"` |
+| 定位（绝对定位） | `absolute right-2.5 top-1/2 -translate-y-1/2`，输入框右侧留白 `pr-9` |
+| 定位（行内 flex） | 作为输入框 flex 子项放最右侧，默认 `shrink-0` |
+| 无障碍 | 按钮统一 `type="button"` + `aria-label="清空搜索"`（组件内置） |
+| 文案 | 禁止用「清除」文字作为搜索清除按钮 |
+
+### 8.2 强制规则
+
+1. 新增任何搜索框（全局搜索、页面内搜索、筛选区搜索、弹窗内搜索）都必须直接复用 `SearchClearButton`。
+2. 清除行为只清空关键词本身，不得顺带修改其他筛选条件或路由。
+3. 搜索放大镜图标固定 `h-4 w-4 text-gray-400`，输入框左侧留白 `pl-9`，与清除按钮对称。
+
+---
+
+## 9. 文件索引
 
 | 文件 | 作用 |
 |---|---|
@@ -304,6 +330,7 @@ import { Button, Input, Textarea, Select, FieldLabel, FieldError, Card } from '.
 | [src/index.css](src/index.css) | `:root` CSS 变量 + body 背景 |
 | [src/components/ui/index.js](src/components/ui/index.js) | 公共组件统一导出 |
 | [src/components/PageState.jsx](src/components/PageState.jsx) | 三态空状态 |
+| [src/components/SearchClearButton.jsx](src/components/SearchClearButton.jsx) | 搜索框统一清除按钮（所有搜索框复用） |
 | [src/store/confirmStore.js](src/store/confirmStore.js) | 全局 confirm / prompt 命令式 API |
 | [src/components/GlobalConfirmDialog.jsx](src/components/GlobalConfirmDialog.jsx) | 全局确认弹窗（自动挂载一次） |
 | [src/components/GlobalPromptDialog.jsx](src/components/GlobalPromptDialog.jsx) | 全局输入弹窗 |

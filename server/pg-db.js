@@ -524,6 +524,7 @@ function normalizeHelpRow(row) {
     media_url: row.media_url || '',
     screenshot_url: row.screenshot_url || '',
     video_url: row.video_url || '',
+    poster_url: row.poster_url || '',
     video_caption: row.video_caption || '',
     video_duration: row.video_duration || '',
     sort_order: Number(row.sort_order) || 0,
@@ -537,7 +538,7 @@ function normalizeHelpRow(row) {
 /** 已发布的帮助模块列表（按 sort_order 升序） */
 export async function listHelpArticles() {
   const res = await pool.query(
-    `SELECT id, module_key, title, content, media_url, screenshot_url, video_url, video_caption, video_duration,
+    `SELECT id, module_key, title, content, media_url, screenshot_url, video_url, poster_url, video_caption, video_duration,
             sort_order, is_published, updated_by, updated_at, created_at
      FROM kb_help_articles
      WHERE is_published = TRUE
@@ -549,7 +550,7 @@ export async function listHelpArticles() {
 /** 全部帮助模块列表（含未发布，仅管理员使用） */
 export async function listAllHelpArticles() {
   const res = await pool.query(
-    `SELECT id, module_key, title, content, media_url, screenshot_url, video_url, video_caption, video_duration,
+    `SELECT id, module_key, title, content, media_url, screenshot_url, video_url, poster_url, video_caption, video_duration,
             sort_order, is_published, updated_by, updated_at, created_at
      FROM kb_help_articles
      ORDER BY sort_order ASC, created_at ASC`,
@@ -565,6 +566,7 @@ export async function upsertHelpArticle({
   media_url,
   screenshot_url,
   video_url,
+  poster_url,
   video_caption,
   video_duration,
   sort_order,
@@ -582,20 +584,22 @@ export async function upsertHelpArticle({
   const media = clip(media_url)
   const screenshot = clip(screenshot_url)
   const video = clip(video_url)
+  const poster = clip(poster_url)
   const videoCap = String(video_caption || '').trim().slice(0, 200)
   const videoDur = String(video_duration || '').trim().slice(0, 40)
   const order = Number.isFinite(Number(sort_order)) ? Math.trunc(Number(sort_order)) : 0
   const published = is_published !== false
   const res = await pool.query(
     `INSERT INTO kb_help_articles
-       (module_key, title, content, media_url, screenshot_url, video_url, video_caption, video_duration, sort_order, is_published, updated_by, updated_at)
-     VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9, $10, $11, now())
+       (module_key, title, content, media_url, screenshot_url, video_url, poster_url, video_caption, video_duration, sort_order, is_published, updated_by, updated_at)
+     VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
      ON CONFLICT (module_key) DO UPDATE SET
        title = EXCLUDED.title,
        content = EXCLUDED.content,
        media_url = EXCLUDED.media_url,
        screenshot_url = EXCLUDED.screenshot_url,
        video_url = EXCLUDED.video_url,
+       poster_url = EXCLUDED.poster_url,
        video_caption = EXCLUDED.video_caption,
        video_duration = EXCLUDED.video_duration,
        sort_order = EXCLUDED.sort_order,
@@ -603,7 +607,7 @@ export async function upsertHelpArticle({
        updated_by = EXCLUDED.updated_by,
        updated_at = now()
      RETURNING *`,
-    [key, t, payloadText, media || null, screenshot || null, video || null, videoCap || null, videoDur || null, order, published, operatorId || null],
+    [key, t, payloadText, media || null, screenshot || null, video || null, poster || null, videoCap || null, videoDur || null, order, published, operatorId || null],
   )
   return normalizeHelpRow(res.rows[0])
 }

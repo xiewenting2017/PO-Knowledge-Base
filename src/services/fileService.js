@@ -196,8 +196,23 @@ export async function exportEditedResource(id, fallbackName = 'download') {
 
 // 帮助中心媒体上传（仅管理员）：专用接口 /api/admin/help/upload
 // - kind: 'image' | 'video'；支持进度回调 onProgress(0-100)
-// - 图片 ≤10MB、视频 ≤100MB 由后端校验，视频超时放宽到 5 分钟
-const HELP_UPLOAD_TIMEOUT_MS = 300000
+// - 图片 ≤10MB、视频 ≤50MB 由前后端统一校验，上传超时放宽到 10 分钟
+const HELP_UPLOAD_TIMEOUT_MS = 600000
+
+// 上传失败后探测后端健康状态，用于区分「后端未启动」和「上传连接中断」
+async function probeBackendHealth() {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 3000)
+  try {
+    const resp = await fetch('/api/health', { signal: controller.signal, cache: 'no-store' })
+    return resp.ok
+  } catch {
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export function uploadHelpMedia(file, { kind = 'image', onProgress } = {}) {
   return new Promise((resolve, reject) => {
     if (!file) return reject(new Error('未选择文件'))
@@ -221,12 +236,30 @@ export function uploadHelpMedia(file, { kind = 'image', onProgress } = {}) {
         if (typeof onProgress === 'function') onProgress(100)
         resolve({ path: data.path, url: data.url || '', signedUrl: data.signedUrl || '' })
       } else {
-        const msg = data?.error || (xhr.status === 403 ? '仅管理员可上传帮助中心媒体' : '上传失败，请稍后重试')
+        const rawText = String(xhr.responseText || '').trim().slice(0, 200)
+        let msg = data?.error
+        if (!msg) {
+          if (xhr.status === 413) msg = '视频文件过大，超过服务器允许的上传上限，请压缩或裁剪后重试'
+          else if (xhr.status === 401) msg = '登录已过期，请重新登录后再上传'
+          else if (xhr.status === 403) msg = '仅管理员可上传帮助中心媒体'
+          else if (xhr.status === 503) msg = '当前环境未启用文件上传（UPLOADS_ENABLED=false）'
+          else if (xhr.status >= 500) msg = `上传服务异常（HTTP ${xhr.status}），请确认后端服务正常运行（npm run server）后重试`
+          else if (rawText && !rawText.startsWith('<')) msg = `上传失败：${rawText}`
+          else msg = `上传失败（HTTP ${xhr.status}），请稍后重试`
+        }
         reject(new Error(msg))
       }
     }
-    xhr.onerror = () => reject(new Error('上传失败：请检查网络或确认后端服务已启动'))
-    xhr.ontimeout = () => reject(new Error(`上传超时（${HELP_UPLOAD_TIMEOUT_MS / 1000} 秒），请检查网络后重试`))
+    xhr.onerror = async () => {
+      // 连接失败：探测后端健康状态，区分「后端未启动」和「上传中途连接中断」
+      const healthy = await probeBackendHealth()
+      if (!healthy) {
+        reject(new Error('无法连接到上传服务：后端服务未启动或端口 8787 不可达，请先执行 npm run server 后重试'))
+      } else {
+        reject(new Error('上传连接中断：后端服务在线，但上传过程被中断（可能文件过大、代理或网络断开），请重试或压缩视频'))
+      }
+    }
+    xhr.ontimeout = () => reject(new Error(`上传超时（${HELP_UPLOAD_TIMEOUT_MS / 1000 / 60} 分钟），请压缩视频或检查网络后重试`))
     xhr.onabort = () => reject(new Error('上传已取消'))
     xhr.send(form)
   })

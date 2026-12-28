@@ -215,6 +215,15 @@ body {
   animation: kb-hand-nudge 1.6s ease-in-out infinite;
 }
 
+/* 模板结构预览切换：轻量淡入上移 */
+@keyframes tpl-preview-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.tpl-preview-in {
+  animation: tpl-preview-in 0.18s ease-out both;
+}
+
 /* 尊重系统「减少动态效果」设置：关闭上述动画与过渡 */
 @media (prefers-reduced-motion: reduce) {
   .kb-save-card-in,
@@ -222,7 +231,8 @@ body {
   .kb-check-pop,
   .kb-guide-in,
   .kb-node-guide-pulse,
-  .kb-hand-nudge {
+  .kb-hand-nudge,
+  .tpl-preview-in {
     animation: none !important;
   }
 }

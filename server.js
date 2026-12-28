@@ -400,7 +400,7 @@ app.delete('/api/admin/help/articles/:key', requireAdmin, async (req, res) => {
   }
 })
 
-// 保存：POST /api/admin/help/articles  body: { module_key, title, content, media_url, sort_order, is_published }
+// 保存：POST /api/admin/help/articles  body: { module_key, title, content, media_url, poster_url, sort_order, is_published }
 app.post('/api/admin/help/articles', requireAdmin, async (req, res) => {
   try {
     const article = await upsertHelpArticle(req.body || {}, req.authUser?.id)
@@ -412,10 +412,11 @@ app.post('/api/admin/help/articles', requireAdmin, async (req, res) => {
 
 // 帮助中心媒体上传：POST /api/admin/help/upload  multipart: file + kind(image|video)
 // 仅管理员可调用；复用 Supabase Storage（attachments bucket）的 help/ 前缀；不做转码
+// 视频上限按 Supabase Storage 默认全局 50MB 对齐，前后端保持一致
 const HELP_IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp'])
 const HELP_VIDEO_EXTS = new Set(['mp4', 'webm'])
 const HELP_IMAGE_MAX_MB = 10
-const HELP_VIDEO_MAX_MB = 100
+const HELP_VIDEO_MAX_MB = 50
 const HELP_UPLOAD_MIME = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
@@ -432,6 +433,8 @@ const helpMediaUpload = multer({
     if (!HELP_IMAGE_EXTS.has(ext) && !HELP_VIDEO_EXTS.has(ext)) {
       return cb(new Error('仅支持 jpg/png/webp 图片或 mp4/webm 视频'))
     }
+    // 记录扩展名，供超限错误按图片/视频给出准确上限文案
+    req.helpUploadExt = ext
     cb(null, true)
   },
 })
@@ -439,10 +442,14 @@ const helpMediaUpload = multer({
 app.post('/api/admin/help/upload', requireAdmin, (req, res, next) => {
   helpMediaUpload.single('file')(req, res, (err) => {
     if (!err) return next()
-    const msg = err.code === 'LIMIT_FILE_SIZE'
-      ? `文件不能超过 ${HELP_VIDEO_MAX_MB}MB，请压缩后重试`
-      : (err.message || '文件上传失败')
-    return res.status(400).json({ error: msg })
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      const isImageFile = HELP_IMAGE_EXTS.has(req.helpUploadExt || '')
+      const msg = isImageFile
+        ? `图片不能超过 ${HELP_IMAGE_MAX_MB}MB，请压缩后重试`
+        : `视频不能超过 ${HELP_VIDEO_MAX_MB}MB，请压缩或裁剪后重试`
+      return res.status(400).json({ error: msg })
+    }
+    return res.status(400).json({ error: err.message || '文件上传失败' })
   })
 }, async (req, res) => {
   try {
@@ -459,6 +466,9 @@ app.post('/api/admin/help/upload', requireAdmin, (req, res, next) => {
     if (isImage && req.file.size > HELP_IMAGE_MAX_MB * 1024 * 1024) {
       return res.status(400).json({ error: `图片不能超过 ${HELP_IMAGE_MAX_MB}MB，请压缩后重试` })
     }
+    if (isVideo && req.file.size > HELP_VIDEO_MAX_MB * 1024 * 1024) {
+      return res.status(400).json({ error: `视频不能超过 ${HELP_VIDEO_MAX_MB}MB，请压缩或裁剪后重试` })
+    }
     const rand = Math.random().toString(36).slice(2, 10)
     const objectPath = `help/${Date.now()}-${rand}.${ext}`
     const saved = await storageSave(objectPath, req.file.buffer, HELP_UPLOAD_MIME[ext] || req.file.mimetype)
@@ -470,6 +480,17 @@ app.post('/api/admin/help/upload', requireAdmin, (req, res, next) => {
     }
     res.json({ path: saved.path, url: saved.url, signedUrl })
   } catch (e) {
+    const raw = String(e?.message || '')
+    // 存储层超限（如 Supabase 返回 payload too large / exceeded maximum allowed size）转成明确提示
+    if (/maximum allowed size|exceeded|payload too large|entity too large|413/i.test(raw)) {
+      const isImageFile = HELP_IMAGE_EXTS.has(req.helpUploadExt || '')
+      const limitMb = isImageFile ? HELP_IMAGE_MAX_MB : HELP_VIDEO_MAX_MB
+      const sizeMb = req.file?.size ? (req.file.size / 1024 / 1024).toFixed(1) : ''
+      const label = isImageFile ? '图片' : '视频'
+      return res.status(400).json({
+        error: `${label}超过存储上限 ${limitMb}MB${sizeMb ? `（当前 ${sizeMb}MB）` : ''}，请压缩或裁剪后重试`,
+      })
+    }
     res.status(400).json({ error: e.message })
   }
 })
@@ -2089,8 +2110,10 @@ app.delete('/api/templates/:name', (req, res) => {
 // 启动时自动修复历史乱码文件
 repairMojibakeFiles()
 
-app.listen(PORT, () => {
+const serverInstance = app.listen(PORT, () => {
   console.log(`[server] 上传服务已启动: http://localhost:${PORT}`)
   console.log(`[server] 文件存储后端: ${STORAGE_DRIVER}`)
   console.log(`[server] 模板目录: ${TEMPLATES_DIR}`)
 })
+// 大视频上传 + 转存 Storage 耗时较长，服务端请求超时放宽到 10 分钟（与前端上传超时一致）
+serverInstance.requestTimeout = 600000

@@ -205,7 +205,7 @@ export function normalizeHelpItem(item = {}, fallbackId = '') {
     image: { src: String(img.src || ''), alt: String(img.alt || ''), caption: String(img.caption || '') },
     video: {
       url: String(vid.url || ''),
-      poster: String(vid.poster || ''),
+      poster: String(vid.poster || vid.poster_url || ''),
       duration: String(vid.duration || ''),
       caption: String(vid.caption || ''),
     },
@@ -224,6 +224,11 @@ export function helpRowToModule(row) {
         .map((it, i) => normalizeHelpItem(it, `${row.module_key}-${i}`))
         .sort((a, b) => a.sort - b.sort)
     : []
+  const posterUrl = String(row.poster_url || '').trim()
+  // 模块级 poster_url 镜像首个条目封面，读取时优先于条目内旧字段
+  if (posterUrl && items.length > 0) {
+    items[0] = { ...items[0], video: { ...items[0].video, poster: posterUrl } }
+  }
   return {
     id: String(row.module_key || ''),
     title: String(row.title || ''),
@@ -233,6 +238,7 @@ export function helpRowToModule(row) {
     mediaUrl: String(row.media_url || ''),
     screenshotUrl: String(row.screenshot_url || ''),
     videoUrl: String(row.video_url || ''),
+    posterUrl,
     videoCaption: String(row.video_caption || ''),
     videoDuration: String(row.video_duration || ''),
     isPublished: row.is_published !== false,
@@ -256,6 +262,7 @@ export function resolveHelpModules(rows) {
     mediaUrl: '',
     screenshotUrl: '',
     videoUrl: '',
+    posterUrl: '',
     videoCaption: '',
     videoDuration: '',
     isPublished: true,

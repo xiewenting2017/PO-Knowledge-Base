@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { BookIcon, ChevronRightIcon } from './Icons'
+import SearchClearButton from './SearchClearButton'
 import {
   normalizeHelpItem,
   helpRowToModule,
@@ -39,6 +40,32 @@ function clearUndo() {
   try { sessionStorage.removeItem(UNDO_KEY) } catch { /* 忽略 */ }
 }
 
+// 帮助中心顶部搜索：按标题、步骤、说明、常见问题匹配
+function matchKeyword(text, kw) {
+  return String(text || '').toLowerCase().includes(kw)
+}
+
+function itemMatchesKeyword(item, kw) {
+  if (!kw) return true
+  return (
+    matchKeyword(item?.title, kw) ||
+    (item?.steps || []).some((s) => matchKeyword(s, kw)) ||
+    matchKeyword(item?.image?.caption, kw) ||
+    matchKeyword(item?.video?.caption, kw) ||
+    matchKeyword(item?.video?.duration, kw) ||
+    (item?.faqs || []).some((f) => matchKeyword(f?.q, kw) || matchKeyword(f?.a, kw))
+  )
+}
+
+function moduleMatchesKeyword(m, kw) {
+  if (!kw) return true
+  return (
+    matchKeyword(m?.title, kw) ||
+    matchKeyword(m?.desc, kw) ||
+    (m?.items || []).some((it) => itemMatchesKeyword(it, kw))
+  )
+}
+
 // 视频：直链（.mp4/.webm/.ogg/.mov）用 video 播放，其余链接按嵌入地址用 iframe；不做文件上传
 function isDirectVideoUrl(url) {
   return /\.(mp4|webm|ogg|mov)(\?|#|$)/i.test(url || '')
@@ -50,12 +77,275 @@ const HELP_VIDEO_ACCEPT = '.mp4,.webm,video/mp4,video/webm'
 const HELP_IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'webp']
 const HELP_VIDEO_EXTS = ['mp4', 'webm']
 const HELP_IMAGE_MAX_MB = 10
-const HELP_VIDEO_MAX_MB = 100
+const HELP_VIDEO_MAX_MB = 50
+// 分辨率建议值：超过时仅提示，不拦截上传
+const HELP_VIDEO_RECOMMEND_WIDTH = 1280
+const HELP_VIDEO_RECOMMEND_HEIGHT = 720
+// 时长硬上限：3 分钟
+const HELP_VIDEO_MAX_DURATION_SEC = 180
+// 点击播放后等待就绪的最长时间，超时提示重试
+const VIDEO_READY_TIMEOUT_MS = 12000
 
 function fileExt(name) {
   const s = String(name || '')
   const idx = s.lastIndexOf('.')
   return idx >= 0 ? s.slice(idx + 1).toLowerCase() : ''
+}
+
+// 上传前读取本地视频元数据（分辨率 + 时长）；失败返回 null
+function probeVideoMeta(file) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file)
+    const v = document.createElement('video')
+    let done = false
+    const finish = (val) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      v.removeAttribute('src')
+      try { v.load() } catch { /* 忽略 */ }
+      URL.revokeObjectURL(url)
+      resolve(val)
+    }
+    const timer = setTimeout(() => finish(null), 5000)
+    v.preload = 'metadata'
+    v.muted = true
+    v.onloadedmetadata = () => finish({
+      width: v.videoWidth,
+      height: v.videoHeight,
+      duration: Number.isFinite(Number(v.duration)) ? Number(v.duration) : 0,
+    })
+    v.onerror = () => finish(null)
+    v.src = url
+  })
+}
+
+// 从 video 元素绘制当前帧到 canvas；尺寸非法时返回 null
+function drawVideoFrame(video, maxWidth = 640) {
+  const w = video?.videoWidth || 0
+  const h = video?.videoHeight || 0
+  if (!w || !h) return null
+  const scale = Math.min(1, maxWidth / w)
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, Math.round(w * scale))
+  canvas.height = Math.max(1, Math.round(h * scale))
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return null
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+  return canvas
+}
+
+// 截取视频首帧：支持本地 File（上传时）或远程地址（首次展示兜底），失败返回空字符串
+function captureVideoFirstFrame(source, { isFile = false, timeoutMs = 8000 } = {}) {
+  return new Promise((resolve) => {
+    if (!source) return resolve('')
+    const video = document.createElement('video')
+    let objectUrl = ''
+    let done = false
+    const finish = (value) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      try { video.removeAttribute('src'); video.load() } catch { /* 忽略 */ }
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+      resolve(value)
+    }
+    const timer = setTimeout(() => finish(''), timeoutMs)
+    const grab = () => {
+      try {
+        const canvas = drawVideoFrame(video)
+        finish(canvas ? canvas.toDataURL('image/jpeg', 0.82) : '')
+      } catch {
+        finish('')
+      }
+    }
+    video.preload = 'metadata'
+    video.muted = true
+    video.playsInline = true
+    video.onloadeddata = () => {
+      if (video.readyState >= 2) grab()
+    }
+    video.onloadedmetadata = () => {
+      if (video.readyState >= 2) return
+      try {
+        video.currentTime = Math.min(0.1, (Number(video.duration) || 0.2) / 2)
+      } catch {
+        grab()
+      }
+    }
+    video.onseeked = grab
+    video.onerror = () => finish('')
+    if (isFile) {
+      objectUrl = URL.createObjectURL(source)
+      video.src = objectUrl
+    } else {
+      // 远程地址需 CORS 允许才能绘制，不满足时会走 onerror / toDataURL 异常兜底
+      video.crossOrigin = 'anonymous'
+      video.src = String(source)
+    }
+  })
+}
+
+// dataURL → Blob，用于把截取的首帧转成可上传的图片文件
+function dataUrlToBlob(dataUrl) {
+  const [head, body] = String(dataUrl || '').split(',')
+  const mime = /data:([^;]+)/.exec(head || '')?.[1] || 'image/jpeg'
+  const bin = atob(body || '')
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i)
+  return new Blob([bytes], { type: mime })
+}
+
+// 首次展示时截取的第一帧按视频地址缓存（'' 表示已尝试且失败），避免重复解码
+const videoFirstFrameCache = new Map()
+
+// 帮助中心视频播放器：未点击时不挂载 video（不预下载），点击后才加载并展示加载中 / 失败重试
+function HelpVideoPlayer({ src, poster, title, className = '', compact = false, onRequestUrl }) {
+  const videoRef = useRef(null)
+  const timerRef = useRef(null)
+  const [started, setStarted] = useState(false)
+  const [status, setStatus] = useState('idle') // idle | loading | ready | error
+  const [currentSrc, setCurrentSrc] = useState(src || '')
+  const [attempt, setAttempt] = useState(0)
+  const [framePoster, setFramePoster] = useState(() => (src ? videoFirstFrameCache.get(src) || '' : ''))
+
+  useEffect(() => {
+    setCurrentSrc(src || '')
+    setFramePoster(src ? videoFirstFrameCache.get(src) || '' : '')
+  }, [src])
+  useEffect(() => () => clearTimeout(timerRef.current), [])
+
+  // 没有 poster 时展示前截取第一帧；截取失败保持空，由浅色渐变占位兜底
+  useEffect(() => {
+    if (started || poster || framePoster || !currentSrc) return
+    if (videoFirstFrameCache.has(currentSrc)) {
+      const cached = videoFirstFrameCache.get(currentSrc)
+      if (cached) setFramePoster(cached)
+      return
+    }
+    videoFirstFrameCache.set(currentSrc, '')
+    let alive = true
+    captureVideoFirstFrame(currentSrc)
+      .then((frame) => {
+        if (!frame) return
+        videoFirstFrameCache.set(currentSrc, frame)
+        if (alive) setFramePoster(frame)
+      })
+      .catch(() => {})
+    return () => { alive = false }
+  }, [started, poster, framePoster, currentSrc])
+
+  const armTimeout = () => {
+    clearTimeout(timerRef.current)
+    timerRef.current = setTimeout(() => {
+      setStatus((s) => (s === 'loading' ? 'error' : s))
+    }, VIDEO_READY_TIMEOUT_MS)
+  }
+
+  const start = () => {
+    if (!currentSrc) return
+    clearTimeout(timerRef.current)
+    setStarted(true)
+    setStatus('loading')
+    armTimeout()
+  }
+
+  const handleReady = () => {
+    clearTimeout(timerRef.current)
+    setStatus('ready')
+    try { videoRef.current?.play?.().catch(() => {}) } catch { /* 忽略 */ }
+  }
+
+  const handleError = () => {
+    clearTimeout(timerRef.current)
+    setStatus('error')
+  }
+
+  const retry = async () => {
+    clearTimeout(timerRef.current)
+    setStatus('loading')
+    setAttempt((a) => a + 1)
+    armTimeout()
+    if (typeof onRequestUrl === 'function') {
+      try {
+        const fresh = await onRequestUrl()
+        if (fresh) setCurrentSrc(fresh)
+      } catch { /* 保留当前地址，等待超时提示 */ }
+    }
+  }
+
+  const cover = poster || framePoster
+
+  if (!started) {
+    return (
+      <button
+        type="button"
+        onClick={start}
+        title={title || '播放视频'}
+        aria-label={title || '播放视频'}
+        className={`group relative block overflow-hidden ${className}`}
+      >
+        {cover ? (
+          <img src={cover} alt="" className="h-full w-full object-cover" />
+        ) : (
+          <span className="block h-full w-full bg-gradient-to-br from-blue-50 via-white to-slate-100" />
+        )}
+        <span
+          className={`absolute inset-0 flex flex-col items-center justify-center transition ${
+            cover ? 'bg-slate-900/20 group-hover:bg-slate-900/35' : 'bg-transparent'
+          }`}
+        >
+          <span
+            className={`flex items-center justify-center rounded-full shadow ${
+              compact ? 'h-8 w-8' : 'h-10 w-10'
+            } ${cover ? 'bg-white/90 text-blue-600' : 'bg-blue-600 text-white'}`}
+          >
+            <svg viewBox="0 0 24 24" className={`ml-0.5 fill-current ${compact ? 'h-4 w-4' : 'h-5 w-5'}`} aria-hidden="true">
+              <path d="M8 5v14l11-7z" />
+            </svg>
+          </span>
+          <span className={`mt-1.5 text-[11px] ${cover ? 'text-white/90' : 'text-slate-500'}`}>
+            点击播放视频
+          </span>
+        </span>
+      </button>
+    )
+  }
+
+  return (
+    <div className={`relative overflow-hidden ${className}`}>
+      <video
+        key={attempt}
+        ref={videoRef}
+        src={currentSrc}
+        poster={cover || undefined}
+        preload="metadata"
+        playsInline
+        autoPlay
+        controls
+        onCanPlay={handleReady}
+        onLoadedData={handleReady}
+        onError={handleError}
+        className="h-full w-full bg-slate-900 object-contain"
+      />
+      {status === 'loading' && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/60 text-xs text-white">
+          视频加载中…
+        </div>
+      )}
+      {status === 'error' && (
+        <div className="absolute inset-0 flex items-center justify-center bg-black/70">
+          <button
+            type="button"
+            onClick={retry}
+            className="rounded-lg bg-white/90 px-3 py-1.5 text-xs font-medium text-slate-800 transition hover:bg-white"
+          >
+            加载失败，点击重试
+          </button>
+        </div>
+      )}
+    </div>
+  )
 }
 
 // 帮助中心自存媒体（help/ 前缀）需换签名地址后展示；外部 http(s) 链接直接使用
@@ -114,6 +404,7 @@ function draftToPayload(draft) {
     media_url: draft.mediaUrl || '',
     screenshot_url: first.image?.src || '',
     video_url: first.video?.url || '',
+    poster_url: first.video?.poster || '',
     video_caption: first.video?.caption || '',
     video_duration: first.video?.duration || '',
     sort_order: Number.isFinite(Number(draft.sortOrder)) ? Math.trunc(Number(draft.sortOrder)) : 0,
@@ -144,11 +435,21 @@ export default function HelpCenterView({ user } = {}) {
   const [uploadingKey, setUploadingKey] = useState('')
   const [uploadPct, setUploadPct] = useState(0)
   const [uploadErrors, setUploadErrors] = useState({})
+  // 非阻断上传提示（如分辨率超过建议 720p）
+  const [uploadWarnings, setUploadWarnings] = useState({})
   // 新增帮助模块弹窗（仅管理员）
   const [newOpen, setNewOpen] = useState(false)
   const [newForm, setNewForm] = useState({ title: '', desc: '', sortOrder: 0, isPublished: true })
   const [newError, setNewError] = useState('')
   const [newSaving, setNewSaving] = useState(false)
+  // 窄屏（< lg）模块导航抽屉开关
+  const [navOpen, setNavOpen] = useState(false)
+  // 顶部搜索关键词
+  const [query, setQuery] = useState('')
+  const keyword = query.trim().toLowerCase()
+  // 常见问题折叠状态：key 为「条目 id-下标」，默认全部收起
+  const [openFaqs, setOpenFaqs] = useState({})
+  const toggleFaq = (key) => setOpenFaqs((m) => ({ ...m, [key]: !m[key] }))
 
   const rememberSigned = (path, signedUrl) => {
     if (!path || !signedUrl) return
@@ -186,10 +487,12 @@ export default function HelpCenterView({ user } = {}) {
     modules.forEach((m) => (m.items || []).forEach((it) => {
       collect(it.image?.src)
       collect(it.video?.url)
+      collect(it.video?.poster)
     }))
     if (editing) editing.items.forEach((it) => {
       collect(it.image?.src)
       collect(it.video?.url)
+      collect(it.video?.poster)
     })
     paths.forEach((p) => {
       if (signedRef.current.has(p) || pendingRef.current.has(p)) return
@@ -225,6 +528,7 @@ export default function HelpCenterView({ user } = {}) {
   const active = modules.find((m) => m.id === activeId) || modules[0]
 
   const selectModule = (id) => {
+    setNavOpen(false)
     if (id === active?.id) return
     routerNavigate(`/help?module=${id}`, { replace: true })
   }
@@ -233,6 +537,7 @@ export default function HelpCenterView({ user } = {}) {
     if (!isAdmin || !active) return
     setEditError('')
     setUploadErrors({})
+    setUploadWarnings({})
     setUploadingKey('')
     setUploadPct(0)
     setEditing(toDraft(active))
@@ -243,10 +548,12 @@ export default function HelpCenterView({ user } = {}) {
     setEditing(null)
     setEditError('')
     setUploadErrors({})
+    setUploadWarnings({})
   }
 
   const openNewModule = () => {
     if (!isAdmin) return
+    setNavOpen(false)
     const maxOrder = modules.reduce((max, m) => Math.max(max, Number(m.sortOrder) || 0), -1)
     setNewForm({ title: '', desc: '', sortOrder: maxOrder + 1, isPublished: true })
     setNewError('')
@@ -276,6 +583,7 @@ export default function HelpCenterView({ user } = {}) {
         media_url: '',
         screenshot_url: '',
         video_url: '',
+        poster_url: '',
         video_caption: '',
         video_duration: '',
         sort_order: Number.isFinite(Number(newForm.sortOrder)) ? Math.trunc(Number(newForm.sortOrder)) : 0,
@@ -289,6 +597,7 @@ export default function HelpCenterView({ user } = {}) {
       setNotice({ text: `已新增帮助模块「${title}」，可继续添加帮助条目` })
       setEditError('')
       setUploadErrors({})
+      setUploadWarnings({})
       setUploadingKey('')
       setUploadPct(0)
       setEditing(toDraft(nextModule))
@@ -299,12 +608,12 @@ export default function HelpCenterView({ user } = {}) {
     }
   }
 
-  // 管理员本地上传帮助媒体：前端先校验格式/大小，上传失败仅提示错误、保留表单全部内容
+  // 管理员本地上传帮助媒体：硬限制格式/大小/时长，分辨率仅作建议提示，上传失败保留表单内容
   const handleUpload = async (idx, kind, file) => {
     const key = `${idx}-${kind}`
     if (!file || uploadingKey) return
     const ext = fileExt(file.name)
-    if (kind === 'image') {
+    if (kind === 'image' || kind === 'poster') {
       if (!HELP_IMAGE_EXTS.includes(ext)) {
         setUploadErrors((m) => ({ ...m, [key]: '仅支持 jpg/png/webp 图片' }))
         return
@@ -322,12 +631,32 @@ export default function HelpCenterView({ user } = {}) {
         setUploadErrors((m) => ({ ...m, [key]: `视频不能超过 ${HELP_VIDEO_MAX_MB}MB，请压缩后重试` }))
         return
       }
+      const meta = await probeVideoMeta(file)
+      if (!meta || !meta.width || !meta.height) {
+        setUploadErrors((m) => ({ ...m, [key]: '无法读取视频信息，请确认文件为可正常播放的 mp4/webm' }))
+        return
+      }
+      if (meta.duration > HELP_VIDEO_MAX_DURATION_SEC) {
+        const m = Math.floor(meta.duration / 60)
+        const s = Math.round(meta.duration % 60)
+        setUploadErrors((m) => ({ ...m, [key]: `视频时长不能超过 3 分钟（当前 ${m} 分 ${s} 秒），请裁剪后重试` }))
+        return
+      }
+      const overRecommended = Math.max(meta.width, meta.height) > HELP_VIDEO_RECOMMEND_WIDTH
+        || Math.min(meta.width, meta.height) > HELP_VIDEO_RECOMMEND_HEIGHT
+      setUploadWarnings((m) => ({
+        ...m,
+        [key]: overRecommended
+          ? `当前 ${meta.width}×${meta.height} 超过 720p，建议压缩到 720p 以减少加载时间（已允许继续上传）`
+          : '',
+      }))
     }
     setUploadErrors((m) => ({ ...m, [key]: '' }))
     setUploadingKey(key)
     setUploadPct(0)
+    const needAutoPoster = kind === 'video' && !String(editing?.items?.[idx]?.video?.poster || '').trim()
     try {
-      const res = await uploadHelpMedia(file, { kind, onProgress: (p) => setUploadPct(p) })
+      const res = await uploadHelpMedia(file, { kind: kind === 'poster' ? 'image' : kind, onProgress: (p) => setUploadPct(p) })
       rememberSigned(res.path, res.signedUrl)
       setEditing((d) => {
         if (!d) return d
@@ -335,12 +664,35 @@ export default function HelpCenterView({ user } = {}) {
           ...d,
           items: d.items.map((it, i) => {
             if (i !== idx) return it
-            return kind === 'image'
-              ? { ...it, image: { ...it.image, src: res.path } }
-              : { ...it, video: { ...it.video, url: res.path } }
+            if (kind === 'image') return { ...it, image: { ...it.image, src: res.path } }
+            if (kind === 'poster') return { ...it, video: { ...it.video, poster: res.path } }
+            return { ...it, video: { ...it.video, url: res.path } }
           }),
         }
       })
+      // 视频上传成功后若尚未设置封面，自动截取第一帧作为封面图并上传；失败则静默降级为浅色占位
+      if (needAutoPoster) {
+        try {
+          const frame = await captureVideoFirstFrame(file, { isFile: true })
+          if (frame) {
+            const posterFile = new File([dataUrlToBlob(frame)], `help-poster-${Date.now()}.jpg`, { type: 'image/jpeg' })
+            const posterRes = await uploadHelpMedia(posterFile, { kind: 'image' })
+            rememberSigned(posterRes.path, posterRes.signedUrl)
+            setEditing((d) => {
+              if (!d) return d
+              return {
+                ...d,
+                items: d.items.map((it, i) => {
+                  if (i !== idx || String(it.video?.poster || '').trim()) return it
+                  return { ...it, video: { ...it.video, poster: posterRes.path } }
+                }),
+              }
+            })
+          }
+        } catch (frameErr) {
+          console.warn('[HelpCenter] 自动截取视频首帧失败，保留浅色占位:', frameErr?.message || frameErr)
+        }
+      }
     } catch (e) {
       setUploadErrors((m) => ({ ...m, [key]: e?.message || '上传失败，请重试' }))
     } finally {
@@ -480,6 +832,7 @@ export default function HelpCenterView({ user } = {}) {
         media_url: old.mediaUrl || '',
         screenshot_url: old.items?.[0]?.image?.src || '',
         video_url: old.items?.[0]?.video?.url || '',
+        poster_url: old.items?.[0]?.video?.poster || '',
         video_caption: old.items?.[0]?.video?.caption || '',
         video_duration: old.items?.[0]?.video?.duration || '',
         sort_order: old.sortOrder || 0,
@@ -496,6 +849,50 @@ export default function HelpCenterView({ user } = {}) {
       setSaving(false)
     }
   }
+
+  // 左侧模块列表（不含底部新增按钮）：桌面固定导航与窄屏抽屉共用
+  const renderModuleList = () => {
+    const shownModules = keyword ? modules.filter((m) => moduleMatchesKeyword(m, keyword)) : modules
+    if (shownModules.length === 0) {
+      return <p className="px-3 py-4 text-center text-xs text-gray-400">未找到相关模块</p>
+    }
+    return (
+      <>
+        {shownModules.map((m) => {
+          const selected = m.id === active.id
+          return (
+            <button
+              key={m.id}
+              type="button"
+              onClick={() => selectModule(m.id)}
+              className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-3 text-left text-sm font-semibold transition ${
+                selected
+                  ? 'bg-blue-50 text-blue-600'
+                  : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
+              }`}
+            >
+              <span className="min-w-0 flex-1 truncate">{m.title}</span>
+              {isAdmin && m.isPublished === false && (
+                <span className="shrink-0 rounded-full bg-gray-100 px-1.5 py-0.5 text-[10px] text-gray-400">未发布</span>
+              )}
+              <ChevronRightIcon className={`h-4 w-4 shrink-0 ${selected ? 'text-blue-500' : 'text-gray-300'}`} />
+            </button>
+          )
+        })}
+      </>
+    )
+  }
+
+  // 「+ 新增帮助模块」按钮：固定在左侧导航底部，不随模块列表滚动
+  const addModuleButton = isAdmin ? (
+    <button
+      type="button"
+      onClick={openNewModule}
+      className="mt-1 flex w-full shrink-0 items-center justify-center rounded-lg border border-dashed border-gray-300 px-3 py-2 text-xs font-medium text-gray-500 transition hover:border-blue-300 hover:text-blue-600"
+    >
+      + 新增帮助模块
+    </button>
+  ) : null
 
   if (!active) {
     return (
@@ -516,21 +913,54 @@ export default function HelpCenterView({ user } = {}) {
     )
   }
 
+  // 搜索时右侧只展示命中的条目；保留原始下标，避免删除条目时错位
+  const keywordModuleHit = !!keyword && (matchKeyword(active.title, keyword) || matchKeyword(active.desc, keyword))
+  const visibleItems = active.items
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => !keyword || keywordModuleHit || itemMatchesKeyword(item, keyword))
+
   return (
-    <div className="mt-2 pb-4">
-      <div className="flex items-center gap-2">
-        <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-50 text-blue-600">
-          <BookIcon className="h-5 w-5" />
-        </span>
-        <div>
-          <h2 className="text-xl font-bold text-gray-900">帮助中心</h2>
-          <p className="mt-0.5 text-sm text-gray-500">按模块查看使用说明，各页面的「查看使用指南」都会定位到这里。</p>
+    <div className="relative flex h-[calc(100dvh-66px-3rem)] flex-col overflow-hidden">
+      {/* 顶部标题区（固定）：样式与颜色对齐 P0 自查顶部横幅 */}
+      <div className="relative shrink-0 overflow-hidden rounded-3xl border-2 border-[#ffffff] bg-gradient-to-br from-blue-50 via-white to-blue-100/60 px-8 py-11 [box-shadow:0_0_28px_rgba(37,99,235,0.08)]">
+        <div className="relative z-10 flex items-center justify-between gap-4">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setNavOpen(true)}
+                className="shrink-0 rounded-lg border border-blue-100 bg-white px-3 py-1.5 text-xs font-medium text-gray-600 transition hover:bg-blue-50 lg:hidden"
+              >
+                模块列表
+              </button>
+            </div>
+            <h2 className="text-3xl font-bold tracking-tight text-gray-900">帮助中心</h2>
+            <p className="mt-1.5 text-sm text-gray-500">查找操作指南，快速解决使用中的常见问题。</p>
+            <div className="mt-4 flex w-full max-w-[460px] items-center gap-2 rounded-xl bg-white px-3.5 py-2.5 shadow-[0_4px_14px_rgba(37,99,235,0.08)]">
+              <svg viewBox="0 0 24 24" className="h-4 w-4 shrink-0 text-gray-400" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" />
+                <path d="M20 20l-3.5-3.5" strokeLinecap="round" />
+              </svg>
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="搜索问题，例如「图片」或「角色」"
+                className="min-w-0 flex-1 bg-transparent text-sm text-gray-700 outline-none placeholder:text-gray-400"
+              />
+              {query && <SearchClearButton onClick={() => setQuery('')} />}
+            </div>
+          </div>
+          {/* 右侧装饰：帮助中心专用插画 */}
+          <div className="pointer-events-none absolute right-4 top-1/2 hidden -translate-y-1/2 md:block">
+            <img src="/assets/images/help-art.png" alt="" className="h-[200px] w-auto opacity-90" />
+          </div>
         </div>
       </div>
 
       {/* 保存 / 撤销提示 */}
       {notice && (
-        <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-blue-100 bg-blue-50 px-4 py-2.5">
+        <div className="mt-3 flex shrink-0 items-center justify-between gap-3 rounded-xl border border-blue-100 bg-blue-50 px-4 py-2.5">
           <span className="text-xs text-blue-700">{notice.text}</span>
           <div className="flex shrink-0 items-center gap-2">
             {isAdmin && undoSnap && readUndo() && (
@@ -554,43 +984,15 @@ export default function HelpCenterView({ user } = {}) {
         </div>
       )}
 
-      <div className="mt-5 grid grid-cols-1 gap-6 lg:grid-cols-[240px_minmax(0,1fr)]">
-        {/* 左侧模块导航 */}
-        <nav className="h-fit rounded-2xl border border-gray-200 bg-white p-2">
-          {modules.map((m) => {
-            const selected = m.id === active.id
-            return (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => selectModule(m.id)}
-                className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition ${
-                  selected
-                    ? 'bg-blue-50 font-medium text-blue-600'
-                    : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
-                }`}
-              >
-                <span className="min-w-0 flex-1 truncate">{m.title}</span>
-                {isAdmin && m.isPublished === false && (
-                  <span className="shrink-0 rounded-full bg-gray-100 px-1.5 py-0.5 text-[10px] text-gray-400">未发布</span>
-                )}
-                <ChevronRightIcon className={`h-4 w-4 shrink-0 ${selected ? 'text-blue-500' : 'text-gray-300'}`} />
-              </button>
-            )
-          })}
-          {isAdmin && (
-            <button
-              type="button"
-              onClick={openNewModule}
-              className="mt-1 flex w-full items-center justify-center rounded-lg border border-dashed border-gray-300 px-3 py-2 text-xs font-medium text-gray-500 transition hover:border-blue-300 hover:text-blue-600"
-            >
-              + 新增帮助模块
-            </button>
-          )}
+      <div className="mt-4 flex min-h-0 flex-1 gap-6">
+        {/* 左侧模块导航：桌面固定宽度，列表独立滚动，新增按钮固定在底部；窄屏收进抽屉 */}
+        <nav className="hidden w-[240px] shrink-0 flex-col overflow-hidden rounded-2xl bg-white p-2 lg:flex">
+          <div className="scrollbar-thin min-h-0 flex-1 space-y-1.5 overflow-y-auto">{renderModuleList()}</div>
+          {addModuleButton}
         </nav>
 
-        {/* 右侧内容区 */}
-        <div className="min-w-0">
+        {/* 右侧帮助内容区：唯一主滚动区 */}
+        <div className="scrollbar-thin min-h-0 min-w-0 flex-1 overflow-y-auto px-1 pb-6 pt-5 [scroll-padding-top:1.25rem] [scroll-padding-bottom:1.5rem]">
           <div className="rounded-2xl border border-blue-100 bg-gradient-to-br from-blue-50 to-blue-100/50 p-5">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
@@ -602,7 +1004,7 @@ export default function HelpCenterView({ user } = {}) {
                     </span>
                   )}
                 </div>
-                {active.desc && <p className="mt-1 text-xs leading-relaxed text-gray-600">{active.desc}</p>}
+                {active.desc && <p className="mt-1 text-sm leading-relaxed text-gray-600">{active.desc}</p>}
               </div>
               {isAdmin && (
                 <div className="flex shrink-0 items-center gap-2">
@@ -627,7 +1029,12 @@ export default function HelpCenterView({ user } = {}) {
           </div>
 
           <div className="mt-4 space-y-4">
-            {active.items.map((item, idx) => (
+            {keyword && visibleItems.length === 0 && (
+              <div className="rounded-2xl border border-gray-200 bg-white p-10 text-center text-sm text-gray-400">
+                未找到相关内容，换个关键词试试
+              </div>
+            )}
+            {visibleItems.map(({ item, index: idx }) => (
               <section key={item.id} className="rounded-2xl border border-gray-200 bg-white p-5">
                 <div className="flex items-start justify-between gap-3">
                   <h4 className="min-w-0 flex-1 text-sm font-semibold text-gray-900">{item.title}</h4>
@@ -645,9 +1052,9 @@ export default function HelpCenterView({ user } = {}) {
 
                 {/* 文字步骤 */}
                 {item.steps?.length > 0 && (
-                  <ol className="mt-3 space-y-2">
+                  <ol className="mt-4 space-y-3">
                     {item.steps.map((step, i) => (
-                      <li key={i} className="flex gap-2.5 text-xs leading-relaxed text-gray-600">
+                      <li key={i} className="flex gap-2.5 text-sm leading-relaxed text-gray-600">
                         <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-blue-50 text-[11px] font-semibold text-blue-600">
                           {i + 1}
                         </span>
@@ -685,18 +1092,29 @@ export default function HelpCenterView({ user } = {}) {
                     {mediaView(item.video.url).url ? (
                       <figure>
                         {toHelpStoragePath(item.video.url) || isDirectVideoUrl(item.video.url) ? (
-                          <video
+                          <HelpVideoPlayer
                             src={mediaView(item.video.url).url}
-                            poster={item.video.poster || undefined}
-                            controls
-                            className="w-full rounded-xl border border-gray-200 bg-black"
+                            poster={item.video.poster ? mediaSrc(item.video.poster) : ''}
+                            title={item.video.caption || item.title}
+                            className="mx-auto aspect-video w-full max-w-[640px] rounded-xl border border-gray-200 bg-slate-900"
+                            onRequestUrl={async () => {
+                              const p = toHelpStoragePath(item.video.url)
+                              if (!p) return mediaView(item.video.url).url
+                              try {
+                                const fresh = await getSignedFileUrl(p)
+                                rememberSigned(p, fresh)
+                                return fresh
+                              } catch {
+                                return mediaView(item.video.url).url
+                              }
+                            }}
                           />
                         ) : (
                           <iframe
                             src={mediaView(item.video.url).url}
                             title={item.video.caption || item.title}
                             allowFullScreen
-                            className="aspect-video w-full rounded-xl border border-gray-200 bg-black"
+                            className="mx-auto aspect-video w-full max-w-[640px] rounded-xl border border-gray-200 bg-slate-900"
                           />
                         )}
                         {(item.video.caption || item.video.duration) && (
@@ -714,17 +1132,37 @@ export default function HelpCenterView({ user } = {}) {
                   </div>
                 )}
 
-                {/* 常见问题 */}
+                {/* 常见问题：可折叠 FAQ 手风琴，默认只显示问题行 */}
                 {item.faqs?.length > 0 && (
-                  <div className="mt-4 border-t border-gray-100 pt-3">
-                    <div className="text-xs font-semibold text-gray-700">常见问题</div>
-                    <div className="mt-2 space-y-2">
-                      {item.faqs.map((faq, i) => (
-                        <div key={i} className="rounded-lg bg-gray-50 px-3 py-2">
-                          <p className="text-xs font-medium text-gray-700">{faq.q}</p>
-                          <p className="mt-1 text-xs leading-relaxed text-gray-500">{faq.a}</p>
-                        </div>
-                      ))}
+                  <div className="mt-5">
+                    <div className="text-[15px] font-bold text-gray-900">常见问题</div>
+                    <div className="mt-3 space-y-3">
+                      {item.faqs.map((faq, i) => {
+                        const key = `${item.id}-${i}`
+                        const open = !!openFaqs[key]
+                        return (
+                          <div
+                            key={key}
+                            className="overflow-hidden rounded-xl border border-gray-200 bg-white transition hover:border-blue-200 hover:bg-blue-50/40"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => toggleFaq(key)}
+                              aria-expanded={open}
+                              className="flex w-full items-center gap-2.5 px-4 py-3 text-left"
+                            >
+                              <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-blue-50 text-[11px] font-bold text-blue-600">Q</span>
+                              <span className="min-w-0 flex-1 text-sm font-semibold text-gray-900">{faq.q}</span>
+                              <ChevronRightIcon className={`h-4 w-4 shrink-0 text-gray-400 transition-transform ${open ? 'rotate-90' : ''}`} />
+                            </button>
+                            {open && (
+                              <div className="border-t border-gray-100 py-3 pl-11 pr-4 text-[13px] leading-relaxed text-gray-500">
+                                {faq.a}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
                     </div>
                   </div>
                 )}
@@ -733,6 +1171,27 @@ export default function HelpCenterView({ user } = {}) {
           </div>
         </div>
       </div>
+
+      {/* 窄屏模块导航抽屉 */}
+      {navOpen && (
+        <div className="absolute inset-0 z-30 flex lg:hidden">
+          <div className="absolute inset-0 bg-black/30" onClick={() => setNavOpen(false)} />
+          <nav className="relative z-10 flex h-full w-64 max-w-[80%] flex-col overflow-hidden rounded-r-2xl border-r border-gray-200 bg-white p-2 shadow-xl">
+            <div className="flex shrink-0 items-center justify-between px-3 py-2">
+              <span className="text-xs font-semibold text-gray-500">帮助模块</span>
+              <button
+                type="button"
+                onClick={() => setNavOpen(false)}
+                className="text-xs text-gray-400 transition hover:text-gray-600"
+              >
+                关闭
+              </button>
+            </div>
+            <div className="scrollbar-thin min-h-0 flex-1 space-y-1.5 overflow-y-auto">{renderModuleList()}</div>
+            {addModuleButton}
+          </nav>
+        </div>
+      )}
 
       {/* 管理员编辑弹窗 */}
       {editing && (
@@ -940,6 +1399,7 @@ export default function HelpCenterView({ user } = {}) {
                             onClick={() => {
                               updateDraftItem(idx, { video: { ...item.video, url: '' } })
                               setUploadErrors((m) => ({ ...m, [`${idx}-video`]: '' }))
+                              setUploadWarnings((m) => ({ ...m, [`${idx}-video`]: '' }))
                             }}
                             className="shrink-0 rounded-lg border border-red-200 bg-white px-3 py-2 text-xs font-medium text-red-500 transition hover:bg-red-50 disabled:opacity-50"
                           >
@@ -947,16 +1407,21 @@ export default function HelpCenterView({ user } = {}) {
                           </button>
                         )}
                       </div>
-                      <p className="mt-1 text-[11px] text-gray-400">支持 mp4/webm，≤{HELP_VIDEO_MAX_MB}MB，不做转码；也可手动粘贴外部链接</p>
+                      <p className="mt-1 text-[11px] text-gray-400">支持 mp4/webm，≤{HELP_VIDEO_MAX_MB}MB，时长 ≤3 分钟；建议 720p（超过仍可上传，但加载较慢）；也可手动粘贴外部链接</p>
                       {uploadErrors[`${idx}-video`] && (
                         <p className="mt-1 text-[11px] text-red-500">{uploadErrors[`${idx}-video`]}</p>
                       )}
+                      {uploadWarnings[`${idx}-video`] && (
+                        <p className="mt-1 text-[11px] text-amber-600">{uploadWarnings[`${idx}-video`]}</p>
+                      )}
                       {item.video?.url ? (
                         mediaSrc(item.video.url) && (toHelpStoragePath(item.video.url) || isDirectVideoUrl(item.video.url)) && (
-                          <video
+                          <HelpVideoPlayer
                             src={mediaSrc(item.video.url)}
-                            controls
-                            className="mt-2 max-h-32 rounded-lg border border-gray-200 bg-black"
+                            poster={item.video.poster ? mediaSrc(item.video.poster) : ''}
+                            title={item.video.caption || item.title}
+                            compact
+                            className="mt-2 h-24 w-40 rounded-lg border border-gray-200 bg-slate-100"
                           />
                         )
                       ) : (
@@ -975,6 +1440,54 @@ export default function HelpCenterView({ user } = {}) {
                         className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
                       />
                     </div>
+                  </div>
+
+                  <div className="mt-3">
+                    <label className="text-xs text-gray-500">视频封面图（poster_url，可选）</label>
+                    <div className="mt-1 flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={item.video?.poster || ''}
+                        onChange={(e) => updateDraftItem(idx, { video: { ...item.video, poster: e.target.value } })}
+                        placeholder="上传封面或粘贴图片链接"
+                        className="min-w-0 flex-1 rounded-lg border border-gray-300 px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+                      />
+                      <label
+                        className={`shrink-0 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs font-medium text-blue-600 transition hover:bg-blue-50 ${
+                          uploadingKey ? 'pointer-events-none opacity-50' : 'cursor-pointer'
+                        }`}
+                      >
+                        {uploadingKey === `${idx}-poster` ? `上传中 ${uploadPct}%` : '上传封面'}
+                        <input
+                          type="file"
+                          accept={HELP_IMAGE_ACCEPT}
+                          className="hidden"
+                          disabled={!!uploadingKey}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0]
+                            e.target.value = ''
+                            if (f) handleUpload(idx, 'poster', f)
+                          }}
+                        />
+                      </label>
+                      {item.video?.poster && (
+                        <button
+                          type="button"
+                          disabled={!!uploadingKey}
+                          onClick={() => {
+                            updateDraftItem(idx, { video: { ...item.video, poster: '' } })
+                            setUploadErrors((m) => ({ ...m, [`${idx}-poster`]: '' }))
+                          }}
+                          className="shrink-0 rounded-lg border border-red-200 bg-white px-3 py-2 text-xs font-medium text-red-500 transition hover:bg-red-50 disabled:opacity-50"
+                        >
+                          删除
+                        </button>
+                      )}
+                    </div>
+                    <p className="mt-1 text-[11px] text-gray-400">建议 16:9 截图（jpg/png/webp，≤{HELP_IMAGE_MAX_MB}MB）；不填时自动截取视频首帧，截取失败显示浅色占位</p>
+                    {uploadErrors[`${idx}-poster`] && (
+                      <p className="mt-1 text-[11px] text-red-500">{uploadErrors[`${idx}-poster`]}</p>
+                    )}
                   </div>
 
                   <div className="mt-3">

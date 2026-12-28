@@ -8,6 +8,7 @@ import { usePlatform } from '../App'
 import { useTreeStore } from '../store/treeStore'
 import { useConfirm } from '../store/confirmStore'
 import PageState from './PageState'
+import SearchClearButton from './SearchClearButton'
 import {
   DndContext,
   closestCenter,
@@ -54,6 +55,8 @@ import {
   getCurrentUserId,
 } from '../lib/supabase'
 import { loadP0Checklist } from '../lib/p0Checklist'
+import { resolveWorkspaceP0Enabled } from '../lib/workspaceP0'
+import { resolveChecklistName } from '../lib/checklistDisplay'
 
 const iconMap = {
   grid: GridIcon,
@@ -1059,9 +1062,6 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
   const applyRootSortOrder = useTreeStore((s) => s.applyRootSortOrder)
   const [showRecycle, setShowRecycle] = useState(false)
   const [showNewRoot, setShowNewRoot] = useState(false)
-  const [showNewWorkspace, setShowNewWorkspace] = useState(false)
-  const [wsForm, setWsForm] = useState({ platform: '', name: '', description: '' })
-  const [wsSaving, setWsSaving] = useState(false)
   // P0 角标：自动汇入项数（DB 中 tags='P0' 的文章+资源） + 自定义项数（localStorage）
   const [p0AutoCount, setP0AutoCount] = useState(0)
   const [p0CustomCount, setP0CustomCount] = useState(0)
@@ -1093,23 +1093,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
     }
   }
 
-  const submitCreateWorkspace = async () => {
-    if (wsSaving) return
-    setWsSaving(true)
-    try {
-      await createWorkspace({
-        platform: wsForm.platform.trim(),
-        name: wsForm.name.trim(),
-        description: wsForm.description.trim(),
-      })
-      setShowNewWorkspace(false)
-      notify?.('工作空间已创建')
-    } catch (err) {
-      notify?.(`创建空间失败：${err.message}`)
-    } finally {
-      setWsSaving(false)
-    }
-  }
+  
 
   // 仅 mount 时拉一次；refreshSignal 和 activeView 变化时不再重复拉
   useEffect(() => {
@@ -1378,14 +1362,10 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
             className="w-full rounded-lg border border-gray-200 bg-gray-50 py-2 pl-9 pr-9 text-sm text-gray-800 outline-none transition placeholder:text-gray-400 focus:border-blue-400 focus:bg-white focus:ring-2 focus:ring-blue-100"
           />
           {search.trim() && (
-            <button
+            <SearchClearButton
               onClick={() => onSearch('')}
-              className="absolute right-2.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full bg-gray-200 text-gray-500 transition hover:bg-gray-300 hover:text-gray-700"
-            >
-              <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-              </svg>
-            </button>
+              className="absolute right-2.5 top-1/2 -translate-y-1/2"
+            />
           )}
         </div>
       </div>
@@ -1393,6 +1373,10 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
       {/* 菜单 */}
       <nav className="scrollbar-thin flex-1 overflow-y-auto px-2 pb-4">
         {navSections.map((section, idx) => {
+          // 工作区级检查项开关：未启用时隐藏入口与角标；启用时名称取工作区自定义显示名
+          const p0Hints = { autoCount: p0AutoCount, customCount: p0CustomCount }
+          const p0Enabled = resolveWorkspaceP0Enabled(currentWorkspace, p0Hints)
+          const checklistName = resolveChecklistName(currentWorkspace, p0Hints)
           // 用真实数据库统计覆盖写死的角标数字
           const overrideCount = (it) => {
             if (it.view === 'forms' && formCount != null) return formCount
@@ -1404,9 +1388,12 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
             if (it.view === 'p0') return p0AutoCount + p0CustomCount
             return it.count
           }
+          const visibleItems = section.items
+            .filter((it) => it.view !== 'p0' || p0Enabled)
+            .map((it) => (it.view === 'p0' ? { ...it, label: checklistName } : it))
           const items = kw
-            ? section.items.filter((it) => it.label.toLowerCase().includes(kw))
-            : section.items.map((it) => ({ ...it, count: overrideCount(it) }))
+            ? visibleItems.filter((it) => it.label.toLowerCase().includes(kw))
+            : visibleItems.map((it) => ({ ...it, count: overrideCount(it) }))
           if (items.length === 0) return null
 
           const isCollapsed = section.title && collapsed.has(section.title)
@@ -1629,10 +1616,9 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
           <button
             onMouseEnter={() => setShowNewbieTip(false)}
             onClick={() => {
-              // 还没有任何工作空间时，禁止直接建知识库目录，改为引导先创建空间
+              // 还没有任何工作空间时，禁止直接建知识库目录，改为进入内嵌模板选择页
               if (!workspaces || workspaces.length === 0) {
-                setWsForm({ platform: currentPlatform, name: '', description: '' })
-                setShowNewWorkspace(true)
+                onNavigate('overview')
               } else {
                 setShowNewRoot(true)
               }
@@ -1726,64 +1712,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
         document.body
       )}
 
-      {/* 无工作空间时：先创建空间的弹窗 */}
-      {showNewWorkspace && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/30" onClick={() => !wsSaving && setShowNewWorkspace(false)}>
-          <div className="w-[420px] rounded-xl bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
-            <h3 className="text-base font-semibold text-gray-900">新建工作空间</h3>
-            <p className="mt-1 text-xs text-gray-500">创建空间后，才能在其中新建知识库目录。</p>
-            <div className="mt-4 space-y-3">
-              <div>
-                <label className="text-xs text-gray-500">平台标识（如 B端 / C端 / 小程序端）</label>
-                <input
-                  value={wsForm.platform}
-                  onChange={(e) => setWsForm({ ...wsForm, platform: e.target.value })}
-                  onKeyDown={(e) => e.key === 'Enter' && submitCreateWorkspace()}
-                  className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
-                  placeholder="B端"
-                  autoFocus
-                />
-              </div>
-              <div>
-                <label className="text-xs text-gray-500">显示名</label>
-                <input
-                  value={wsForm.name}
-                  onChange={(e) => setWsForm({ ...wsForm, name: e.target.value })}
-                  onKeyDown={(e) => e.key === 'Enter' && submitCreateWorkspace()}
-                  className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
-                  placeholder="产品知识库"
-                />
-              </div>
-              <div>
-                <label className="text-xs text-gray-500">描述</label>
-                <textarea
-                  value={wsForm.description}
-                  onChange={(e) => setWsForm({ ...wsForm, description: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
-                  rows={2}
-                  placeholder="一句话描述这个知识库"
-                />
-              </div>
-            </div>
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                onClick={() => setShowNewWorkspace(false)}
-                disabled={wsSaving}
-                className="rounded-lg border border-gray-200 px-3.5 py-2 text-sm text-gray-600 transition hover:bg-gray-50 disabled:opacity-50"
-              >
-                取消
-              </button>
-              <button
-                onClick={submitCreateWorkspace}
-                disabled={wsSaving || !wsForm.platform.trim() || !wsForm.name.trim()}
-                className="rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-50"
-              >
-                {wsSaving ? '保存中...' : '保存'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      
 
       {/* 新增顶级目录输入对话框 */}
       <PromptDialog

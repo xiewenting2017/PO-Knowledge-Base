@@ -7,6 +7,7 @@ import GlobalConfirmDialog from './components/GlobalConfirmDialog'
 import GlobalPromptDialog from './components/GlobalPromptDialog'
 import RichTextEditor from './components/RichTextEditor'
 import PageState from './components/PageState'
+import SearchClearButton from './components/SearchClearButton'
 import LoadingDots from './components/LoadingDots'
 import {
   ArrowRightIcon,
@@ -130,7 +131,6 @@ import {
   adminSetUserActive,
   fetchUserPreference,
   saveActiveWorkspace,
-  abortAllRequests,
   runQueuedStorageCleanup,
   fetchP0Items,
   isAbortedRequestError,
@@ -139,6 +139,11 @@ import { PLATFORMS, PLATFORM_STATS, platformMeta } from './lib/platformData'
 import { useTreeStore } from './store/treeStore'
 import { useConfirm } from './store/confirmStore'
 import { loadUserPreferences, saveUserPreferences } from './lib/userPreferences'
+import TemplatePickerModal from './components/TemplatePickerModal'
+import { applyKbTemplate, buildTemplateResultMessage } from './lib/templateInit'
+import { getKbTemplate, isTemplateP0Enabled } from './lib/kbTemplates'
+import { resolveWorkspaceP0Enabled } from './lib/workspaceP0'
+import { resolveChecklistName, resolveChecklistMode, normalizeChecklistName, CHECKLIST_NAME_MAX, DEFAULT_CHECKLIST_NAMES, getTemplateDefaultChecklistMode, getTemplateDefaultChecklistName } from './lib/checklistDisplay'
 import {
   HISTORY_LIMIT,
   readChatHistory,
@@ -1517,21 +1522,24 @@ function EntryList({ entries, onNavigate, onDelete, emptyText = '暂无内容' }
 function OverviewView({ onNavigate, formCount = 0, overviewStats = null, dynamicCategories = [], notify, onWorkspaceCreated, isInitialLoading = false }) {
   const { currentPlatform, workspaces } = usePlatform()
   const [createOpen, setCreateOpen] = useState(false)
-  const [wsForm, setWsForm] = useState({ platform: '', name: '', description: '', icon: '知', color: '#2563eb', isActive: true })
   const [wsSaving, setWsSaving] = useState(false)
   const meta = platformMeta(currentPlatform)
 
-  const submitCreate = async () => {
-    const platform = wsForm.platform.trim()
-    const name = wsForm.name.trim()
-    if (!platform || !name || wsSaving) return
+  // 模板弹窗确认：平台标识/显示名/描述由 handleCreateWorkspace 按模板自动填充，初始化与接口不变
+  const submitCreate = async (templateId) => {
+    if (wsSaving) return false
     setWsSaving(true)
     try {
-      await onWorkspaceCreated?.({ platform, name, description: wsForm.description.trim(), icon: wsForm.icon || '知', color: wsForm.color || '#2563eb', sortOrder: 99, isActive: wsForm.isActive ?? true })
-      notify?.('知识库已创建')
-      setCreateOpen(false)
+      const result = await onWorkspaceCreated?.({
+        sortOrder: 99,
+        isActive: true,
+        templateId,
+      })
+      notify?.(buildTemplateResultMessage(result))
+      return true
     } catch (e) {
       notify?.(`创建失败：${e.message}`)
+      return false
     } finally {
       setWsSaving(false)
     }
@@ -1567,7 +1575,7 @@ function OverviewView({ onNavigate, formCount = 0, overviewStats = null, dynamic
   // 初始化加载中：不渲染引导页也不渲染卡片（顶层蓝色遮罩已覆盖）；等待数据彻底返回后再按空/有数据渲染
   if (isInitialLoading) return null
 
-  // 新用户「白板」：尚未创建任何工作空间时，展示新手引导，替代普通总览
+  // 新用户「白板」：尚未创建任何工作空间时，展示新手引导；点击「开始创建空间」弹出模板选择弹窗
   if (!workspaces || workspaces.length === 0) {
     return (
       <>
@@ -1616,88 +1624,16 @@ function OverviewView({ onNavigate, formCount = 0, overviewStats = null, dynamic
           </div>
         </section>
 
-        {createOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" onClick={() => !wsSaving && setCreateOpen(false)}>
-            <div className="w-[420px] rounded-xl bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
-              <h3 className="text-base font-semibold text-gray-900">新增工作空间</h3>
-              <div className="mt-4 space-y-3">
-                <div>
-                  <label className="text-xs text-gray-500">平台标识（如 B端 / C端 / 小程序端）</label>
-                  <input
-                    value={wsForm.platform}
-                    onChange={(e) => setWsForm({ ...wsForm, platform: e.target.value })}
-                    onKeyDown={(e) => e.key === 'Enter' && submitCreate()}
-                    className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
-                    placeholder="B端"
-                    autoFocus
-                  />
-                </div>
-                <div>
-                  <label className="text-xs text-gray-500">显示名</label>
-                  <input
-                    value={wsForm.name}
-                    onChange={(e) => setWsForm({ ...wsForm, name: e.target.value })}
-                    onKeyDown={(e) => e.key === 'Enter' && submitCreate()}
-                    className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
-                    placeholder="产品知识库"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs text-gray-500">描述</label>
-                  <textarea
-                    value={wsForm.description}
-                    onChange={(e) => setWsForm({ ...wsForm, description: e.target.value })}
-                    className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
-                    rows={2}
-                    placeholder="一句话描述这个知识库"
-                  />
-                </div>
-                <div className="flex gap-3">
-                  <div className="flex-1">
-                    <label className="text-xs text-gray-500">图标</label>
-                    <input
-                      value={wsForm.icon || ''}
-                      onChange={(e) => setWsForm({ ...wsForm, icon: e.target.value })}
-                      className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
-                    />
-                  </div>
-                  <div className="flex-1">
-                    <label className="text-xs text-gray-500">主题色</label>
-                    <input
-                      type="color"
-                      value={wsForm.color || '#2563eb'}
-                      onChange={(e) => setWsForm({ ...wsForm, color: e.target.value })}
-                      className="mt-1 h-[38px] w-full cursor-pointer rounded-lg border border-gray-200"
-                    />
-                  </div>
-                </div>
-                <label className="flex items-center gap-2 text-xs text-gray-500">
-                  <input
-                    type="checkbox"
-                    checked={!!wsForm.isActive}
-                    onChange={(e) => setWsForm({ ...wsForm, isActive: e.target.checked })}
-                  />
-                  启用
-                </label>
-              </div>
-              <div className="mt-5 flex justify-end gap-2">
-                <button
-                  onClick={() => setCreateOpen(false)}
-                  className="rounded-lg border border-gray-200 px-3.5 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
-                >
-                  取消
-                </button>
-                <button
-                  onClick={submitCreate}
-                  disabled={wsSaving || !wsForm.platform.trim() || !wsForm.name.trim()}
-                  className="rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-50"
-                >
-                  {wsSaving ? '保存中...' : '保存'}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+        <TemplatePickerModal
+          open={createOpen}
+          mode="create"
+          busy={wsSaving}
+          onClose={() => !wsSaving && setCreateOpen(false)}
+          onApply={async (templateId) => {
+            const ok = await submitCreate(templateId)
+            if (ok) setCreateOpen(false)
+          }}
+        />
       </>
     )
   }
@@ -4631,14 +4567,10 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm, init
           className="w-full rounded-lg border border-gray-200 bg-white py-2.5 pl-9 pr-9 text-sm text-gray-800 shadow-sm outline-none transition placeholder:text-gray-400 focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
         />
         {query.trim() && (
-          <button
+          <SearchClearButton
             onClick={() => setQuery('')}
-            className="absolute right-2.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full bg-gray-200 text-gray-500 transition hover:bg-gray-300 hover:text-gray-700"
-          >
-            <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
-              <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-            </svg>
-          </button>
+            className="absolute right-2.5 top-1/2 -translate-y-1/2"
+          />
         )}
       </div>
       <p className="mt-2 text-xs text-gray-400">
@@ -6087,7 +6019,8 @@ function P0KindBadge({ kind, className = '' }) {
 }
 
 function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
-  const { currentPlatform } = usePlatform()
+  const { currentPlatform, currentWorkspace, setWorkspaceP0Enabled } = usePlatform()
+  const [p0Enabling, setP0Enabling] = useState(false)
   const [userId, setUserId] = useState(null)
   const [autoItems, setAutoItems] = useState([])
   const [autoLoading, setAutoLoading] = useState(true)
@@ -6392,6 +6325,72 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
     )
   }
 
+  // ===== 工作区级 P0 必查开关：未启用时不展示清单（直接访问也提示），已有数据保留 =====
+  const checklistHints = {
+    userId,
+    autoCount: autoItems.length,
+    customCount: (checklist.customItems?.length || 0) + (checklist.groups?.length || 0),
+  }
+  const p0Enabled = resolveWorkspaceP0Enabled(currentWorkspace, checklistHints)
+  const checklistMode = resolveChecklistMode(currentWorkspace, checklistHints)
+  const checklistName = resolveChecklistName(currentWorkspace, checklistHints)
+  const p0FlagPending = !!currentWorkspace && currentWorkspace.p0_enabled == null && (!userId || autoLoading)
+
+  const handleEnableP0 = async () => {
+    if (!currentWorkspace?.id || p0Enabling) return
+    setP0Enabling(true)
+    try {
+      await setWorkspaceP0Enabled(currentWorkspace.id, true)
+      notify?.(`已启用${checklistName}`)
+    } catch (e) {
+      notify?.(`启用失败：${e.message}`)
+    } finally {
+      setP0Enabling(false)
+    }
+  }
+
+  if (!currentWorkspace || p0FlagPending) {
+    return (
+      <div className="flex flex-1 items-center justify-center py-16">
+        <PageState type="loading" />
+      </div>
+    )
+  }
+
+  if (!p0Enabled) {
+    return (
+      <div className="flex flex-1 flex-col">
+        <BackLink onClick={onOverview} />
+        <div className="flex flex-1 flex-col items-center justify-center rounded-3xl border border-blue-100 bg-gradient-to-b from-blue-50/60 via-white to-white px-6 py-16 text-center [box-shadow:0_0_24px_rgba(37,99,235,0.06)]">
+          <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-50 text-blue-600">
+            <ShieldIcon className="h-7 w-7" />
+          </span>
+          <h2 className="mt-5 text-xl font-semibold text-gray-900">当前工作区未启用检查项</h2>
+          <p className="mt-2 max-w-md text-sm leading-relaxed text-gray-500">
+            「{checklistName}」为工作区级功能，启用后可查看自动汇入与自定义检查项；已有数据不会丢失，重新开启后恢复。
+          </p>
+          <div className="mt-6 flex items-center gap-3">
+            <button
+              type="button"
+              onClick={handleEnableP0}
+              disabled={p0Enabling}
+              className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-50"
+            >
+              {p0Enabling ? '启用中...' : '去启用'}
+            </button>
+            <button
+              type="button"
+              onClick={onOverview}
+              className="rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50"
+            >
+              返回总览
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="flex flex-col lg:h-[calc(100vh-66px-3rem)] lg:overflow-hidden">
       {/* ===== 顶部返回 + 标题区（固定，不随内容滚动） ===== */}
@@ -6403,10 +6402,14 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
           <div className="relative z-10">
             <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-600 px-3 py-1 text-xs font-medium text-white shadow-sm">
               <ShieldIcon className="h-3.5 w-3.5" />
-              高优先级检查
+              {checklistMode === 'p0' ? '高优先级检查' : '检查清单'}
             </span>
-            <h2 className="mt-3 text-3xl font-bold tracking-tight text-gray-900">P0 必查</h2>
-            <p className="mt-1.5 text-sm text-gray-500">优先核查需求、上线、合规与客诉红线，避免关键风险遗漏。</p>
+            <h2 className="mt-3 text-3xl font-bold tracking-tight text-gray-900">{checklistName}</h2>
+            <p className="mt-1.5 text-sm text-gray-500">
+              {checklistMode === 'p0'
+                ? '优先核查需求、上线、合规与客诉红线，避免关键风险遗漏。'
+                : '按模块整理并跟进关键检查事项，避免流程中的关键项遗漏。'}
+            </p>
           </div>
           {/* 右侧装饰：HeroArt 插画 */}
           <div className="pointer-events-none absolute right-4 top-1/2 hidden -translate-y-1/2 md:block">
@@ -6785,7 +6788,7 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
               </span>
             </div>
             <p className="mt-3 text-xs leading-relaxed text-gray-500">
-              集中查看知识库中标记为 P0、尚未归入模块的文章或资源；归入模块后在左侧「检查清单」中勾选自查。
+              集中查看知识库中标记为 P0、尚未归入模块的文章或资源；归入模块后在左侧「{checklistName}」中勾选自查。
             </p>
             {/* 无模块时，点击/聚焦归入模块后展示引导 */}
             {!hasGroups && moduleTip && (
@@ -7258,7 +7261,7 @@ function SearchView({ keyword, onNavigate, extraEntries = [] }) {
 }
 
 // ============ 视图标题 ============
-function titleFor(view) {
+function titleFor(view, workspace = null, hints = {}) {
   if (view === 'overview') return '总览'
   if (view === 'recent') return '最近更新'
   if (view === 'forms') return '手边表单'
@@ -7266,7 +7269,7 @@ function titleFor(view) {
   if (view === 'admin-users') return ''
   if (view === 'profile') return ''
   if (view === 'logout') return ''
-  if (view === 'p0') return 'P0 必查'
+  if (view === 'p0') return resolveChecklistName(workspace, hints)
   if (view === 'help' || view.startsWith('help:')) return '帮助中心'
   if (view === 'templates') return '高频模板'
   if (view === 'pending') return '待补充'
@@ -7950,7 +7953,7 @@ function ProfileView({ user, notify, onBack, onUserUpdated }) {
 }
 
 // ============ 管理中心视图 ============
-function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategoriesChanged, onWorkspaceDeleted }) {
+function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategoriesChanged, onWorkspaceDeleted, onTemplateApplied }) {
   const { currentPlatform, currentWorkspace, setCurrentPlatform, workspaces: globalWorkspaces } = usePlatform()
   const confirm = useConfirm()
   const [tab, setTab] = useState('workspace') // workspace / category
@@ -8035,21 +8038,60 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
   }, [tab, currentPlatform])
 
   // ---- 工作空间编辑弹窗 ----
-  const [wsEdit, setWsEdit] = useState(null) // null / { id?, platform, name, ... }
+  const [wsEdit, setWsEdit] = useState(null) // null / { id?, platform, name, ..., checklistName, checklistMode, p0Enabled }
   const [wsSaving, setWsSaving] = useState(false)
+
+  // ---- 套用模板补充目录（只补缺，不覆盖已有内容） ----
+  const [tplTarget, setTplTarget] = useState(null) // 目标工作空间 row
+  const [tplBusy, setTplBusy] = useState(false)
+
+  const handleApplyTemplate = async (templateId) => {
+    if (!tplTarget || tplBusy || !templateId) return
+    setTplBusy(true)
+    try {
+      // 补充模板不改变目标空间的 P0 开关：未启用时跳过 P0 模块/检查项写入，已有数据保留
+      const includeP0 = resolveWorkspaceP0Enabled(tplTarget, { userId: user?.id })
+      const { template, summary } = await applyKbTemplate({ templateId, workspace: tplTarget, includeP0 })
+      notify?.(buildTemplateResultMessage({ templateName: template?.name, summary }))
+      const isCurrent = currentWorkspace?.id === tplTarget.id
+      const treeStore = useTreeStore.getState()
+      treeStore.invalidateTreeCache(tplTarget.platform)
+      treeStore.invalidateTreeCache(`${tplTarget.platform}:${tplTarget.id}`)
+      if (isCurrent) {
+        await treeStore.loadTree(tplTarget.platform, tplTarget.id).catch(() => [])
+        await loadCategories()
+        await loadDashboard()
+        onTemplateApplied?.()
+      }
+      setTplTarget(null)
+    } catch (e) {
+      notify?.(`套用模板失败：${e.message}`)
+    } finally {
+      setTplBusy(false)
+    }
+  }
 
   const saveWorkspace = async () => {
     if (!wsEdit?.platform || !wsEdit?.name) {
       notify?.('请填写端标识和名称')
       return
     }
+    if (Array.from(String(wsEdit.checklistName || '').trim()).length > CHECKLIST_NAME_MAX) {
+      notify?.(`检查项名称不能超过 ${CHECKLIST_NAME_MAX} 个字`)
+      return
+    }
+    const payload = {
+      ...wsEdit,
+      checklistName: normalizeChecklistName(wsEdit.checklistName) || null,
+      checklistMode: wsEdit.checklistMode || 'general',
+    }
     setWsSaving(true)
     try {
       if (wsEdit.id) {
-        await updateWorkspace(wsEdit.id, wsEdit)
+        await updateWorkspace(wsEdit.id, payload)
         notify?.('工作空间已更新')
       } else {
-        const created = await insertWorkspace(wsEdit)
+        const created = await insertWorkspace(payload)
         notify?.('工作空间已新增')
         // 新增后自动切换到新工作空间，让左上角下拉与当前内容立即对应
         setCurrentPlatform(created?.platform || wsEdit.platform, created?.id)
@@ -8303,7 +8345,7 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
               <p className="mt-1 text-xs text-gray-400">共 {workspaces.length} 个端</p>
             </div>
             <button
-              onClick={() => setWsEdit({ platform: '', name: '', description: '', icon: '知', color: '#2563eb', sortOrder: 99 })}
+              onClick={() => setWsEdit({ platform: '', name: '', description: '', icon: '知', color: '#2563eb', sortOrder: 99, p0Enabled: false, checklistName: '', checklistMode: 'general' })}
               className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700"
             >
               + 新增空间
@@ -8353,10 +8395,16 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
                       </span>
                     )}
                     <button
-                      onClick={() => setWsEdit({ ...wsEdit, id: ws.id, platform: ws.platform, name: ws.name, description: ws.description, icon: ws.icon, color: ws.color, sortOrder: ws.sort_order, isActive: ws.is_active, is_default: ws.is_default })}
+                      onClick={() => setWsEdit({ id: ws.id, platform: ws.platform, name: ws.name, description: ws.description, icon: ws.icon, color: ws.color, sortOrder: ws.sort_order, isActive: ws.is_active, is_default: ws.is_default, p0Enabled: resolveWorkspaceP0Enabled(ws, { userId: user?.id }), checklistName: ws.checklist_name || '', checklistMode: resolveChecklistMode(ws, { userId: user?.id }) })}
                       className="rounded-lg border border-gray-200 px-4 py-2 text-xs font-medium text-gray-600 transition hover:bg-gray-50"
                     >
                       编辑
+                    </button>
+                    <button
+                      onClick={() => setTplTarget(ws)}
+                      className="rounded-lg border border-gray-200 px-4 py-2 text-xs font-medium text-gray-600 transition hover:bg-gray-50"
+                    >
+                      套用模板
                     </button>
                     {!ws.is_default && (
                       <button
@@ -8471,9 +8519,10 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
       {/* ===== 工作空间编辑弹窗 ===== */}
       {wsEdit && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" onClick={() => !wsSaving && setWsEdit(null)}>
-          <div className="w-[420px] rounded-xl bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+          <div className="max-h-[90vh] w-[440px] overflow-y-auto rounded-xl bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
             <h3 className="text-base font-semibold text-gray-900">{wsEdit.id ? '编辑工作空间' : '新增工作空间'}</h3>
             <div className="mt-4 space-y-3">
+              <div className="text-xs font-semibold text-gray-700">基础信息</div>
               <div>
                 <label className="text-xs text-gray-500">平台标识（如 B端 / C端 / 小程序端）</label>
                 <input
@@ -8527,6 +8576,53 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
                 />
                 启用
               </label>
+
+              {/* ===== 检查项设置：仅改显示名称与启停，不动底层检查项数据 ===== */}
+              <div className="!mt-5 border-t border-gray-100 pt-4">
+                <div className="text-xs font-semibold text-gray-700">检查项设置</div>
+              </div>
+              <label className="flex items-start gap-2 text-xs text-gray-500">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={!!wsEdit.p0Enabled}
+                  onChange={(e) => setWsEdit({ ...wsEdit, p0Enabled: e.target.checked })}
+                />
+                <span>
+                  启用检查项
+                  <span className="mt-0.5 block text-[11px] text-gray-400">关闭后左侧导航隐藏入口，直接访问将提示未启用；已有检查项数据保留，重新开启后恢复。</span>
+                </span>
+              </label>
+              <div>
+                <div className="flex items-center justify-between">
+                  <label className="text-xs text-gray-500">显示名称</label>
+                  <span className="text-[11px] text-gray-400 tabular-nums">
+                    {Array.from(String(wsEdit.checklistName || '').trim()).length}/{CHECKLIST_NAME_MAX}
+                  </span>
+                </div>
+                <input
+                  value={wsEdit.checklistName || ''}
+                  onChange={(e) => setWsEdit({ ...wsEdit, checklistName: e.target.value })}
+                  maxLength={CHECKLIST_NAME_MAX}
+                  placeholder={`留空回退默认：${DEFAULT_CHECKLIST_NAMES[wsEdit.checklistMode] || DEFAULT_CHECKLIST_NAMES.general}`}
+                  className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
+                />
+                <div className="mt-1.5 flex items-center justify-between gap-2">
+                  <p className="text-[11px] text-gray-400">仅修改显示名称与启停，不影响已有模块、勾选、进度与自动汇入。</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const defaultMode = getTemplateDefaultChecklistMode(wsEdit)
+                      const defaultName = getTemplateDefaultChecklistName(wsEdit)
+                      setWsEdit({ ...wsEdit, checklistName: '', checklistMode: defaultMode })
+                      notify?.(`已重置为模板默认名称：${defaultName}`)
+                    }}
+                    className="shrink-0 whitespace-nowrap text-[11px] font-medium text-blue-600 transition hover:text-blue-700"
+                  >
+                    重置为模板默认名称
+                  </button>
+                </div>
+              </div>
             </div>
             <div className="mt-5 flex justify-end gap-2">
               <button
@@ -8698,6 +8794,16 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
           </div>
         </div>
       )}
+
+      {/* ===== 套用模板补充目录弹窗 ===== */}
+      <TemplatePickerModal
+        open={!!tplTarget}
+        mode="supplement"
+        workspace={tplTarget}
+        busy={tplBusy}
+        onClose={() => !tplBusy && setTplTarget(null)}
+        onApply={handleApplyTemplate}
+      />
     </section>
   )
 }
@@ -15316,29 +15422,21 @@ export default function App() {
     return () => clearTimeout(t)
   }, [switchLoading])
 
-  // === 切后台 / 切回：中止在途请求 + 强制复位 Loading，杜绝「后台休眠 → 请求挂起 → 加载死锁」 ===
-  // 底层 fetch 已集成 AbortController（fetchWithTimeout）并登记到 activeRequests，
-  // 但此前没有任何地方调用 abortAllRequests()，导致切走后请求被浏览器挂起/超时、回来时
-  // Loading 永不复位。这里把它和页面可见性生命周期接上：切走即中断、切回即复位并静默刷新一次。
+  // === 切后台 / 切回：强制复位 Loading，杜绝「后台休眠 → 请求挂起 → 加载死锁」 ===
+  // 切走时不再主动 abortAllRequests()：主动中止会让控制台反复出现 net::ERR_ABORTED，
+  // 改为仅递增 switchLockRef 让旧 token 失效（晚回包直接丢弃），读取请求由 8s 超时自然结束；
+  // 切回时先兜底复位遮罩并静默刷新一次。
   useEffect(() => {
     if (!user) return
-    // 刷新 / 关闭页面时浏览器自己会中断在途请求，此时再主动 abort 只会多出一批 net::ERR_ABORTED 日志
-    let unloading = false
-    const markUnloading = () => { unloading = true }
-    window.addEventListener('pagehide', markUnloading)
-    window.addEventListener('beforeunload', markUnloading)
     const onVisibility = () => {
       if (document.hidden) {
-        if (unloading) return
-        // 切走：主动中止在途 Supabase 请求，并让旧 token 失效，晚回包直接丢弃
-        abortAllRequests()
+        // 切走：旧 token 失效，晚回包直接丢弃
         switchLockRef.current++
         setSwitchLoading(false)
         setUploadedFormsLoading(false)
       } else {
         // 切回：先兜底复位所有遮罩（后台期间 8s 定时器可能被浏览器节流而延迟触发），
         // 再静默刷新当前端数据；5 分钟内有缓存时直接秒出，不发网络请求
-        unloading = false
         setSwitchLoading(false)
         setIsInitialLoading(false)
         setUploadedFormsLoading(false)
@@ -15348,8 +15446,6 @@ export default function App() {
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
       document.removeEventListener('visibilitychange', onVisibility)
-      window.removeEventListener('pagehide', markUnloading)
-      window.removeEventListener('beforeunload', markUnloading)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentPlatform, user])
@@ -15509,14 +15605,91 @@ export default function App() {
     }
   }
 
-  // 新手引导：当前页直接创建工作空间后，插入 + 刷新列表 + 自动切换
-  const handleCreateWorkspace = async (payload) => {
-    const created = await insertWorkspace(payload)
+  // 工作区级 P0 必查开关：写入 kb_workspaces.p0_enabled 并刷新全局工作空间（隐藏/恢复，不删除已有 P0 数据）
+  const setWorkspaceP0Enabled = async (workspaceId, enabled) => {
+    if (!workspaceId) return null
+    const updated = await updateWorkspace(workspaceId, { p0Enabled: !!enabled })
     await refreshWorkspaces()
+    return updated
+  }
+
+  // 新手引导：当前页创建工作空间，按所选模板幂等初始化目录/分类/专题/P0，再刷新并自动切换
+  const handleCreateWorkspace = async (payload) => {
+    const templateId = payload?.templateId || ''
+    const template = getKbTemplate(templateId)
+    const preset = template?.workspacePreset || {}
+    // 模板页不填平台标识/显示名：默认取 tpl-{模板id} 与模板预置名称，创建后可在管理中心修改
+    const defaultPlatform = payload.platform || (template ? `tpl-${template.id}` : '')
+    // 检查项为工作区级功能：产品研发/电商运营默认启用，通用空白不启用；名称与模式由模板提供默认值
+    const p0Enabled = payload.p0Enabled ?? (template ? isTemplateP0Enabled(templateId) : false)
+    const checklistName = template ? (template.checklistName || null) : (payload.checklistName || null)
+    const checklistMode = template ? (template.checklistMode || 'general') : (payload.checklistMode || 'general')
+    const basePayload = {
+      ...payload,
+      platform: defaultPlatform,
+      name: payload.name || preset.name || '我的知识库',
+      description: payload.description || preset.description || '',
+      icon: payload.icon || preset.icon || '知',
+      color: payload.color || preset.color || '#2563eb',
+      sortOrder: payload.sortOrder ?? 99,
+      isActive: payload.isActive ?? true,
+      p0Enabled,
+      checklistName,
+      checklistMode,
+    }
+    let created
+    try {
+      created = await insertWorkspace(basePayload)
+    } catch (err) {
+      // 平台标识唯一约束冲突：追加短时间戳自动重试一次
+      const msg = String(err?.message || '')
+      if (!/duplicate|unique|唯一|已存在|23505/i.test(msg)) throw err
+      created = await insertWorkspace({ ...basePayload, platform: `${defaultPlatform || 'tpl'}-${Date.now().toString(36)}` })
+    }
+    const platform = created?.platform || basePayload.platform
+    let summary = null
+    let templateError = ''
+    if (template && !template.isBlank && created?.id) {
+      try {
+        const applied = await applyKbTemplate({ templateId, workspace: created, includeP0: p0Enabled })
+        summary = applied.summary
+      } catch (err) {
+        console.error('[handleCreateWorkspace] 模板初始化失败:', err)
+        templateError = err?.message || '未知错误'
+      }
+    }
+    await refreshWorkspaces()
+    // 目录树缓存清理 + 主动拉取：新建端与当前端同名时 setCurrentPlatform 会提前返回，
+    // 必须显式刷新目录树，确保模板初始化的目录立即出现在侧边栏。
+    const treeStore = useTreeStore.getState()
+    treeStore.invalidateTreeCache(platform)
+    if (created?.id) treeStore.invalidateTreeCache(`${platform}:${created.id}`)
+    platformCacheRef.current.delete(platform)
+    platformCacheTSRef.current.delete(platform)
     // 注意：不再写 has_seen_newbie_tip —— 新建工作空间下左侧本就没有知识库目录，
     // 此时正是需要「+ 新增知识库」引导气泡的时机。
-    setCurrentPlatform(created?.platform || payload.platform, created?.id)
-    return created
+    setCurrentPlatform(platform, created?.id)
+    if (created?.id) saveActiveWorkspace(created.id)
+    await treeStore.loadTree(platform, created?.id).catch(() => [])
+    setSidebarRefreshSignal((n) => n + 1)
+    refreshOverviewStatsSilent()
+    return {
+      workspace: created,
+      templateId: templateId || 'blank',
+      templateName: template?.name || '',
+      summary,
+      templateError,
+    }
+  }
+
+  // 管理中心「套用模板补充目录」成功后：刷新当前空间目录树缓存 / 总览统计 / 侧边栏角标
+  const handleTemplateApplied = () => {
+    const treeStore = useTreeStore.getState()
+    treeStore.invalidateTreeCache(currentPlatform)
+    if (currentWorkspace?.id) treeStore.invalidateTreeCache(`${currentPlatform}:${currentWorkspace.id}`)
+    refreshOverviewStatsSilent()
+    setSidebarRefreshSignal((n) => n + 1)
+    setContentRefreshSignal((n) => n + 1)
   }
 
   // 静默刷新总览统计 + 分类（切回 forms 视图、管理中心增删分类后用，不阻塞、不清空旧数据）
@@ -15747,7 +15920,7 @@ export default function App() {
     ? ''
     : view.startsWith('node:')
       ? (currentNodeMeta?.name || '')
-      : titleFor(view)
+      : titleFor(view, currentWorkspace, { userId: user?.id })
 
   // 切换视图时主内容滚动回顶部
   useEffect(() => {
@@ -15755,7 +15928,7 @@ export default function App() {
   }, [view, searching])
 
   const renderView = () => {
-    if (view === 'admin') return <AdminView user={user} notify={setAppToast} onNavigate={navigate} onWorkspacesChanged={refreshWorkspaces} onCategoriesChanged={refreshOverviewStatsSilent} onWorkspaceDeleted={handleWorkspaceDeleted} />
+    if (view === 'admin') return <AdminView user={user} notify={setAppToast} onNavigate={navigate} onWorkspacesChanged={refreshWorkspaces} onCategoriesChanged={refreshOverviewStatsSilent} onWorkspaceDeleted={handleWorkspaceDeleted} onTemplateApplied={handleTemplateApplied} />
     if (view === 'admin-users') return <AdminUsersView user={user} notify={setAppToast} onNavigate={navigate} />
     if (view === 'profile') return <ProfileView user={user} notify={setAppToast} onBack={goOverview} onUserUpdated={setUser} />
     if (view === 'help' || view.startsWith('help:')) return <HelpCenterView user={user} />
@@ -15922,11 +16095,11 @@ export default function App() {
         />
       )
     }
-    return <OverviewView onNavigate={navigate} formCount={uploadedForms.length} overviewStats={overviewStats} dynamicCategories={dynamicCategories} />
+    return <OverviewView onNavigate={navigate} formCount={uploadedForms.length} overviewStats={overviewStats} dynamicCategories={dynamicCategories} notify={setAppToast} onWorkspaceCreated={handleCreateWorkspace} />
   }
 
   return (
-    <PlatformContext.Provider value={{ currentPlatform, setCurrentPlatform, workspaces, currentWorkspace, createWorkspace: handleCreateWorkspace }}>
+    <PlatformContext.Provider value={{ currentPlatform, setCurrentPlatform, workspaces, currentWorkspace, createWorkspace: handleCreateWorkspace, setWorkspaceP0Enabled }}>
       {!authReady ? (
         // 会话恢复中：极简 loading，避免闪登录页/闪主界面
         <div className="flex h-screen items-center justify-center bg-[#f5f6f8]">

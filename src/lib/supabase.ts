@@ -1369,11 +1369,11 @@ export async function purgeStageResource(id, storagePath) {
 
 // ============ kb_topics ============
 
-export async function fetchTopicsByStage(stageId) {
+export async function fetchTopicsByStage(stageId, platform = null) {
   const uid = await getCurrentUserId()
   if (!uid) return []
   const { data, error } = await local.from('kb_topics').select('*')
-    .eq('user_id', uid).eq('platform', currentPlatform).eq('stage_id', stageId).eq('is_deleted', false)
+    .eq('user_id', uid).eq('platform', platform || currentPlatform).eq('stage_id', stageId).eq('is_deleted', false)
     .order('sort_order', { ascending: true })
   if (error) return []
   return data || []
@@ -1383,7 +1383,7 @@ export async function insertTopic(payload) {
   const uid = await getCurrentUserId()
   if (!uid) throw new Error('登录已过期，请重新登录')
   const { data, error } = await local.from('kb_topics').insert({
-    platform: currentPlatform,
+    platform: payload.platform || currentPlatform,
     user_id: uid,
     title: payload.title,
     description: payload.description || null,
@@ -1866,6 +1866,9 @@ export async function insertWorkspace(payload) {
     color: payload.color || '#2563eb',
     sort_order: payload.sortOrder ?? 999,
     is_active: payload.isActive ?? true,
+    p0_enabled: payload.p0Enabled ?? false,
+    checklist_name: payload.checklistName || null,
+    checklist_mode: payload.checklistMode || null,
   }).select().single()
   if (error) throw new Error(friendlyError(error, '新增工作空间失败'))
   return data
@@ -1882,6 +1885,9 @@ export async function updateWorkspace(id, payload) {
   if (payload.color !== undefined) update.color = payload.color
   if (payload.sortOrder !== undefined) update.sort_order = payload.sortOrder
   if (payload.isActive !== undefined) update.is_active = payload.isActive
+  if (payload.p0Enabled !== undefined) update.p0_enabled = payload.p0Enabled
+  if (payload.checklistName !== undefined) update.checklist_name = payload.checklistName || null
+  if (payload.checklistMode !== undefined) update.checklist_mode = payload.checklistMode || null
   const { data, error } = await local.from('kb_workspaces').update(update)
     .eq('id', id).eq('user_id', uid).select().single()
   if (error) throw new Error(friendlyError(error, '更新工作空间失败'))

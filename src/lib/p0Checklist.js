@@ -213,3 +213,64 @@ export function getP0BadgeCount(userId, platform, autoCount = 0) {
   const data = loadP0Checklist(userId, platform)
   return autoCount + data.customItems.length
 }
+
+// ============ 知识库模板：P0 模块/检查项幂等初始化 ============
+// 只补缺：同名模块复用已有 group（不覆盖已有描述/检查项），同模块下同名检查项跳过。
+// 产物均为普通自定义模块（isCustom: true），后续可自由改名/增删/排序。
+export function applyTemplateP0Modules(userId, platform, modules = []) {
+  const data = loadP0Checklist(userId, platform)
+  const norm = (s) => String(s || '').trim().toLowerCase()
+  const result = { data, groupsCreated: 0, groupsSkipped: 0, itemsCreated: 0, itemsSkipped: 0 }
+  if (!Array.isArray(modules) || modules.length === 0) return result
+
+  const groupByTitle = new Map(data.groups.map((g) => [norm(g.title), g]))
+  modules.forEach((mod) => {
+    const title = String(mod?.title || '').trim()
+    if (!title) return
+    const key = norm(title)
+    let group = groupByTitle.get(key)
+    if (group) {
+      result.groupsSkipped += 1
+    } else {
+      group = {
+        key: genId(),
+        title,
+        desc: String(mod.desc || '').trim(),
+        isCustom: true,
+      }
+      data.groups.push(group)
+      groupByTitle.set(key, group)
+      result.groupsCreated += 1
+    }
+    const items = Array.isArray(mod?.items) ? mod.items : []
+    items.forEach((item) => {
+      const itemTitle = String(item?.title || '').trim()
+      if (!itemTitle) return
+      const exists = data.customItems.some(
+        (c) => c.group === group.key && norm(c.title) === norm(itemTitle),
+      )
+      if (exists) {
+        result.itemsSkipped += 1
+        return
+      }
+      const groupItems = data.customItems.filter((c) => c.group === group.key)
+      const maxSort = groupItems.reduce((m, c) => Math.max(m, c.sort || 0), -1)
+      data.customItems.push({
+        id: genId(),
+        group: group.key,
+        title: itemTitle,
+        desc: String(item?.desc || '').trim(),
+        link: String(item?.link || '').trim(),
+        sort: maxSort + 1,
+        createdAt: new Date().toISOString(),
+      })
+      result.itemsCreated += 1
+    })
+  })
+
+  if (result.groupsCreated > 0 || result.itemsCreated > 0) {
+    saveP0Checklist(userId, platform, data)
+  }
+  result.data = data
+  return result
+}

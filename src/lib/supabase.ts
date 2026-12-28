@@ -15,8 +15,10 @@ export const BUCKET_NAME = import.meta.env.VITE_STORAGE_BUCKET?.trim() || 'attac
 // 本地 SQLite 模式始终视为「已配置」
 export const isSupabaseConfigured = true
 
-// ---- 请求层熔断（沿用原逻辑：8s 超时 + 统一 abort） ----
-const REQUEST_TIMEOUT_MS = 8000
+// ---- 请求层熔断（本地开发保持 8s 快速超时；公网放宽以兼容 Render 冷启动/跨境链路抖动） ----
+const IS_LOCAL_DEV = typeof window !== 'undefined'
+  && ['localhost', '127.0.0.1', '::1', '[::1]'].includes(window.location.hostname)
+const REQUEST_TIMEOUT_MS = IS_LOCAL_DEV ? 8000 : 45000
 const activeRequests = new Set()
 
 export function abortAllRequests() {
@@ -26,8 +28,8 @@ export function abortAllRequests() {
   activeRequests.clear()
 }
 
-// 写操作超时：insert/update/upsert/delete 提交后不能像查询一样被 8s 超时误杀
-const WRITE_TIMEOUT_MS = 30000
+// 写操作超时：insert/update/upsert/delete 提交后不能像查询一样被 8s 超时误杀；公网再放宽覆盖冷启动
+const WRITE_TIMEOUT_MS = IS_LOCAL_DEV ? 30000 : 60000
 // 认证请求超时：公网后端（Render）空闲休眠后首次冷启动可能超过 8s，登录/注册/找回密码需放宽等待并跳过全局中止
 const AUTH_TIMEOUT_MS = 60000
 
@@ -99,8 +101,10 @@ export async function queryWithPlatformFallback(qBuilder) {
 
 function friendlyError(err, fallback = '操作失败') {
   const msg = err?.message || err?.error_description || ''
-  if (/fetch failed|Failed to fetch|NetworkError|Network Error|aborted|abort/i.test(msg)) {
-    return '本地服务请求失败：请确认已启动后端 npm run server（http://localhost:8787）'
+  if (err?.name === 'AbortError' || /fetch failed|Failed to fetch|NetworkError|Network Error|aborted|abort|timeout/i.test(msg)) {
+    return IS_LOCAL_DEV
+      ? '本地服务请求失败：请确认已启动后端 npm run server（http://localhost:8787）'
+      : '服务响应超时或网络波动，请稍后重试（首次访问需等待云端服务唤醒）'
   }
   return `${fallback}：${msg || '未知错误'}`
 }

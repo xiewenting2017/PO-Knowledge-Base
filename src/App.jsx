@@ -140,6 +140,7 @@ import { useTreeStore } from './store/treeStore'
 import { useConfirm } from './store/confirmStore'
 import { loadUserPreferences, saveUserPreferences } from './lib/userPreferences'
 import TemplatePickerModal from './components/TemplatePickerModal'
+import TemplateSelectorPage from './components/TemplateSelectorPage'
 import { applyKbTemplate, buildTemplateResultMessage } from './lib/templateInit'
 import { getKbTemplate, isTemplateP0Enabled } from './lib/kbTemplates'
 import { resolveWorkspaceP0Enabled } from './lib/workspaceP0'
@@ -1632,6 +1633,11 @@ function OverviewView({ onNavigate, formCount = 0, overviewStats = null, dynamic
           onApply={async (templateId) => {
             const ok = await submitCreate(templateId)
             if (ok) setCreateOpen(false)
+          }}
+          onOpenTemplateCenter={() => {
+            if (wsSaving) return
+            setCreateOpen(false)
+            onNavigate?.('kb-templates')
           }}
         />
       </>
@@ -6788,7 +6794,9 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
               </span>
             </div>
             <p className="mt-3 text-xs leading-relaxed text-gray-500">
-              集中查看知识库中标记为 P0、尚未归入模块的文章或资源；归入模块后在左侧「{checklistName}」中勾选自查。
+              {checklistMode === 'p0'
+                ? `集中查看知识库中标记为 P0、尚未归入模块的文章或资源；归入模块后在左侧「${checklistName}」中勾选自查。`
+                : `集中查看尚未归入模块的自动汇入条目；归入模块后在左侧「${checklistName}」中勾选自查。`}
             </p>
             {/* 无模块时，点击/聚焦归入模块后展示引导 */}
             {!hasGroups && moduleTip && (
@@ -6809,7 +6817,9 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
                 <div className="flex items-center gap-2 rounded-lg border border-dashed border-blue-200 bg-blue-50/30 px-3 py-3">
                   <CheckCircleIcon className="h-4 w-4 shrink-0 text-blue-400" />
                   <span className="text-xs text-gray-500">
-                    {unassignedAuto.length === 0 ? '所有 P0 条目已归入模块' : '当前搜索下没有匹配的条目'}
+                    {unassignedAuto.length === 0
+                      ? (checklistMode === 'p0' ? '所有 P0 条目已归入模块' : '所有自动汇入条目已归入模块')
+                      : '当前搜索下没有匹配的条目'}
                   </span>
                 </div>
               ) : (
@@ -7272,6 +7282,7 @@ function titleFor(view, workspace = null, hints = {}) {
   if (view === 'p0') return resolveChecklistName(workspace, hints)
   if (view === 'help' || view.startsWith('help:')) return '帮助中心'
   if (view === 'templates') return '高频模板'
+  if (view === 'kb-templates') return '模板中心'
   if (view === 'pending') return '待补充'
   if (view === 'meta') return '元信息与规范'
   if (view === 'archive') return '源料归档'
@@ -8057,7 +8068,7 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
       // 补充模板不改变目标空间的 P0 开关：未启用时跳过 P0 模块/检查项写入，已有数据保留
       const includeP0 = resolveWorkspaceP0Enabled(tplTarget, { userId: user?.id })
       const { template, summary } = await applyKbTemplate({ templateId, workspace: tplTarget, includeP0 })
-      notify?.(buildTemplateResultMessage({ templateName: template?.name, summary }))
+      notify?.(buildTemplateResultMessage({ templateName: template?.name, checklistName: template?.checklistName, summary }))
       const isCurrent = currentWorkspace?.id === tplTarget.id
       const treeStore = useTreeStore.getState()
       treeStore.invalidateTreeCache(tplTarget.platform)
@@ -15008,6 +15019,7 @@ export default function App() {
   pathnameRef.current = location.pathname
   const confirm = useConfirm()
   const [view, setView] = useState('overview')
+  const [templateCenterBusy, setTemplateCenterBusy] = useState(false)
   const [search, setSearch] = useState('')
   // 多端知识库平台（B端 / C端 / 小程序端），默认 B端；优先读取 localStorage 持久化的上次选择
   const PLATFORM_STORAGE_KEY = 'current_workspace'
@@ -15116,6 +15128,7 @@ export default function App() {
     if (path === '/pending') return 'pending'
     if (path === '/recent') return 'recent'
     if (path === '/help') return 'help'
+    if (path === '/template-center') return 'kb-templates'
     if (path.startsWith('/stage/')) return `stage:${path.split('/')[2]}`
     if (path.startsWith('/topic/')) {
       const parts = path.split('/').filter(Boolean) // ['topic', '00', '01']
@@ -15167,6 +15180,7 @@ export default function App() {
     if (v === 'pending') return '/pending'
     if (v === 'recent') return '/recent'
     if (v === 'help') return '/help'
+    if (v === 'kb-templates') return '/template-center'
     if (v.startsWith('help:')) return `/help?module=${v.split(':')[1]}`
     if (v.startsWith('stage:')) return `/stage/${v.split(':')[1]}`
     if (v.startsWith('topic:')) {
@@ -15682,8 +15696,29 @@ export default function App() {
       workspace: created,
       templateId: templateId || 'blank',
       templateName: template?.name || '',
+      checklistName: template?.checklistName || '',
       summary,
       templateError,
+    }
+  }
+
+  // 模板中心选择模板：复用与创建弹窗完全一致的 handleCreateWorkspace 初始化流程
+  const handleTemplateCenterApply = async (templateId) => {
+    if (templateCenterBusy) return false
+    setTemplateCenterBusy(true)
+    try {
+      const result = await handleCreateWorkspace({
+        sortOrder: 99,
+        isActive: true,
+        templateId,
+      })
+      setAppToast(buildTemplateResultMessage(result))
+      return true
+    } catch (e) {
+      setAppToast(`创建失败：${e.message}`)
+      return false
+    } finally {
+      setTemplateCenterBusy(false)
     }
   }
 
@@ -15913,7 +15948,7 @@ export default function App() {
     // 工作空间列表尚未完成首次真实拉取时（冷启动/深链首帧）不做判断，
     // 否则会把「加载中的空数组」误当成「确实没有工作空间」，把深链页面弹回总览
     if (!authReady || isInitialLoading || !workspacesLoaded) return
-    if (workspaces.length === 0 && view !== 'overview' && view !== 'admin' && view !== 'admin-users' && view !== 'help' && !view.startsWith('help:')) {
+    if (workspaces.length === 0 && view !== 'overview' && view !== 'admin' && view !== 'admin-users' && view !== 'help' && view !== 'kb-templates' && !view.startsWith('help:')) {
       navigate('overview')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -15937,6 +15972,15 @@ export default function App() {
     if (view === 'admin-users') return <AdminUsersView user={user} notify={setAppToast} onNavigate={navigate} />
     if (view === 'profile') return <ProfileView user={user} notify={setAppToast} onBack={goOverview} onUserUpdated={setUser} />
     if (view === 'help' || view.startsWith('help:')) return <HelpCenterView user={user} />
+    if (view === 'kb-templates')
+      return (
+        <TemplateSelectorPage
+          busy={templateCenterBusy}
+          onApply={handleTemplateCenterApply}
+          onBack={goOverview}
+          onCreated={goOverview}
+        />
+      )
     if (view === 'overview') return <OverviewView onNavigate={navigate} formCount={uploadedForms.length} overviewStats={overviewStats} dynamicCategories={dynamicCategories} notify={setAppToast} onWorkspaceCreated={handleCreateWorkspace} isInitialLoading={isInitialLoading} />
     if (view === 'pending')
       return (

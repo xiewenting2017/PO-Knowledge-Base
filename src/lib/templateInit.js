@@ -200,7 +200,7 @@ export async function applyKbTemplate({ templateId, workspace, includeP0 = true 
 // 统计结果 → 提示文案
 export function buildTemplateResultMessage(result) {
   if (!result) return '工作空间已创建'
-  const { templateName, summary, templateError } = result
+  const { templateName, checklistName, summary, templateError } = result
   if (templateError) {
     return `知识库已创建，但模板初始化失败：${templateError}（可在管理中心「套用模板」重新补充）`
   }
@@ -210,7 +210,7 @@ export function buildTemplateResultMessage(result) {
   if (summary.categories?.created > 0) parts.push(`业务分类 ${summary.categories.created} 个`)
   if (summary.topics?.created > 0) parts.push(`专题 ${summary.topics.created} 个`)
   if ((summary.p0Groups?.created || 0) > 0 || (summary.p0Items?.created || 0) > 0) {
-    parts.push(`P0 模块 ${summary.p0Groups.created} 个、检查项 ${summary.p0Items.created} 项`)
+    parts.push(`${checklistName || '检查项'}模块 ${summary.p0Groups.created} 个、检查项 ${summary.p0Items.created} 项`)
   }
   if (parts.length === 0) return `「${templateName || '所选'}」模板内容已存在，无需重复补充`
   return `已按「${templateName || '所选'}」模板初始化：新增 ${parts.join('、')}`

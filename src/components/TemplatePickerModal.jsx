@@ -10,6 +10,7 @@ export default function TemplatePickerModal({
   busy = false,
   onClose,
   onApply,
+  onOpenTemplateCenter,
 }) {
   // Esc 关闭
   useEffect(() => {
@@ -61,7 +62,7 @@ export default function TemplatePickerModal({
 
         {/* 内容区：复用精简版模板选择内容 */}
         <div className="flex-1 overflow-y-auto px-6 py-5">
-          <TemplateSelectorContent mode={mode} busy={busy} onApply={onApply} />
+          <TemplateSelectorContent mode={mode} busy={busy} onApply={onApply} onOpenTemplateCenter={onOpenTemplateCenter} />
         </div>
       </div>
     </div>

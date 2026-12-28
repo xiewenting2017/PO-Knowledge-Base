@@ -12,6 +12,10 @@ const PRODUCT_RD = {
   id: 'product-rd',
   name: '产品研发',
   badge: '推荐',
+  industry: 'product',
+  industryLabel: '产品研发',
+  isRecommended: true,
+  recommendOrder: 1,
   description: '从需求到发布，沉淀团队的产品决策、技术方案与交付经验。',
   icon: '研',
   iconType: 'layers',
@@ -156,6 +160,10 @@ const ECOMMERCE_OPS = {
   id: 'ecommerce-ops',
   name: '电商运营',
   badge: '行业',
+  industry: 'ecommerce',
+  industryLabel: '电商运营',
+  isRecommended: true,
+  recommendOrder: 2,
   description: '串联选品、上架、营销与复盘，让运营流程和经验可复用。',
   icon: '商',
   iconType: 'bag',
@@ -297,10 +305,256 @@ const ECOMMERCE_OPS = {
   ],
 }
 
+const UNIVERSITY_TEACHING = {
+  id: 'university-teaching',
+  name: '高校教学',
+  badge: '高校',
+  industry: 'education',
+  industryLabel: '高校教育',
+  isRecommended: true,
+  recommendOrder: 3,
+  description: '围绕课程建设、教学资料、作业与考核、课程复盘，沉淀可复用的教学资产。',
+  icon: '教',
+  iconType: 'book',
+  color: '#7c3aed',
+  p0Enabled: true,
+  checklistName: '课程检查项',
+  checklistMode: 'general',
+  isBlank: false,
+  workspacePreset: {
+    name: '高校教学知识库',
+    description: '高校课程建设、教学运行与课程复盘的全流程知识体系',
+    icon: '教',
+    color: '#7c3aed',
+  },
+  categories: [
+    { name: '课程设计类', description: '课程目标、教学大纲、教学日历与团队分工', icon: '📘', color: '#f5f3ff', sortOrder: 0 },
+    { name: '教学资源类', description: '课件讲义、案例阅读材料、视频与题库资源', icon: '📚', color: '#eff6ff', sortOrder: 1 },
+    { name: '作业考核类', description: '作业设计、过程考核、期末考核与评分标准', icon: '📝', color: '#fef3c7', sortOrder: 2 },
+    { name: '学情反馈类', description: '学情数据、学生反馈与课程改进记录', icon: '📈', color: '#ecfdf5', sortOrder: 3 },
+  ],
+  stages: [
+    {
+      name: '课程建设',
+      description: '课程目标、教学大纲、教学进度与课程团队分工',
+      sortOrder: 0,
+      topics: [{ title: '课程建设总览', description: '课程定位、建设目标与整体安排的汇总入口', sortOrder: 0 }],
+      children: [
+        { name: '课程目标与大纲', description: '课程目标、毕业要求支撑与教学大纲', sortOrder: 0 },
+        { name: '教学日历与进度', description: '教学周历、课时安排与教学进度', sortOrder: 1 },
+        { name: '课程团队与分工', description: '主讲教师、助教分工与协作机制', sortOrder: 2 },
+      ],
+    },
+    {
+      name: '教学资料',
+      description: '课件讲义、案例阅读材料、视频与题库资源建设',
+      sortOrder: 1,
+      topics: [{ title: '教学资料总览', description: '课程教学资源清单与使用说明的汇总入口', sortOrder: 0 }],
+      children: [
+        { name: '课件与讲义', description: '各章节课件、讲义与课堂板书材料', sortOrder: 0 },
+        { name: '案例与阅读材料', description: '教学案例、扩展阅读与参考资料', sortOrder: 1 },
+        { name: '视频与题库资源', description: '录播视频、演示素材与练习题库', sortOrder: 2 },
+      ],
+    },
+    {
+      name: '作业与考核',
+      description: '作业布置批改、过程考核与期末考核评分',
+      sortOrder: 2,
+      topics: [{ title: '作业与考核总览', description: '作业安排、考核方案与成绩构成说明', sortOrder: 0 }],
+      children: [
+        { name: '作业设计与提交', description: '作业题目、提交要求与批改反馈', sortOrder: 0 },
+        { name: '平时成绩与过程考核', description: '考勤、课堂表现、实验实践与阶段测验', sortOrder: 1 },
+        { name: '期末考试与评分标准', description: '期末试题、评分细则与成绩复核', sortOrder: 2 },
+      ],
+    },
+    {
+      name: '课程复盘',
+      description: '学情与成绩分析、教学问题总结与课程迭代改进',
+      sortOrder: 3,
+      topics: [{ title: '课程复盘总览', description: '课程实施总结与持续改进记录的汇总入口', sortOrder: 0 }],
+      children: [
+        { name: '学情与成绩分析', description: '成绩分布、学习达成度与学情分析', sortOrder: 0 },
+        { name: '教学问题与改进', description: '课堂反馈、教学问题与改进措施', sortOrder: 1 },
+        { name: '课程迭代计划', description: '下一轮课程目标、内容与考核优化计划', sortOrder: 2 },
+      ],
+    },
+  ],
+  p0Modules: [
+    {
+      title: '开课前准备',
+      desc: '课程开课前需要确认的教学准备检查项',
+      items: [
+        { title: '课程大纲审核通过', desc: '课程目标、学时安排与考核方式已审核' },
+        { title: '教学资料上传完整', desc: '课件、讲义与阅读材料已上传至对应目录' },
+        { title: '考核标准提前公布', desc: '作业、平时成绩与期末考核比例已向学生说明' },
+      ],
+    },
+    {
+      title: '作业与考核',
+      desc: '教学运行过程中作业与考核环节的检查项',
+      items: [
+        { title: '作业提交与批改完成', desc: '作业布置、提交与批改反馈按计划完成' },
+        { title: '成绩录入核对无误', desc: '平时成绩与考试成绩录入并完成复核' },
+        { title: '考核材料归档完整', desc: '试题、评分标准、成绩单等材料已归档' },
+      ],
+    },
+    {
+      title: '课程结课复盘',
+      desc: '课程结束后复盘与持续改进检查项',
+      items: [
+        { title: '学情数据已汇总', desc: '成绩分布、达成度与学情反馈已汇总' },
+        { title: '课程问题与改进记录形成', desc: '教学问题、学生反馈与改进措施已记录' },
+        { title: '下一轮课程迭代计划明确', desc: '课程内容、资料与考核优化计划已明确' },
+      ],
+    },
+  ],
+}
+
+const UNIVERSITY_RESEARCH = {
+  id: 'university-research',
+  name: '高校科研/毕业设计',
+  badge: '高校',
+  industry: 'education',
+  industryLabel: '高校教育',
+  isRecommended: true,
+  recommendOrder: 4,
+  description: '贯穿课题背景、文献综述、研究方案、实验数据、论文成果与答辩复盘的研究全过程。',
+  icon: '研',
+  iconType: 'flask',
+  color: '#0d9488',
+  p0Enabled: true,
+  checklistName: '论文检查项',
+  checklistMode: 'general',
+  isBlank: false,
+  workspacePreset: {
+    name: '高校科研知识库',
+    description: '课题研究、实验数据、论文撰写与答辩归档的全流程知识体系',
+    icon: '研',
+    color: '#0d9488',
+  },
+  categories: [
+    { name: '文献资料类', description: '文献检索、文献笔记与综述参考资料', icon: '📖', color: '#f0fdfa', sortOrder: 0 },
+    { name: '研究方法类', description: '研究设计、技术路线、方法与工具选型', icon: '🧪', color: '#eff6ff', sortOrder: 1 },
+    { name: '实验数据类', description: '实验记录、原始数据、处理过程与结果图表', icon: '📊', color: '#ecfdf5', sortOrder: 2 },
+    { name: '论文成果类', description: '论文稿件、导师反馈、成果与知识产权', icon: '📄', color: '#f5f3ff', sortOrder: 3 },
+    { name: '答辩归档类', description: '答辩材料、预答辩记录与最终归档', icon: '🎓', color: '#fef3c7', sortOrder: 4 },
+  ],
+  stages: [
+    {
+      name: '课题背景',
+      description: '课题来源、研究意义、研究问题与国内外现状',
+      sortOrder: 0,
+      topics: [{ title: '课题背景总览', description: '课题定位、研究意义与关键问题的汇总入口', sortOrder: 0 }],
+      children: [
+        { name: '课题来源与意义', description: '课题背景、来源依据与研究价值', sortOrder: 0 },
+        { name: '研究问题与目标', description: '核心研究问题、研究目标与预期成果', sortOrder: 1 },
+        { name: '国内外研究现状', description: '领域现状、主要流派与已有研究不足', sortOrder: 2 },
+      ],
+    },
+    {
+      name: '文献综述',
+      description: '文献检索策略、文献笔记分类与综述撰写引用',
+      sortOrder: 1,
+      topics: [{ title: '文献综述总览', description: '文献阅读脉络与综述框架的汇总入口', sortOrder: 0 }],
+      children: [
+        { name: '检索策略与文献库', description: '检索关键词、数据库来源与文献管理', sortOrder: 0 },
+        { name: '文献笔记与分类', description: '重点文献笔记、观点提炼与主题分类', sortOrder: 1 },
+        { name: '综述撰写与引用', description: '综述结构、引用规范与述评结论', sortOrder: 2 },
+      ],
+    },
+    {
+      name: '研究方案',
+      description: '研究设计、技术路线、方法工具与进度里程碑',
+      sortOrder: 2,
+      topics: [{ title: '研究方案总览', description: '研究设计、技术路线与进度安排的汇总入口', sortOrder: 0 }],
+      children: [
+        { name: '研究设计与技术路线', description: '总体研究框架、变量设计与技术路线', sortOrder: 0 },
+        { name: '方法与工具选型', description: '研究方法、实验工具与软件环境选型', sortOrder: 1 },
+        { name: '进度计划与里程碑', description: '阶段任务、时间节点与里程碑检查', sortOrder: 2 },
+      ],
+    },
+    {
+      name: '实验与数据记录',
+      description: '实验设计记录、原始数据处理与结果图表复现',
+      sortOrder: 3,
+      topics: [{ title: '实验与数据记录总览', description: '实验过程、原始数据与处理结果的汇总入口', sortOrder: 0 }],
+      children: [
+        { name: '实验设计与记录', description: '实验方案、操作步骤与过程记录', sortOrder: 0 },
+        { name: '原始数据与处理', description: '原始数据备份、清洗处理与版本说明', sortOrder: 1 },
+        { name: '结果图表与复现说明', description: '结果图表、分析结论与复现步骤', sortOrder: 2 },
+      ],
+    },
+    {
+      name: '论文与成果',
+      description: '论文撰写修改、导师反馈与研究成果归档',
+      sortOrder: 4,
+      topics: [{ title: '论文与成果总览', description: '论文稿件、导师反馈与成果材料的汇总入口', sortOrder: 0 }],
+      children: [
+        { name: '论文大纲与初稿', description: '论文结构、章节大纲与初稿撰写', sortOrder: 0 },
+        { name: '修改与导师反馈', description: '导师意见、修改记录与多轮打磨', sortOrder: 1 },
+        { name: '成果与知识产权归档', description: '论文、专利、软著等成果材料归档', sortOrder: 2 },
+      ],
+    },
+    {
+      name: '答辩与复盘',
+      description: '答辩准备、预答辩问题修改与答辩复盘归档',
+      sortOrder: 5,
+      topics: [{ title: '答辩与复盘总览', description: '答辩材料、问答准备与复盘记录的汇总入口', sortOrder: 0 }],
+      children: [
+        { name: '答辩 PPT 与讲稿', description: '答辩演示文稿、汇报讲稿与时间控制', sortOrder: 0 },
+        { name: '预答辩问题与修改', description: '预答辩评审意见、问题清单与修改回应', sortOrder: 1 },
+        { name: '答辩复盘与归档', description: '答辩记录、专家意见与最终材料归档', sortOrder: 2 },
+      ],
+    },
+  ],
+  p0Modules: [
+    {
+      title: '开题与方案检查',
+      desc: '课题开题与研究方案确认阶段的检查项',
+      items: [
+        { title: '开题材料审核通过', desc: '开题报告、任务书与相关材料已审核通过' },
+        { title: '研究方案与导师确认', desc: '研究设计、技术路线与进度计划已获导师确认' },
+        { title: '伦理与安全要求确认', desc: '实验伦理、数据安全与操作规范要求已确认' },
+      ],
+    },
+    {
+      title: '实验与数据检查',
+      desc: '实验执行与数据处理阶段的检查项',
+      items: [
+        { title: '实验记录完整可追溯', desc: '实验步骤、参数与过程记录完整可追溯' },
+        { title: '原始数据已备份', desc: '原始数据按要求多处备份并标注版本' },
+        { title: '数据与分析结果核对', desc: '数据处理、统计分析与图表结果已核对' },
+      ],
+    },
+    {
+      title: '论文提交检查',
+      desc: '论文成稿与提交前的检查项',
+      items: [
+        { title: '查重与格式规范通过', desc: '论文查重、格式与模板规范已检查通过' },
+        { title: '导师审阅修改完成', desc: '导师审阅意见已完成修改并确认' },
+        { title: '参考文献与引用完整', desc: '参考文献列表与正文引用一一对应且规范' },
+      ],
+    },
+    {
+      title: '答辩与归档检查',
+      desc: '答辩准备与最终归档阶段的检查项',
+      items: [
+        { title: '答辩材料提交齐全', desc: '答辩 PPT、讲稿与相关表格已提交' },
+        { title: '答辩问题准备充分', desc: '预答辩问题与常见提问已准备回应' },
+        { title: '论文与数据归档完成', desc: '最终论文、源码数据与成果材料已归档' },
+      ],
+    },
+  ],
+}
+
 const BLANK = {
   id: BLANK_TEMPLATE_ID,
   name: '通用空白',
   badge: '空白',
+  industry: 'general',
+  industryLabel: '通用',
+  isRecommended: false,
+  recommendOrder: 99,
   description: '不预置任何内容，从零搭建符合你团队习惯的知识结构。',
   icon: '空',
   iconType: 'doc',
@@ -320,13 +574,33 @@ const BLANK = {
   p0Modules: [],
 }
 
-export const KB_TEMPLATES = [PRODUCT_RD, ECOMMERCE_OPS, BLANK]
+export const KB_TEMPLATES = [PRODUCT_RD, ECOMMERCE_OPS, UNIVERSITY_TEACHING, UNIVERSITY_RESEARCH, BLANK]
 
 export function getKbTemplate(id) {
   return KB_TEMPLATES.find((t) => t.id === id) || null
 }
 
-// 只有产品研发模板默认启用 P0 必查；电商运营、通用空白默认不启用
+// 弹窗推荐池：最多 5 个推荐模板（按 recommendOrder 升序），末尾强制追加通用空白，总数上限 6
+export function getModalTemplates() {
+  const recommended = KB_TEMPLATES
+    .filter((t) => !t.isBlank && t.isRecommended)
+    .sort((a, b) => (a.recommendOrder ?? 999) - (b.recommendOrder ?? 999))
+    .slice(0, 5)
+  const blank = KB_TEMPLATES.find((t) => t.isBlank)
+  return blank ? [...recommended.filter((t) => t.id !== blank.id), blank] : recommended
+}
+
+// 行业筛选项（按模板常量出现顺序去重）
+export function getTemplateIndustries() {
+  const seen = new Map()
+  KB_TEMPLATES.forEach((t) => {
+    const key = t.industry || 'general'
+    if (!seen.has(key)) seen.set(key, t.industryLabel || '通用')
+  })
+  return Array.from(seen.entries()).map(([key, label]) => ({ key, label }))
+}
+
+// 模板是否默认启用检查项（产品研发/电商运营/高校教学/高校科研默认启用，通用空白不启用）
 export function isTemplateP0Enabled(templateId) {
   const tpl = getKbTemplate(templateId)
   return !!(tpl && tpl.p0Enabled)

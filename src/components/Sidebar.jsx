@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { navSections, stages } from '../data'
 import { stageNoOfView, topicKeyOfView } from '../lib/viewUtils'
@@ -612,22 +612,14 @@ function TreeNodeRow({
               <div className="flex items-start gap-1.5">
                 {/* 朝左的小手：与左侧三角一起指向「默认目录」这一行 */}
                 <span className="kb-hand-nudge mt-0 shrink-0" aria-hidden="true">
-                  <svg
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth={1.6}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    className="h-6 w-6 text-blue-500"
-                    style={{ transform: 'rotate(-90deg)' }}
-                  >
-                    <path d="M9 11V6.5a1.5 1.5 0 0 1 3 0V11" />
-                    <path d="M12 11V9.5a1.5 1.5 0 0 1 3 0V11" />
-                    <path d="M15 11V9a1.5 1.5 0 0 1 3 0v6a5 5 0 0 1-5 5h-2a4 4 0 0 1-4-4v-3a1.5 1.5 0 0 1 3 0v1" />
-                  </svg>
+                  <img
+                    src="/assets/images/guide-hand.png"
+                    alt=""
+                    className="h-10 w-auto select-none drop-shadow-[0_4px_8px_rgba(37,99,235,0.2)]"
+                    draggable={false}
+                  />
                 </span>
-                <p className="text-sm leading-6 text-gray-600">{structGuideText(guide.name || node.name)}</p>
+                <p className="text-sm leading-6 text-gray-600">{guide.message || structGuideText(guide.name || node.name)}</p>
               </div>
               <div className="mt-2.5 flex items-center justify-end gap-2 border-t border-gray-100 pt-2">
                 <button
@@ -961,7 +953,7 @@ export function PlatformSwitcher({ onHome }) {
   const currentW = (workspaces || []).find((w) => w.platform === currentPlatform)
   const title = currentW?.name || '产品知识库'
   const iconBg = currentW?.color || '#2563eb'
-  const iconText = currentW?.icon || '知'
+  const iconText = Array.from(currentW?.icon || '').slice(0, 1).join('') || '知'
 
   // 点击外部关闭下拉
   useEffect(() => {
@@ -993,7 +985,7 @@ export function PlatformSwitcher({ onHome }) {
     <div ref={ref} className="relative px-3 pt-3">
       <div
         onClick={() => setOpen((v) => !v)}
-        className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2 transition hover:bg-gray-100"
+        className="group/ws relative flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2 transition hover:bg-gray-100"
       >
         <div
           className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-base font-bold text-white shadow-sm"
@@ -1007,6 +999,14 @@ export function PlatformSwitcher({ onHome }) {
         <ChevronDownIcon
           className={`h-4 w-4 shrink-0 text-gray-400 transition-transform ${open ? 'rotate-180' : ''}`}
         />
+        {/* 悬停时展示完整名称的黑色 tooltip（下方弹出，hover 仅切透明度，不引发布局） */}
+        <div
+          className={`pointer-events-none absolute left-0 top-full z-50 mt-1 max-w-[320px] whitespace-normal break-words rounded-md bg-gray-900 px-2.5 py-1.5 text-xs text-white shadow-lg transition-opacity duration-150 ${
+            open ? 'opacity-0' : 'opacity-0 group-hover/ws:opacity-100'
+          }`}
+        >
+          {title}
+        </div>
       </div>
 
       {open && (
@@ -1041,15 +1041,8 @@ export function PlatformSwitcher({ onHome }) {
 }
 
 // ============ Sidebar 主组件 ============
-export default function Sidebar({ activeView, onNavigate, search, onSearch, notify, formCount, overviewStats, refreshSignal, switching = false }) {
+export default function Sidebar({ activeView, onNavigate, search, onSearch, notify, formCount, overviewStats, refreshSignal, switching = false, menus = null, collapsed: sideNavCollapsed = false, drawer = false, onCollapseSideNav }) {
   const { currentPlatform, currentWorkspace, workspaces, createWorkspace } = usePlatform()
-  // /help 路由下主菜单默认收起：进入帮助中心时自动收起，离开后自动恢复原展开状态
-  const isHelpView = activeView === 'help' || String(activeView || '').startsWith('help:')
-  const [helpMenuOpen, setHelpMenuOpen] = useState(false)
-  useEffect(() => {
-    if (isHelpView) setHelpMenuOpen(false)
-  }, [isHelpView])
-  const menuCollapsed = isHelpView && !helpMenuOpen
   const [collapsed, setCollapsed] = useState(() => new Set())
   const [expandedStages, setExpandedStages] = useState(() => new Set())
   const [expandedTree, setExpandedTree] = useState(() => new Set())
@@ -1062,6 +1055,8 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
   const applyRootSortOrder = useTreeStore((s) => s.applyRootSortOrder)
   const [showRecycle, setShowRecycle] = useState(false)
   const [showNewRoot, setShowNewRoot] = useState(false)
+  // 手动新增第一个知识目录后，待目录树渲染完成再触发改名引导
+  const [pendingFirstRootGuide, setPendingFirstRootGuide] = useState(null)
   // P0 角标：自动汇入项数（DB 中 tags='P0' 的文章+资源） + 自定义项数（localStorage）
   const [p0AutoCount, setP0AutoCount] = useState(0)
   const [p0CustomCount, setP0CustomCount] = useState(0)
@@ -1072,6 +1067,23 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
   // 小屏（目录树放不下气泡）：改用顶部 toast 指引
   const [structGuideToast, setStructGuideToast] = useState(false)
   const kw = search.trim().toLowerCase()
+
+  // 左侧导航按后端返回的 menus 动态渲染（不再前端写死角色）
+  const canMenu = (key) => !Array.isArray(menus) || menus.includes(key)
+  const canKnowledge = canMenu('knowledge')
+  const menuSections = useMemo(() => {
+    if (!Array.isArray(menus)) return navSections
+    const has = (key) => menus.includes(key)
+    const sections = []
+    if (has('dashboard')) sections.push({ items: [{ label: '总览', icon: 'grid', view: 'overview' }] })
+    const quick = []
+    if (has('handform')) quick.push({ label: '手边表单', icon: 'form', view: 'forms', count: 0 })
+    if (has('checklist')) quick.push({ label: '检查项/P0必查', icon: 'alert', view: 'p0', count: 0 })
+    if (has('recent')) quick.push({ label: '最近更新', icon: 'clock', view: 'recent', count: 0 })
+    if (quick.length) sections.push({ title: '快捷入口', items: quick })
+    return sections
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [menus])
 
   // dnd-kit 传感器：PointerSensor 加 5px 延迟，避免和点击展开冲突
   const sensors = useSensors(
@@ -1198,8 +1210,9 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
         })
       }
       // 小屏改为顶部 toast 指引，避免气泡超出可视区域
+      const message = String(e?.detail?.message || '').trim()
       setStructGuideToast(window.matchMedia('(max-width: 1023px)').matches)
-      setStructGuide({ nodeId, name })
+      setStructGuide({ nodeId, name, message })
       // 兜底：目录旁气泡最终没能渲染出来（树未加载 / 当前工作区为空 / 被折叠）时，
       // 改用顶部 toast，保证同一条引导一定可见
       window.clearTimeout(fallbackTimer)
@@ -1213,6 +1226,21 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
       window.removeEventListener('kb-guide-new-default-node', onGuide)
     }
   }, [treeNodes])
+
+  // 手动新增的第一个知识目录渲染出来后，复用同一套改名引导气泡
+  useEffect(() => {
+    if (!pendingFirstRootGuide) return
+    if (pendingFirstRootGuide.platform !== currentPlatform) {
+      setPendingFirstRootGuide(null)
+      return
+    }
+    const node = treeNodes.find((n) => String(n.id) === String(pendingFirstRootGuide.nodeId))
+    if (!node) return
+    setPendingFirstRootGuide(null)
+    window.dispatchEvent(new CustomEvent('kb-guide-new-default-node', {
+      detail: { nodeId: pendingFirstRootGuide.nodeId, name: pendingFirstRootGuide.name, message: pendingFirstRootGuide.message },
+    }))
+  }, [treeNodes, pendingFirstRootGuide, currentPlatform])
 
   // 不阻塞任何操作：气泡本身 pointer-events-none，只有按钮可点；
   // 仅「知道了 / 去改名 / 点击外部区域 / Esc」会关闭
@@ -1304,44 +1332,24 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
     }
   }
 
-  // 帮助中心下主菜单收起：只保留展开按钮，展开后恢复完整菜单
-  if (menuCollapsed) {
-    return (
-      <aside className="flex h-full w-[56px] shrink-0 flex-col items-center border-r border-gray-200 bg-white py-3">
-        <button
-          type="button"
-          onClick={() => setHelpMenuOpen(true)}
-          title="展开主菜单"
-          aria-label="展开主菜单"
-          className="flex h-9 w-9 items-center justify-center rounded-lg text-gray-500 transition hover:bg-gray-100 hover:text-gray-800"
-        >
-          <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
-            <rect x="3" y="3" width="18" height="18" rx="2" />
-            <line x1="9" y1="3" x2="9" y2="21" />
-          </svg>
-        </button>
-      </aside>
-    )
-  }
+  // 收起时侧栏宽度归零（不占用布局宽度），展开按钮由顶部栏左侧统一提供
+  if (sideNavCollapsed) return null
+
+  // 帮助中心 / 管理中心展开时：窄屏使用覆盖式抽屉，不挤压内容；宽屏恢复正常左侧布局
+  const asideClassName = drawer
+    ? 'fixed inset-y-0 left-0 z-50 flex h-full w-[260px] shrink-0 flex-col border-r border-gray-200 bg-white shadow-2xl lg:static lg:z-auto lg:shadow-none'
+    : 'flex h-full w-[260px] shrink-0 flex-col border-r border-gray-200 bg-white'
 
   return (
-    <aside className="flex h-full w-[260px] shrink-0 flex-col border-r border-gray-200 bg-white">
-      {isHelpView && (
-        <div className="flex justify-end px-3 pt-2">
-          <button
-            type="button"
-            onClick={() => setHelpMenuOpen(false)}
-            title="收起主菜单"
-            aria-label="收起主菜单"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 transition hover:bg-gray-100 hover:text-gray-700"
-          >
-            <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
-              <rect x="3" y="3" width="18" height="18" rx="2" />
-              <line x1="9" y1="3" x2="9" y2="21" />
-            </svg>
-          </button>
-        </div>
+    <>
+      {drawer && (
+        <div
+          className="fixed inset-0 z-40 bg-black/30 lg:hidden"
+          onClick={() => onCollapseSideNav?.()}
+          aria-hidden="true"
+        />
       )}
+      <aside className={asideClassName}>
       {/* Logo + 多端切换 */}
       <PlatformSwitcher onHome={() => onNavigate('overview')} />
 
@@ -1350,6 +1358,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
       </p>
 
       {/* 搜索框 */}
+      {canKnowledge && (
       <div className="px-4 pb-3">
         <div className="relative">
           <SearchIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
@@ -1369,10 +1378,11 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
           )}
         </div>
       </div>
+      )}
 
       {/* 菜单 */}
       <nav className="scrollbar-thin flex-1 overflow-y-auto px-2 pb-4">
-        {navSections.map((section, idx) => {
+        {menuSections.map((section, idx) => {
           // 工作区级检查项开关：未启用时隐藏入口与角标；启用时名称取工作区自定义显示名
           const p0Hints = { autoCount: p0AutoCount, customCount: p0CustomCount }
           const p0Enabled = resolveWorkspaceP0Enabled(currentWorkspace, p0Hints)
@@ -1533,7 +1543,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
                             }`}
                           />
                           <span className="flex-1 truncate text-left">{item.label}</span>
-                          {item.view !== 'overview' && (
+                          {item.view !== 'overview' && item.count != null && (
                             <span
                               className={`shrink-0 rounded-md px-1.5 py-0.5 text-[11px] tabular-nums ${
                                 active
@@ -1555,7 +1565,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
         })}
 
         {/* ============ 自定义知识目录树（Supabase 持久化） ============ */}
-        {!kw && (
+        {!kw && canKnowledge && (
           <div className="mb-1">
             <button
               onClick={() => toggleSection('我的知识库')}
@@ -1611,6 +1621,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
       </nav>
 
       {/* 底部固定：新增知识库 + 回收站 */}
+      {canKnowledge && (
       <div className="border-t border-gray-200 px-4 pb-4 pt-4">
         <div className="relative">
           <button
@@ -1663,6 +1674,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
           回收站
         </button>
       </div>
+      )}
 
       {showRecycle && (
         <RecycleBin
@@ -1679,14 +1691,15 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
           className="kb-guide-in fixed left-1/2 top-4 z-[80] w-[calc(100%-32px)] max-w-[420px] -translate-x-1/2 rounded-xl border border-blue-100 bg-white px-4 py-3 shadow-[0_8px_24px_rgba(37,99,235,0.14)]"
         >
           <div className="flex items-start gap-2.5">
-            <span className="mt-0.5 shrink-0">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" className="h-5 w-5 text-blue-500">
-                <path d="M9 11V6.5a1.5 1.5 0 0 1 3 0V11" />
-                <path d="M12 11V9.5a1.5 1.5 0 0 1 3 0V11" />
-                <path d="M15 11V9a1.5 1.5 0 0 1 3 0v6a5 5 0 0 1-5 5h-2a4 4 0 0 1-4-4v-3a1.5 1.5 0 0 1 3 0v1" />
-              </svg>
+            <span className="shrink-0">
+              <img
+                src="/assets/images/guide-hand.png"
+                alt=""
+                className="h-10 w-auto select-none drop-shadow-[0_4px_8px_rgba(37,99,235,0.2)]"
+                draggable={false}
+              />
             </span>
-            <p className="text-sm leading-6 text-gray-600">{structGuideText(structGuide.name)}</p>
+            <p className="text-sm leading-6 text-gray-600">{structGuide.message || structGuideText(structGuide.name)}</p>
           </div>
           <div className="mt-2.5 flex items-center justify-end gap-2 border-t border-gray-100 pt-2">
             <button
@@ -1718,12 +1731,13 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
       <PromptDialog
         open={showNewRoot}
         title="新增知识库"
-        description="创建一个新的知识空间，开始沉淀你的业务资产。"
+        description="创建一个新的知识库目录，开始沉淀你的业务资产。"
         placeholder="请输入知识库名称（例如：B端产品知识库）"
         maxLength={20}
         onClose={() => setShowNewRoot(false)}
         onSubmit={async (name) => {
           try {
+            const isFirstDir = useTreeStore.getState().treeNodes.length === 0
             const created = await insertTreeNode({
               parent_id: null,
               name,
@@ -1733,6 +1747,14 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
             // 乐观更新：先本地追加，顶层节点瞬间可见（buildTree 自动按 parent_id 挂载）
             optimisticAppendNode(created)
             notify?.(`已新增顶级目录「${name}」`)
+            if (isFirstDir && created?.id) {
+              setPendingFirstRootGuide({
+                nodeId: created.id,
+                name: created.name || name,
+                platform: currentPlatform,
+                message: `已创建知识库目录「${created.name || name}」，可点击改名，或在管理中心新建目录/分类。`,
+              })
+            }
             // 后台静默同步：不阻塞 UI，拉真实数据覆盖临时节点（reloadTree 内部已失效缓存）
             reloadTree()
           } catch (err) {
@@ -1740,6 +1762,7 @@ export default function Sidebar({ activeView, onNavigate, search, onSearch, noti
           }
         }}
       />
-    </aside>
+      </aside>
+    </>
   )
 }

@@ -56,6 +56,7 @@ update-auth.js
 *.sqlite3
 data/
 database/
+backups/
 
 # Local uploads / file storage (never commit)
 local-uploads/

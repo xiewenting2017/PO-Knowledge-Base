@@ -39,12 +39,12 @@ export default function TemplatePickerModal({
         <div className="flex items-start justify-between gap-4 border-b border-gray-100 px-6 py-4">
           <div>
             <h3 className="text-base font-semibold text-gray-900">
-              {isCreate ? '选择你的知识库模板' : '套用模板补充目录'}
+              {isCreate ? '选择你的知识库模板' : '套用模板'}
             </h3>
             <p className="mt-1 text-xs text-gray-500">
               {isCreate
                 ? '从行业预设开始，或创建空白知识库，搭建适合团队的知识结构。'
-                : `目标空间：${workspace?.name || workspace?.platform || '当前工作空间'}。只补充缺失内容，不改动已有目录、分类、专题与 P0。`}
+                : `目标空间：${workspace?.name || workspace?.platform || '当前工作空间'}。套用后空间名称会同步更新；如已有内容，会先提示是否清空替换。`}
             </p>
           </div>
           <button

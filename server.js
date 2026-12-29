@@ -17,17 +17,36 @@ import {
   authResetPassword,
   adminListUsers,
   adminCreateUser,
+  adminUpdateUser,
   adminResetPassword,
   adminSetUserActive,
+  adminDeleteUser,
   listHelpArticles,
   listAllHelpArticles,
   upsertHelpArticle,
   deleteHelpArticle,
+  listActiveTemplates,
+  adminListTemplates,
+  recordTemplateUsage,
+  adminCreateTemplate,
+  adminUpdateTemplate,
+  adminSetTemplateActive,
+  adminDeleteTemplate,
+  adminGetMenuPermissionConfig,
+  adminUpdateRoleMenus,
+  USER_OWNED_TABLES,
   BUCKET_DIR,
   STORAGE_ROOT,
   PROJECT_ROOT,
   query,
 } from './server/pg-db.js'
+import {
+  moveArticle,
+  moveResource,
+  moveTopic,
+  moveAttachment,
+  copyContent,
+} from './server/kb-move.js'
 import {
   STORAGE_DRIVER,
   isSupabaseStorage,
@@ -179,6 +198,7 @@ const PROTECTED_PATHS = [
   '/api/auth/update',
   '/api/admin',
   '/api/help',
+  '/api/kb',
 ]
 
 async function requireAuth(req, res, next) {
@@ -201,10 +221,44 @@ app.use((req, res, next) => {
   return requireAuth(req, res, next)
 })
 
-// 管理员校验：必须已通过 requireAuth，且 kb_users.role = 'admin'
-function requireAdmin(req, res, next) {
-  if (req.authUser?.role !== 'admin') return res.status(403).json({ error: '仅管理员可访问' })
+// 菜单权限校验：必须已通过 requireAuth，且当前用户菜单包含指定 key
+function requireMenu(menuKey) {
+  return (req, res, next) => {
+    const menus = Array.isArray(req.authUser?.menus) ? req.authUser.menus : []
+    if (!menus.includes(menuKey)) {
+      return res.status(403).json({ error: '无权限访问该功能', code: 'FORBIDDEN_MENU', menu: menuKey })
+    }
+    next()
+  }
+}
+
+// 仅系统管理员（数据/人员管理类敏感操作）
+function requireSuperAdmin(req, res, next) {
+  if (req.authUser?.role !== 'super_admin') {
+    return res.status(403).json({ error: '仅系统管理员可访问', code: 'FORBIDDEN_ROLE' })
+  }
   next()
+}
+
+// 通用 /api/db 的归属隔离：普通用户只能读写自己的数据
+function effectiveUserId(req) {
+  return String(req.authUser?.id || '')
+}
+
+function enforceOwnedFilters(table, filters = [], userId) {
+  if (!USER_OWNED_TABLES.has(table)) return filters
+  return [...(Array.isArray(filters) ? filters : []), { op: 'eq', column: 'user_id', value: userId }]
+}
+
+function enforceOwnedRows(table, rows, userId) {
+  if (!USER_OWNED_TABLES.has(table)) return rows
+  const list = Array.isArray(rows) ? rows : [rows]
+  return list.map((r) => ({ ...(r || {}), user_id: userId }))
+}
+
+// 兼容旧调用名（避免其它位置引用报错）
+function requireAdmin(req, res, next) {
+  return requireSuperAdmin(req, res, next)
 }
 
 // ============================================================
@@ -214,7 +268,9 @@ function requireAdmin(req, res, next) {
 // 通用查询：POST /api/db/:table/query
 app.post('/api/db/:table/query', async (req, res) => {
   try {
-    const result = await dbSelect(req.params.table, req.body || {})
+    const body = { ...(req.body || {}) }
+    body.filters = enforceOwnedFilters(req.params.table, body.filters, effectiveUserId(req))
+    const result = await dbSelect(req.params.table, body)
     res.json(result)
   } catch (e) {
     console.error(`[API] /api/db/${req.params.table}/query 错误:`, e.message, e.stack)
@@ -225,8 +281,15 @@ app.post('/api/db/:table/query', async (req, res) => {
 // 插入：POST /api/db/:table/insert  body: { rows: {...} | [...] }
 app.post('/api/db/:table/insert', async (req, res) => {
   try {
-    const rows = await dbInsert(req.params.table, req.body?.rows ?? req.body)
-    res.json({ rows })
+    const uid = effectiveUserId(req)
+    const rawRows = req.body?.rows ?? req.body
+    const rows = USER_OWNED_TABLES.has(req.params.table) ? enforceOwnedRows(req.params.table, rawRows, uid) : rawRows
+    if (USER_OWNED_TABLES.has(req.params.table) && !Array.isArray(rawRows)) {
+      const out = await dbInsert(req.params.table, rows[0])
+      return res.json({ rows: out })
+    }
+    const out = await dbInsert(req.params.table, rows)
+    res.json({ rows: out })
   } catch (e) {
     console.error(`[API] /api/db/${req.params.table}/insert 错误:`, e.message, e.stack)
     res.status(500).json({ error: e.message, stack: e.stack })
@@ -236,7 +299,11 @@ app.post('/api/db/:table/insert', async (req, res) => {
 // 更新：POST /api/db/:table/update  body: { values, filters, or }
 app.post('/api/db/:table/update', async (req, res) => {
   try {
-    const rows = await dbUpdate(req.params.table, req.body?.values || {}, req.body?.filters || [], req.body?.or || null)
+    const uid = effectiveUserId(req)
+    const values = { ...(req.body?.values || {}) }
+    if (USER_OWNED_TABLES.has(req.params.table)) values.user_id = uid
+    const filters = enforceOwnedFilters(req.params.table, req.body?.filters, uid)
+    const rows = await dbUpdate(req.params.table, values, filters, req.body?.or || null)
     res.json({ rows })
   } catch (e) {
     console.error(`[API] /api/db/${req.params.table}/update 错误:`, e.message, e.stack)
@@ -247,7 +314,8 @@ app.post('/api/db/:table/update', async (req, res) => {
 // 删除：POST /api/db/:table/delete  body: { filters, or }
 app.post('/api/db/:table/delete', async (req, res) => {
   try {
-    const rows = await dbDelete(req.params.table, req.body?.filters || [], req.body?.or || null)
+    const filters = enforceOwnedFilters(req.params.table, req.body?.filters, effectiveUserId(req))
+    const rows = await dbDelete(req.params.table, filters, req.body?.or || null)
     res.json({ rows })
   } catch (e) {
     console.error(`[API] /api/db/${req.params.table}/delete 错误:`, e.message, e.stack)
@@ -258,8 +326,13 @@ app.post('/api/db/:table/delete', async (req, res) => {
 // upsert：POST /api/db/:table/upsert  body: { rows, onConflict }
 app.post('/api/db/:table/upsert', async (req, res) => {
   try {
-    const rows = await dbUpsert(req.params.table, req.body?.rows ?? req.body, req.body?.onConflict || 'id')
-    res.json({ rows })
+    const uid = effectiveUserId(req)
+    const rawRows = req.body?.rows ?? req.body
+    const rows = USER_OWNED_TABLES.has(req.params.table) ? enforceOwnedRows(req.params.table, rawRows, uid) : rawRows
+    // onConflictRows 保持原结构（单对象或数组）
+    const upsertPayload = USER_OWNED_TABLES.has(req.params.table) && !Array.isArray(rawRows) ? rows[0] : rows
+    const out = await dbUpsert(req.params.table, upsertPayload, req.body?.onConflict || 'id')
+    res.json({ rows: out })
   } catch (e) {
     console.error(`[API] /api/db/${req.params.table}/upsert 错误:`, e.message, e.stack)
     res.status(500).json({ error: e.message, stack: e.stack })
@@ -327,7 +400,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
 // ============================================================
 
 // 列表：GET /api/admin/users
-app.get('/api/admin/users', requireAdmin, async (req, res) => {
+app.get('/api/admin/users', requireMenu('user_management'), async (req, res) => {
   try {
     res.json({ users: await adminListUsers() })
   } catch (e) {
@@ -336,8 +409,12 @@ app.get('/api/admin/users', requireAdmin, async (req, res) => {
 })
 
 // 新增：POST /api/admin/users  body: { email, password, name, role }
-app.post('/api/admin/users', requireAdmin, async (req, res) => {
+app.post('/api/admin/users', requireMenu('user_management'), async (req, res) => {
   try {
+    const role = String(req.body?.role || 'user')
+    if (role !== 'user' && req.authUser?.role !== 'super_admin') {
+      return res.status(403).json({ error: '仅系统管理员可创建管理员账号' })
+    }
     const user = await adminCreateUser(req.body || {})
     res.json({ user })
   } catch (e) {
@@ -345,8 +422,18 @@ app.post('/api/admin/users', requireAdmin, async (req, res) => {
   }
 })
 
+// 编辑用户：POST /api/admin/users/:id  body: { email, name, role }
+app.post('/api/admin/users/:id', requireMenu('user_management'), async (req, res) => {
+  try {
+    const user = await adminUpdateUser(req.params.id, req.body || {}, req.authUser?.id, req.authUser?.role)
+    res.json({ user })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
 // 重置密码：POST /api/admin/users/:id/password  body: { password }
-app.post('/api/admin/users/:id/password', requireAdmin, async (req, res) => {
+app.post('/api/admin/users/:id/password', requireMenu('user_management'), async (req, res) => {
   try {
     const user = await adminResetPassword(req.params.id, req.body?.password)
     res.json({ user })
@@ -356,10 +443,114 @@ app.post('/api/admin/users/:id/password', requireAdmin, async (req, res) => {
 })
 
 // 启用 / 停用：POST /api/admin/users/:id/status  body: { is_active }
-app.post('/api/admin/users/:id/status', requireAdmin, async (req, res) => {
+app.post('/api/admin/users/:id/status', requireMenu('user_management'), async (req, res) => {
   try {
     const user = await adminSetUserActive(req.params.id, req.body?.is_active, req.authUser?.id)
     res.json({ user })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// 删除用户：DELETE /api/admin/users/:id（名下已有工作空间时拒绝并提示改用停用）
+app.delete('/api/admin/users/:id', requireMenu('user_management'), async (req, res) => {
+  try {
+    const user = await adminDeleteUser(req.params.id, req.authUser?.id)
+    res.json({ ok: true, user })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// 菜单权限矩阵：GET/PUT /api/admin/menus（仅系统管理员）
+app.get('/api/admin/menus', requireSuperAdmin, async (req, res) => {
+  try {
+    res.json(await adminGetMenuPermissionConfig())
+  } catch (e) {
+    console.error('[API] /api/admin/menus 错误:', e.message)
+    res.status(500).json({ error: e.message })
+  }
+})
+
+app.put('/api/admin/menus', requireSuperAdmin, async (req, res) => {
+  try {
+    const result = await adminUpdateRoleMenus(req.body?.role, req.body?.menus, req.authUser?.id)
+    res.json(result)
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+// ============================================================
+// 知识库模板：登录用户只读启用模板 + 记录使用；管理员模板管理（requireAdmin）
+// ============================================================
+
+app.get('/api/templates', async (req, res) => {
+  try {
+    res.json({ templates: await listActiveTemplates() })
+  } catch (e) {
+    console.error('[API] /api/templates 错误:', e.message)
+    res.status(500).json({ error: e.message })
+  }
+})
+
+// 记录模板使用（创建 / 套用成功后调用），用于管理员删除保护
+app.post('/api/templates/usage', async (req, res) => {
+  try {
+    await recordTemplateUsage(req.body || {}, req.authUser?.id)
+    res.json({ ok: true })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+app.get('/api/admin/templates', requireMenu('templates'), async (req, res) => {
+  try {
+    res.json({ templates: await adminListTemplates() })
+  } catch (e) {
+    console.error('[API] /api/admin/templates 错误:', e.message)
+    res.status(500).json({ error: e.message })
+  }
+})
+
+app.post('/api/admin/templates', requireMenu('templates'), async (req, res) => {
+  try {
+    const template = await adminCreateTemplate(req.body || {}, req.authUser?.id)
+    res.json({ template })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+app.post('/api/admin/templates/:key/status', requireMenu('templates'), async (req, res) => {
+  try {
+    const template = await adminSetTemplateActive(req.params.key, req.body?.isActive === true, req.authUser?.id)
+    res.json({ template })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+app.post('/api/admin/templates/:key', requireMenu('templates'), async (req, res) => {
+  try {
+    const template = await adminUpdateTemplate(req.params.key, req.body || {}, req.authUser?.id)
+    res.json({ template })
+  } catch (e) {
+    res.status(400).json({ error: e.message })
+  }
+})
+
+app.delete('/api/admin/templates/:key', requireMenu('templates'), async (req, res) => {
+  try {
+    const result = await adminDeleteTemplate(req.params.key)
+    if (!result.deleted) {
+      return res.status(409).json({
+        error: `该模板已被 ${result.usedCount} 个工作区使用，不能物理删除，请改为停用`,
+        deleted: false,
+        usedCount: result.usedCount,
+      })
+    }
+    res.json({ ok: true, deleted: true })
   } catch (e) {
     res.status(400).json({ error: e.message })
   }
@@ -370,7 +561,7 @@ app.post('/api/admin/users/:id/status', requireAdmin, async (req, res) => {
 // ============================================================
 
 // 列表：GET /api/help/articles
-app.get('/api/help/articles', async (req, res) => {
+app.get('/api/help/articles', requireMenu('help'), async (req, res) => {
   try {
     res.json({ articles: await listHelpArticles() })
   } catch (e) {
@@ -380,7 +571,7 @@ app.get('/api/help/articles', async (req, res) => {
 })
 
 // 管理员获取全部帮助模块（含未发布）：GET /api/admin/help/articles
-app.get('/api/admin/help/articles', requireAdmin, async (req, res) => {
+app.get('/api/admin/help/articles', requireSuperAdmin, async (req, res) => {
   try {
     res.json({ articles: await listAllHelpArticles() })
   } catch (e) {
@@ -390,7 +581,7 @@ app.get('/api/admin/help/articles', requireAdmin, async (req, res) => {
 })
 
 // 删除帮助模块：DELETE /api/admin/help/articles/:key
-app.delete('/api/admin/help/articles/:key', requireAdmin, async (req, res) => {
+app.delete('/api/admin/help/articles/:key', requireSuperAdmin, async (req, res) => {
   try {
     const ok = await deleteHelpArticle(req.params.key)
     if (!ok) return res.status(404).json({ error: '模块不存在或已被删除' })
@@ -401,7 +592,7 @@ app.delete('/api/admin/help/articles/:key', requireAdmin, async (req, res) => {
 })
 
 // 保存：POST /api/admin/help/articles  body: { module_key, title, content, media_url, poster_url, sort_order, is_published }
-app.post('/api/admin/help/articles', requireAdmin, async (req, res) => {
+app.post('/api/admin/help/articles', requireSuperAdmin, async (req, res) => {
   try {
     const article = await upsertHelpArticle(req.body || {}, req.authUser?.id)
     res.json({ article })
@@ -439,7 +630,7 @@ const helpMediaUpload = multer({
   },
 })
 
-app.post('/api/admin/help/upload', requireAdmin, (req, res, next) => {
+app.post('/api/admin/help/upload', requireSuperAdmin, (req, res, next) => {
   helpMediaUpload.single('file')(req, res, (err) => {
     if (!err) return next()
     if (err.code === 'LIMIT_FILE_SIZE') {
@@ -685,11 +876,10 @@ app.get('/api/files/:id', async (req, res) => {
   try {
     const id = String(req.params.id || '').trim()
     const supabaseMode = isSupabaseStorage()
+    const uid = String(req.authUser?.id || '')
     const { rows } = await query(
-      supabaseMode
-        ? 'SELECT * FROM kb_stage_resources WHERE id = $1 AND user_id = $2'
-        : 'SELECT * FROM kb_stage_resources WHERE id = $1',
-      supabaseMode ? [id, String(req.authUser?.id || '')] : [id],
+      'SELECT * FROM kb_stage_resources WHERE id = $1 AND (user_id = $2 OR owner_id = $2 OR $3 = TRUE)',
+      [id, uid, req.authUser?.role === 'super_admin'],
     )
     const row = rows[0]
     if (!row) return res.status(404).json({ error: '文件记录不存在或无权访问' })
@@ -860,18 +1050,15 @@ async function buildEditedXlsxBuffer(content) {
 }
 
 async function loadStageResourceForRequest(id, req) {
-  const supabaseMode = isSupabaseStorage()
+  const uid = String(req.authUser?.id || '')
   const { rows } = await query(
-    supabaseMode
-      ? 'SELECT * FROM kb_stage_resources WHERE id = $1 AND user_id = $2'
-      : 'SELECT * FROM kb_stage_resources WHERE id = $1',
-    supabaseMode ? [id, String(req.authUser?.id || '')] : [id],
+    'SELECT * FROM kb_stage_resources WHERE id = $1 AND (user_id = $2 OR owner_id = $2)',
+    [id, uid],
   )
   return rows[0] || null
 }
 
 function withOwnerFilter(req, params) {
-  if (!isSupabaseStorage()) return { clause: '', params }
   return {
     clause: ` AND user_id = $${params.length + 1}`,
     params: [...params, String(req.authUser?.id || '')],
@@ -2012,22 +2199,6 @@ app.post('/api/ai/rag-answer', async (req, res) => {
   }
 })
 
-// 列出已有模板文件（含每个文件的所属分类元信息）
-app.get('/api/templates', (req, res) => {
-  fs.readdir(TEMPLATES_DIR, (err, files) => {
-    if (err) return res.status(500).json({ error: err.message })
-    const meta = readMeta()
-    const list = files
-      .filter((f) => !f.startsWith('.') && f !== 'templates-meta.json')
-      .map((name) => ({
-        name,
-        category: meta[name]?.category || '',
-        uploadedAt: meta[name]?.uploadedAt || null,
-      }))
-    res.json(list)
-  })
-})
-
 // 上传文件到 public/assets/templates
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, TEMPLATES_DIR),
@@ -2094,7 +2265,7 @@ app.post('/api/upload-image', requireUploadsEnabled, imageUpload.single('image')
 })
 
 // 删除模板文件（同时清理元信息）
-app.delete('/api/templates/:name', (req, res) => {
+app.delete('/api/templates/:name', requireMenu('templates'), (req, res) => {
   const name = decodeURIComponent(req.params.name)
   const filePath = path.join(TEMPLATES_DIR, name)
   if (!filePath.startsWith(TEMPLATES_DIR)) return res.status(400).json({ error: '非法路径' })
@@ -2105,6 +2276,61 @@ app.delete('/api/templates/:name', (req, res) => {
     writeMeta(meta)
     res.json({ ok: true })
   })
+})
+
+// ============================================================
+// 知识库内容移动 / 复制到我的空间（需 knowledge 菜单权限 + 数据归属校验）
+// ============================================================
+const requireKnowledge = requireMenu('knowledge')
+
+app.post('/api/kb/move/article', requireKnowledge, async (req, res) => {
+  try {
+    const result = await moveArticle({ ...(req.body || {}), userId: effectiveUserId(req) })
+    res.json(result)
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message })
+  }
+})
+
+app.post('/api/kb/move/resource', requireKnowledge, async (req, res) => {
+  try {
+    const result = await moveResource({ ...(req.body || {}), userId: effectiveUserId(req) })
+    res.json(result)
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message })
+  }
+})
+
+app.post('/api/kb/move/topic', requireKnowledge, async (req, res) => {
+  try {
+    const result = await moveTopic({ ...(req.body || {}), userId: effectiveUserId(req) })
+    res.json(result)
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message })
+  }
+})
+
+app.post('/api/kb/move/attachment', requireKnowledge, async (req, res) => {
+  try {
+    const result = await moveAttachment({ ...(req.body || {}), userId: effectiveUserId(req) })
+    res.json(result)
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message })
+  }
+})
+
+app.post('/api/kb/copy', requireKnowledge, async (req, res) => {
+  try {
+    const result = await copyContent({ ...(req.body || {}), userId: effectiveUserId(req) })
+    res.json(result)
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message })
+  }
+})
+
+// 分享结构预留：本期只开放「复制到我的空间」，引用共享 / 权限继承后续接入 kb_content_shares
+app.post('/api/kb/shares', requireKnowledge, (req, res) => {
+  res.status(501).json({ error: '本期仅支持「复制到我的空间」，引用共享与权限继承暂未开放' })
 })
 
 // 启动时自动修复历史乱码文件

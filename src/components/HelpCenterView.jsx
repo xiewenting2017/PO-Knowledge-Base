@@ -419,7 +419,7 @@ export default function HelpCenterView({ user } = {}) {
   const location = useLocation()
   const routerNavigate = useNavigate()
   const confirm = useConfirm()
-  const isAdmin = user?.role === 'admin'
+  const isAdmin = user?.role === 'super_admin'
 
   const [modules, setModules] = useState(() => resolveHelpModules(null))
   const [editing, setEditing] = useState(null)

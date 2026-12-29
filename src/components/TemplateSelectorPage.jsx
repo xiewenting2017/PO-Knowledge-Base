@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
-  KB_TEMPLATES,
+  getTemplateCenterTemplates,
   getTemplateIndustries,
   DEFAULT_TEMPLATE_ID,
   BLANK_TEMPLATE_ID,
@@ -36,19 +36,21 @@ export default function TemplateSelectorPage({
   onBack,
   onCreated,
 }) {
-  const industries = useMemo(() => getTemplateIndustries(), [])
+  const templates = getTemplateCenterTemplates()
+  const industries = getTemplateIndustries(templates)
   const [keyword, setKeyword] = useState('')
   const [industry, setIndustry] = useState('all')
   const [selectedId, setSelectedId] = useState(DEFAULT_TEMPLATE_ID)
 
   const filtered = useMemo(() => {
     const kw = keyword.trim().toLowerCase()
-    return KB_TEMPLATES.filter((tpl) => {
+    return templates.filter((tpl) => {
       if (industry !== 'all' && (tpl.industry || 'general') !== industry) return false
       if (!kw) return true
       return buildSearchText(tpl).includes(kw)
     })
-  }, [keyword, industry])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [keyword, industry, templates.length])
 
   // 当前选中模板被筛选掉时，自动切到结果中的第一个模板
   useEffect(() => {

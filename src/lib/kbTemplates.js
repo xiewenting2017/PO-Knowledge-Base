@@ -574,26 +574,119 @@ const BLANK = {
   p0Modules: [],
 }
 
+// 内置模板常量：作为种子数据（服务端启动时写入 kb_templates）与接口不可用时的兜底
 export const KB_TEMPLATES = [PRODUCT_RD, ECOMMERCE_OPS, UNIVERSITY_TEACHING, UNIVERSITY_RESEARCH, BLANK]
 
+// 服务端种子用：内置非空白模板列表
+export function getBuiltinSeedTemplates() {
+  return KB_TEMPLATES.filter((t) => !t.isBlank)
+}
+
+// ============ 运行时模板注册表（来自 GET /api/templates 的启用模板） ============
+// null 表示尚未加载（或接口失败）→ 回退内置常量；数组表示已加载（可能为空，表示全部被停用）
+let runtimeTemplates = null
+
+function normalizeRuntimeTemplate(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const id = String(raw.id || raw.template_key || raw.key || '').trim()
+  if (!id) return null
+  const sortOrder = Number.isFinite(Number(raw.sortOrder ?? raw.sort_order ?? raw.recommendOrder))
+    ? Number(raw.sortOrder ?? raw.sort_order ?? raw.recommendOrder)
+    : 999
+  return {
+    id,
+    name: String(raw.name || '').trim() || '未命名模板',
+    badge: String(raw.badge || ''),
+    industry: String(raw.industry || 'general'),
+    industryLabel: String(raw.industryLabel || raw.industry_label || '通用'),
+    isRecommended: raw.isRecommended === true || raw.is_recommended === true,
+    recommendOrder: sortOrder,
+    sortOrder,
+    description: String(raw.description || ''),
+    icon: String(raw.icon || '知'),
+    iconType: String(raw.iconType || raw.icon_type || 'layers'),
+    color: String(raw.color || '#2563eb'),
+    p0Enabled: raw.p0Enabled === true || raw.p0_enabled === true,
+    checklistName: String(raw.checklistName || raw.checklist_name || '检查项'),
+    checklistMode: String(raw.checklistMode || raw.checklist_mode || 'general'),
+    isBlank: false,
+    isActive: raw.isActive !== false && raw.is_active !== false,
+    workspacePreset: raw.workspacePreset && typeof raw.workspacePreset === 'object' ? raw.workspacePreset : {},
+    categories: Array.isArray(raw.categories) ? raw.categories : [],
+    stages: Array.isArray(raw.stages) ? raw.stages : [],
+    p0Modules: Array.isArray(raw.p0Modules) ? raw.p0Modules : [],
+  }
+}
+
+// 写入运行时模板（仅启用模板；传空数组表示已加载且暂无启用模板）
+export function setRuntimeTemplates(list) {
+  if (!Array.isArray(list)) {
+    runtimeTemplates = null
+    return
+  }
+  runtimeTemplates = list.map(normalizeRuntimeTemplate).filter(Boolean)
+}
+
+export function clearRuntimeTemplates() {
+  runtimeTemplates = null
+}
+
+export function hasLoadedRuntimeTemplates() {
+  return runtimeTemplates !== null
+}
+
+function getBlankTemplate() {
+  return BLANK
+}
+
+// 启用模板列表（非空白）；运行时未加载时回退内置常量
+export function getEnabledTemplates() {
+  if (runtimeTemplates !== null) {
+    return runtimeTemplates.filter((t) => t.isActive !== false && !t.isBlank)
+  }
+  return KB_TEMPLATES.filter((t) => !t.isBlank)
+}
+
+// 模板中心展示用：启用模板 + 通用空白（固定末尾）
+export function getTemplateCenterTemplates() {
+  return [...getEnabledTemplates(), getBlankTemplate()]
+}
+
 export function getKbTemplate(id) {
+  if (!id) return null
+  if (id === BLANK_TEMPLATE_ID) return BLANK
+  if (runtimeTemplates !== null) {
+    return runtimeTemplates.find((t) => t.id === id && t.isActive !== false) || null
+  }
   return KB_TEMPLATES.find((t) => t.id === id) || null
 }
 
-// 弹窗推荐池：最多 5 个推荐模板（按 recommendOrder 升序），末尾强制追加通用空白，总数上限 6
+// 弹窗推荐池：启用模板中 is_recommended 按 sort_order 升序取前 5；
+// 不足 5 个用其他启用模板按 sort_order 补齐；通用空白固定第 6 张，不被推荐挤掉
 export function getModalTemplates() {
-  const recommended = KB_TEMPLATES
-    .filter((t) => !t.isBlank && t.isRecommended)
-    .sort((a, b) => (a.recommendOrder ?? 999) - (b.recommendOrder ?? 999))
-    .slice(0, 5)
-  const blank = KB_TEMPLATES.find((t) => t.isBlank)
-  return blank ? [...recommended.filter((t) => t.id !== blank.id), blank] : recommended
+  const enabled = getEnabledTemplates()
+  const byOrder = (a, b) => (a.sortOrder ?? a.recommendOrder ?? 999) - (b.sortOrder ?? b.recommendOrder ?? 999)
+  const recommended = enabled.filter((t) => t.isRecommended).sort(byOrder)
+  const others = enabled.filter((t) => !t.isRecommended).sort(byOrder)
+  const picked = recommended.slice(0, 5)
+  for (const t of others) {
+    if (picked.length >= 5) break
+    picked.push(t)
+  }
+  const blank = getBlankTemplate()
+  return [...picked.filter((t) => t.id !== blank.id), blank]
 }
 
-// 行业筛选项（按模板常量出现顺序去重）
-export function getTemplateIndustries() {
+// 启用非空白模板超过 5 个时，弹窗显示「查看更多模板」入口
+export function hasMoreTemplates() {
+  return getEnabledTemplates().length > 5
+}
+
+// 行业筛选项（按当前模板列表去重）
+export function getTemplateIndustries(list = null) {
+  const source = Array.isArray(list) ? list : getTemplateCenterTemplates()
   const seen = new Map()
-  KB_TEMPLATES.forEach((t) => {
+  source.forEach((t) => {
     const key = t.industry || 'general'
     if (!seen.has(key)) seen.set(key, t.industryLabel || '通用')
   })

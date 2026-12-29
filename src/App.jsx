@@ -108,6 +108,7 @@ import {
   insertWorkspace,
   updateWorkspace,
   deleteWorkspace,
+  clearWorkspaceContent,
   deleteOrphanTreeNodes,
   deleteOrphanContentRows,
   deleteOrphanStageResources,
@@ -127,24 +128,38 @@ import {
   updateUserProfile,
   adminListUsers,
   adminCreateUser,
+  adminUpdateUser,
   adminResetUserPassword,
   adminSetUserActive,
+  adminDeleteUser,
+  adminGetMenuPermissions,
+  adminUpdateRoleMenus,
+  moveKbArticle,
+  moveKbResource,
+  moveKbTopic,
+  moveKbAttachment,
+  copyKbContent,
+  setCurrentWorkspaceId,
   fetchUserPreference,
   saveActiveWorkspace,
   runQueuedStorageCleanup,
   fetchP0Items,
   isAbortedRequestError,
+  fetchKbTemplates,
 } from './lib/supabase'
 import { PLATFORMS, PLATFORM_STATS, platformMeta } from './lib/platformData'
+import { ROLE_LABELS, MENU_ITEMS, MENU_LABELS, ROLE_KEYS } from '../shared/menuConfig.js'
 import { useTreeStore } from './store/treeStore'
 import { useConfirm } from './store/confirmStore'
 import { loadUserPreferences, saveUserPreferences } from './lib/userPreferences'
 import TemplatePickerModal from './components/TemplatePickerModal'
 import TemplateSelectorPage from './components/TemplateSelectorPage'
+import AdminTemplatesView from './components/AdminTemplatesView'
 import { applyKbTemplate, buildTemplateResultMessage } from './lib/templateInit'
-import { getKbTemplate, isTemplateP0Enabled } from './lib/kbTemplates'
+import { getKbTemplate, isTemplateP0Enabled, setRuntimeTemplates, clearRuntimeTemplates } from './lib/kbTemplates'
 import { resolveWorkspaceP0Enabled } from './lib/workspaceP0'
 import { resolveChecklistName, resolveChecklistMode, normalizeChecklistName, CHECKLIST_NAME_MAX, DEFAULT_CHECKLIST_NAMES, getTemplateDefaultChecklistMode, getTemplateDefaultChecklistName } from './lib/checklistDisplay'
+import { generateGuideQuestions, loadLastGuideKeys, saveLastGuideKeys, isHelpGuideKey } from './lib/aiGuideQuestions'
 import {
   HISTORY_LIMIT,
   readChatHistory,
@@ -165,6 +180,7 @@ import {
   renameGroup,
   deleteGroup,
   assignItem,
+  clearP0Checklist,
 } from './lib/p0Checklist'
 
 // ============ 多端知识库平台全局状态（B端 / C端 / 小程序端） ============
@@ -1361,18 +1377,6 @@ function FilePreviewModal({ resource, onClose }) {
   )
 }
 
-function BackLink({ onClick }) {
-  return (
-    <button
-      onClick={onClick}
-      className="mb-4 inline-flex items-center gap-1 text-sm text-gray-500 transition hover:text-blue-600"
-    >
-      <ArrowLeftIcon className="h-4 w-4" />
-      返回总览
-    </button>
-  )
-}
-
 function EntryRow({ entry, onNavigate, onDelete }) {
   const isP0 = entry.isP0 === true
   const meta = FILE_TYPE_META[entry.fileType]
@@ -2522,6 +2526,13 @@ function TopicView({
   // 正在移动的文章（null 表示未打开移动弹窗）
   const [movingArticle, setMovingArticle] = useState(null)
   const [moving, setMoving] = useState(false)
+  // 移动/复制到其他空间/专题
+  const { workspaces: allWorkspaces, currentWorkspace, currentPlatform } = usePlatform()
+  const [moveTargetWsId, setMoveTargetWsId] = useState('')
+  const [moveOptions, setMoveOptions] = useState({ nodes: [], topics: [] })
+  const [moveOptionsLoading, setMoveOptionsLoading] = useState(false)
+  const [moveTargetTopicId, setMoveTargetTopicId] = useState('')
+  const [moveMode, setMoveMode] = useState('move') // move | copy
   const [loadError, setLoadError] = useState(null)
   // 当前节点沿 parent_id 上溯的真实父链（根 → 当前），用于面包屑
   const [nodePath, setNodePath] = useState([])
@@ -2581,6 +2592,40 @@ function TopicView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stageNo, topicNo, refreshSignal])
 
+  // 按目标工作空间加载目录与专题（用于跨空间移动/复制）
+  useEffect(() => {
+    if (!movingArticle || !moveTargetWsId) return
+    let cancelled = false
+    ;(async () => {
+      setMoveOptionsLoading(true)
+      setMoveTargetTopicId('')
+      try {
+        const ws = (allWorkspaces || []).find((w) => w.id === moveTargetWsId)
+        if (!ws) {
+          setMoveOptions({ nodes: [], topics: [] })
+          return
+        }
+        const nodes = await fetchTreeNodes(ws.platform, ws.id)
+        const lists = await Promise.all((nodes || []).map(async (n) => {
+          const rows = await fetchTopicsByStage(n.id, ws.platform)
+          return (rows || []).map((t) => ({ ...t, nodeId: n.id, nodeName: n.name || n.title || '未命名目录' }))
+        }))
+        if (cancelled) return
+        let topics = lists.flat()
+        if (moveMode === 'move' && ws.id === (currentWorkspace?.id || null)) {
+          topics = topics.filter((t) => t.id !== topicNo)
+        }
+        setMoveOptions({ nodes: nodes || [], topics })
+      } catch (_) {
+        if (!cancelled) setMoveOptions({ nodes: [], topics: [] })
+      } finally {
+        if (!cancelled) setMoveOptionsLoading(false)
+      }
+    })()
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [movingArticle?.rawId, moveTargetWsId])
+
   // node 模式（自定义节点）下，info 为 null（data.js 没有这些专题），用 topicMeta 兜底
   if (!info) {
     if (isNodeMode && topicMeta) {
@@ -2590,7 +2635,6 @@ function TopicView({
     } else {
       return (
         <div className="mt-2">
-          <BackLink onClick={onBack} />
           <PageState type="empty" title="专题不存在或已被移除" />
         </div>
       )
@@ -2717,22 +2761,45 @@ function TopicView({
     }
   }
 
-  // 移动到其他专题：只改 kb_articles.topic_id，正文与附件不动
-  const handleMoveArticle = async (targetTopicId) => {
-    if (!movingArticle?.rawId || !targetTopicId || moving) return
-    const target = stageTopics.find((t) => t.id === targetTopicId)
+  // 打开移动/复制弹窗：默认目标为当前空间，并加载可用专题
+  const openMoveDialog = (article) => {
+    setMovingArticle(article)
+    setMoveMode('move')
+    setMoveTargetWsId(currentWorkspace?.id || '')
+    setMoveTargetTopicId('')
+  }
+
+
+  const handleMoveOrCopyArticle = async () => {
+    if (!movingArticle?.rawId || !moveTargetTopicId || moving) return
+    const targetWs = (allWorkspaces || []).find((w) => w.id === moveTargetWsId)
+    const targetTopic = moveOptions.topics.find((t) => t.id === moveTargetTopicId)
     setMoving(true)
     try {
-      await updateKbArticle(movingArticle.rawId, { topicId: targetTopicId })
-      notify?.(`已移动到专题「${target?.title || '目标专题'}」`)
-      // 移动后两侧专题的「篇正文」计数都要重算
-      await syncTopicArticleCount(topicNo)
-      await syncTopicArticleCount(targetTopicId)
+      if (moveMode === 'copy') {
+        await copyKbContent({
+          type: 'article',
+          id: movingArticle.rawId,
+          targetWorkspaceId: moveTargetWsId,
+          targetTopicId: moveTargetTopicId,
+        })
+        notify?.(`已复制到「${targetWs?.name || '目标空间'} / ${targetTopic?.title || '目标专题'}」`)
+      } else {
+        await moveKbArticle({
+          articleId: movingArticle.rawId,
+          targetWorkspaceId: moveTargetWsId,
+          targetTopicId: moveTargetTopicId,
+        })
+        notify?.(`已移动到「${targetWs?.name || '目标空间'} / ${targetTopic?.title || '目标专题'}」`)
+      }
+      // 刷新源/目标空间的目录树与角标缓存
+      if (currentPlatform) useTreeStore.getState().invalidateTreeCache(currentPlatform)
+      if (targetWs?.platform) useTreeStore.getState().invalidateTreeCache(targetWs.platform)
       setMovingArticle(null)
       reload()
       onDataChanged?.()
     } catch (err) {
-      notify?.(`移动失败：${err.message}`)
+      notify?.(`${moveMode === 'copy' ? '复制' : '移动'}失败：${err.message}`)
     } finally {
       setMoving(false)
     }
@@ -2880,11 +2947,10 @@ function TopicView({
                     <button
                       onClick={(e) => {
                         e.stopPropagation()
-                        setMovingArticle(a)
+                        openMoveDialog(a)
                       }}
-                      disabled={stageTopics.filter((t) => t.id !== topicNo).length === 0}
-                      title={stageTopics.filter((t) => t.id !== topicNo).length === 0 ? '同阶段下暂无其他专题可移动' : '移动到其他专题'}
-                      className="rounded-lg border border-gray-200 px-2 py-1 text-[11px] font-medium text-gray-500 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600 disabled:cursor-not-allowed disabled:opacity-50"
+                      title="移动或复制到其他专题/空间"
+                      className="rounded-lg border border-gray-200 px-2 py-1 text-[11px] font-medium text-gray-500 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
                     >
                       移动
                     </button>
@@ -2929,7 +2995,7 @@ function TopicView({
         />
       )}
 
-      {/* 移动到其他专题（仅改文章归属，正文与附件不变） */}
+      {/* 移动 / 复制到其他专题或工作空间（二次确认：显示源空间与目标空间） */}
       {movingArticle && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
@@ -2939,38 +3005,102 @@ function TopicView({
             className="w-full max-w-md rounded-xl bg-white p-5 shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="text-base font-semibold text-gray-900">移动到其他专题</div>
+            <div className="text-base font-semibold text-gray-900">{moveMode === 'copy' ? '复制到我的空间' : '移动文章'}</div>
             <p className="mt-1 text-xs text-gray-400">
-              「{movingArticle.title}」将改为归属于所选专题，正文与附件不变
+              「{movingArticle.title}」{moveMode === 'copy' ? '将在目标专题生成一份副本，正文与附件一并复制' : '将改为归属于所选专题，正文与附件不复制；AI 检索内容不受影响'}
             </p>
-            <div className="scrollbar-thin mt-3 max-h-64 space-y-1.5 overflow-y-auto overscroll-contain">
-              {stageTopics.filter((t) => t.id !== topicNo).length === 0 ? (
-                <div className="rounded-lg border border-dashed border-gray-200 bg-gray-50 px-3 py-4 text-center text-xs text-gray-400">
-                  同阶段下暂无其他专题
-                </div>
-              ) : (
-                stageTopics.filter((t) => t.id !== topicNo).map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => handleMoveArticle(t.id)}
-                    disabled={moving}
-                    className="flex w-full items-center justify-between gap-2 rounded-lg border border-gray-200 px-3 py-2 text-left text-sm text-gray-700 transition hover:border-blue-300 hover:bg-blue-50/60 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <span className="min-w-0 truncate">{t.title || '未命名专题'}</span>
-                    <ArrowRightIcon className="h-3.5 w-3.5 shrink-0 text-gray-300" />
-                  </button>
-                ))
-              )}
+
+            <div className="mt-3 flex gap-2">
+              {[
+                { key: 'move', label: '移动到' },
+                { key: 'copy', label: '复制到我的空间' },
+              ].map((m) => (
+                <button
+                  key={m.key}
+                  type="button"
+                  onClick={() => setMoveMode(m.key)}
+                  className={`flex-1 rounded-lg border px-3 py-2 text-xs font-medium transition ${
+                    moveMode === m.key
+                      ? 'border-blue-300 bg-blue-50 text-blue-600'
+                      : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
             </div>
-            <div className="mt-4 flex justify-end">
+
+            <div className="mt-3">
+              <label className="text-xs font-medium text-gray-600">目标工作空间</label>
+              <select
+                value={moveTargetWsId}
+                onChange={(e) => setMoveTargetWsId(e.target.value)}
+                disabled={moving}
+                className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-700 outline-none focus:border-blue-400"
+              >
+                {(allWorkspaces || []).map((w) => (
+                  <option key={w.id} value={w.id}>{w.name || `${w.platform}知识库`}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="mt-3">
+              <label className="text-xs font-medium text-gray-600">目标专题</label>
+              <div className="scrollbar-thin mt-1 max-h-56 space-y-1.5 overflow-y-auto overscroll-contain">
+                {moveOptionsLoading ? (
+                  <div className="rounded-lg border border-dashed border-gray-200 bg-gray-50 px-3 py-4 text-center text-xs text-gray-400">加载目标专题中…</div>
+                ) : moveOptions.topics.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-gray-200 bg-gray-50 px-3 py-4 text-center text-xs text-gray-400">
+                    目标空间下暂无可选专题
+                  </div>
+                ) : (
+                  moveOptions.topics.map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setMoveTargetTopicId(t.id)}
+                      disabled={moving}
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-sm transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                        moveTargetTopicId === t.id
+                          ? 'border-blue-300 bg-blue-50 text-blue-700'
+                          : 'border-gray-200 text-gray-700 hover:border-blue-300 hover:bg-blue-50/60'
+                      }`}
+                    >
+                      <span className="min-w-0 truncate">
+                        <span className="text-[11px] text-gray-400">{t.nodeName} / </span>
+                        {t.title || '未命名专题'}
+                      </span>
+                      <ArrowRightIcon className="h-3.5 w-3.5 shrink-0 text-gray-300" />
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div className="mt-3 rounded-lg border border-gray-100 bg-gray-50 px-3 py-2 text-xs text-gray-500">
+              <div>源空间：{currentWorkspace?.name || currentPlatform || '当前空间'}</div>
+              <div className="mt-0.5">
+                目标空间：{(allWorkspaces || []).find((w) => w.id === moveTargetWsId)?.name || '未选择'}
+                {moveTargetTopicId && ` / ${moveOptions.topics.find((t) => t.id === moveTargetTopicId)?.title || '目标专题'}`}
+              </div>
+            </div>
+
+            <div className="mt-4 flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setMovingArticle(null)}
                 disabled={moving}
                 className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {moving ? '移动中…' : '取消'}
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleMoveOrCopyArticle}
+                disabled={moving || !moveTargetTopicId || moveOptionsLoading}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {moving ? '处理中…' : moveMode === 'copy' ? '确认复制' : '确认移动'}
               </button>
             </div>
           </div>
@@ -4560,8 +4690,6 @@ function FormsView({ onOverview, onNavigate, extraForms = [], onDeleteForm, init
 
   return (
     <div className="mt-2 pb-4">
-      <BackLink onClick={onOverview} />
-
       {/* 搜索框 */}
       <div className="relative mt-5">
         <SearchIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
@@ -5686,7 +5814,7 @@ function NodeDetailView({ nodeId, onOverview, onNavigate, notify, onResourceUplo
             className="w-full max-w-md rounded-xl bg-white p-5 shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="text-base font-semibold text-gray-900">请先为当前端配置一个业务分类</h3>
+            <h3 className="text-base font-semibold text-gray-900">请为当前知识库配置一个表单分类</h3>
             <p className="mt-1 text-xs text-gray-400">传文件前先归档到一个业务场景，创建后即可继续上传。</p>
 
             <div className="mt-4">
@@ -6366,7 +6494,6 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
   if (!p0Enabled) {
     return (
       <div className="flex flex-1 flex-col">
-        <BackLink onClick={onOverview} />
         <div className="flex flex-1 flex-col items-center justify-center rounded-3xl border border-blue-100 bg-gradient-to-b from-blue-50/60 via-white to-white px-6 py-16 text-center [box-shadow:0_0_24px_rgba(37,99,235,0.06)]">
           <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-50 text-blue-600">
             <ShieldIcon className="h-7 w-7" />
@@ -6399,10 +6526,8 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
 
   return (
     <div className="flex flex-col lg:h-[calc(100vh-66px-3rem)] lg:overflow-hidden">
-      {/* ===== 顶部返回 + 标题区（固定，不随内容滚动） ===== */}
+      {/* ===== 顶部标题区（固定，不随内容滚动） ===== */}
       <div className="shrink-0">
-        <BackLink onClick={onOverview} />
-
         {/* ===== 顶部横幅：浅蓝渐变 ===== */}
         <div className="relative overflow-hidden rounded-3xl border-2 border-[#ffffff] bg-gradient-to-br from-blue-50 via-white to-blue-100/60 px-8 py-6 [box-shadow:0_0_28px_rgba(37,99,235,0.08)]">
           <div className="relative z-10">
@@ -6999,7 +7124,6 @@ function P0ChecklistView({ onOverview, onNavigate, notify, refreshSignal }) {
 function SimpleListView({ title, desc, entries, onOverview, onNavigate, badge }) {
   return (
     <div className="mt-2 pb-4">
-      <BackLink onClick={onOverview} />
       <h2 className="text-xl font-bold text-gray-900">{title}</h2>
       {desc && <p className="mt-1 text-sm text-gray-500">{desc}</p>}
       <div className="mt-5">
@@ -7086,7 +7210,6 @@ function KbEntryView({ entryType, title, desc, onOverview, notify }) {
 
   return (
     <div className="mt-2 pb-4">
-      <BackLink onClick={onOverview} />
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-xl font-bold text-gray-900">{title}</h2>
@@ -7230,7 +7353,6 @@ function RecentView({ onOverview, onNavigate, entries = [], loading = false }) {
   // 不再合并 data.js 的 getAllEntries() 假数据。
   return (
     <div className="mt-2 pb-4">
-      <BackLink onClick={onOverview} />
       <h2 className="text-xl font-bold text-gray-900">最近更新</h2>
       <p className="mt-1 text-sm text-gray-500">
         按上传时间倒序排列的真实文件列表（来自知识库配套资源）。
@@ -7275,8 +7397,7 @@ function titleFor(view, workspace = null, hints = {}) {
   if (view === 'overview') return '总览'
   if (view === 'recent') return '最近更新'
   if (view === 'forms') return '手边表单'
-  if (view === 'admin') return ''
-  if (view === 'admin-users') return ''
+  if (view === 'admin' || view.startsWith('admin-')) return '管理中心'
   if (view === 'profile') return ''
   if (view === 'logout') return ''
   if (view === 'p0') return resolveChecklistName(workspace, hints)
@@ -7969,10 +8090,20 @@ function ProfileView({ user, notify, onBack, onUserUpdated }) {
 }
 
 // ============ 管理中心视图 ============
-function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategoriesChanged, onWorkspaceDeleted, onTemplateApplied }) {
+function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategoriesChanged, onWorkspaceDeleted, onTemplateApplied, initialTab = null }) {
   const { currentPlatform, currentWorkspace, setCurrentPlatform, workspaces: globalWorkspaces } = usePlatform()
   const confirm = useConfirm()
-  const [tab, setTab] = useState('workspace') // workspace / category
+  const myMenus = Array.isArray(user?.menus) ? user.menus : null
+  const canWorkspace = !myMenus || myMenus.includes('workspace_management')
+  const canCategory = !myMenus || myMenus.includes('category_management')
+  const [tab, setTab] = useState(initialTab || (canWorkspace ? 'workspace' : 'category')) // workspace / category
+  useEffect(() => {
+    if (initialTab) setTab(initialTab)
+  }, [initialTab])
+  useEffect(() => {
+    if (tab === 'workspace' && !canWorkspace && canCategory) setTab('category')
+    if (tab === 'category' && !canCategory && canWorkspace) setTab('workspace')
+  }, [tab, canWorkspace, canCategory])
 
   // 工作空间列表：只读全局 globalWorkspaces，不再单独 useState / 单独 fetch。
   // 全局状态由 App 在登录/切端/增删工作空间时统一刷新，保证管理中心列表与侧边栏下拉同源。
@@ -8057,29 +8188,115 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
   const [wsEdit, setWsEdit] = useState(null) // null / { id?, platform, name, ..., checklistName, checklistMode, p0Enabled }
   const [wsSaving, setWsSaving] = useState(false)
 
-  // ---- 套用模板补充目录（只补缺，不覆盖已有内容） ----
+  // ---- 套用模板（同步修改空间名称与检查项配置；已有内容时先提示清空替换） ----
   const [tplTarget, setTplTarget] = useState(null) // 目标工作空间 row
   const [tplBusy, setTplBusy] = useState(false)
+  const [tplReplacePrompt, setTplReplacePrompt] = useState(null) // { templateId, template, target, counts }
+
+  const countTargetContent = async (target) => {
+    const assets = await countWorkspaceAssets(target.platform)
+    let categoryCount = 0
+    try {
+      const cats = await fetchCategories(target.id, target.platform)
+      categoryCount = Array.isArray(cats) ? cats.length : 0
+    } catch {}
+    let p0Count = 0
+    try {
+      const p0 = loadP0Checklist(user?.id, target.platform)
+      p0Count = (p0?.groups?.length || 0) + (p0?.customItems?.length || 0)
+    } catch {}
+    const nodeCount = assets?.nodeCount || 0
+    const articleCount = assets?.articleCount || 0
+    const resourceCount = assets?.resourceCount || 0
+    return {
+      nodeCount,
+      articleCount,
+      resourceCount,
+      categoryCount,
+      p0Count,
+      total: nodeCount + articleCount + resourceCount + categoryCount + p0Count,
+    }
+  }
+
+  // 执行套用：replace=true 时先清空旧内容与本地检查项；随后写入模板并同步工作空间名称/检查项配置
+  const executeTemplateApply = async (templateId, target, replace) => {
+    const template = getKbTemplate(templateId)
+    if (!template || template.isBlank) throw new Error('未找到可用模板')
+    const nextName = template.workspacePreset?.name || `${template.name}知识库`
+    const p0Enabled = isTemplateP0Enabled(templateId)
+    const checklistName = template.checklistName || null
+    const checklistMode = template.checklistMode || 'general'
+    if (replace) {
+      await clearWorkspaceContent(target.id, target.platform)
+      clearP0Checklist(user?.id, target.platform)
+    }
+    const nextWorkspace = {
+      ...target,
+      name: nextName,
+      p0_enabled: p0Enabled,
+      checklist_name: checklistName,
+      checklist_mode: checklistMode,
+    }
+    const { template: appliedTpl, summary } = await applyKbTemplate({
+      templateId,
+      workspace: nextWorkspace,
+      includeP0: p0Enabled,
+      action: 'apply',
+    })
+    await updateWorkspace(target.id, {
+      name: nextName,
+      p0Enabled,
+      checklistName,
+      checklistMode,
+    })
+    notify?.(buildTemplateResultMessage({
+      templateName: appliedTpl?.name,
+      checklistName: appliedTpl?.checklistName,
+      summary,
+    }))
+    const treeStore = useTreeStore.getState()
+    treeStore.invalidateTreeCache(target.platform)
+    treeStore.invalidateTreeCache(`${target.platform}:${target.id}`)
+    await onWorkspacesChanged?.()
+    const isCurrent = currentWorkspace?.id === target.id
+    if (isCurrent) {
+      await treeStore.loadTree(target.platform, target.id).catch(() => [])
+      await loadCategories()
+      await loadDashboard()
+    }
+    onTemplateApplied?.(target.platform)
+    setTplTarget(null)
+  }
 
   const handleApplyTemplate = async (templateId) => {
     if (!tplTarget || tplBusy || !templateId) return
+    const template = getKbTemplate(templateId)
+    if (!template || template.isBlank) {
+      notify?.('未找到可用模板')
+      return
+    }
     setTplBusy(true)
     try {
-      // 补充模板不改变目标空间的 P0 开关：未启用时跳过 P0 模块/检查项写入，已有数据保留
-      const includeP0 = resolveWorkspaceP0Enabled(tplTarget, { userId: user?.id })
-      const { template, summary } = await applyKbTemplate({ templateId, workspace: tplTarget, includeP0 })
-      notify?.(buildTemplateResultMessage({ templateName: template?.name, checklistName: template?.checklistName, summary }))
-      const isCurrent = currentWorkspace?.id === tplTarget.id
-      const treeStore = useTreeStore.getState()
-      treeStore.invalidateTreeCache(tplTarget.platform)
-      treeStore.invalidateTreeCache(`${tplTarget.platform}:${tplTarget.id}`)
-      if (isCurrent) {
-        await treeStore.loadTree(tplTarget.platform, tplTarget.id).catch(() => [])
-        await loadCategories()
-        await loadDashboard()
-        onTemplateApplied?.()
+      const counts = await countTargetContent(tplTarget)
+      if (counts.total > 0) {
+        setTplReplacePrompt({ templateId, template, target: tplTarget, counts })
+        return
       }
-      setTplTarget(null)
+      await executeTemplateApply(templateId, tplTarget, false)
+    } catch (e) {
+      notify?.(`套用模板失败：${e.message}`)
+    } finally {
+      setTplBusy(false)
+    }
+  }
+
+  const confirmReplaceTemplate = async () => {
+    if (!tplReplacePrompt || tplBusy) return
+    const { templateId, target } = tplReplacePrompt
+    setTplBusy(true)
+    try {
+      await executeTemplateApply(templateId, target, true)
+      setTplReplacePrompt(null)
     } catch (e) {
       notify?.(`套用模板失败：${e.message}`)
     } finally {
@@ -8224,23 +8441,6 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
 
   return (
     <section className="mt-2">
-      {/* 页头 */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 className="text-[22px] font-bold text-gray-900">管理中心</h2>
-          <p className="mt-1 text-sm text-gray-500">管理工作空间（端）与手边表单分类配置，配置只对当前账号生效。</p>
-        </div>
-        {/* 用户管理入口：仅管理员可见 */}
-        {user?.role === 'admin' && (
-          <button
-            onClick={() => onNavigate('admin-users')}
-            className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
-          >
-            用户管理
-          </button>
-        )}
-      </div>
-
       {/* 数据概览：账号概况（跨端） + 工作空间概况（按所选端） */}
       <div className="mt-6 rounded-2xl border border-gray-200 bg-white shadow-sm">
         {/* 账号概况：账号级，跨所有端汇总 */}
@@ -8329,9 +8529,9 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
       {/* Tab 切换 */}
       <div className="mt-5 flex gap-1 border-b border-gray-200">
         {[
-          { key: 'workspace', label: '工作空间管理' },
-          { key: 'category', label: '表单分类管理' },
-        ].map((t) => (
+          { key: 'workspace', label: '工作空间管理', allowed: canWorkspace },
+          { key: 'category', label: '表单分类管理', allowed: canCategory },
+        ].filter((t) => t.allowed).map((t) => (
           <button
             key={t.key}
             onClick={() => setTab(t.key)}
@@ -8385,7 +8585,7 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
                       className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-base font-bold"
                       style={{ backgroundColor: `${ws.color || '#2563eb'}14`, color: ws.color || '#2563eb' }}
                     >
-                      {ws.icon || (ws.platform || '知').charAt(0)}
+                      {Array.from(ws.icon || '').slice(0, 1).join('') || (ws.platform || '知').charAt(0)}
                     </div>
                     <div>
                       <div className="flex items-center gap-2">
@@ -8491,7 +8691,7 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
                           className="flex h-8 w-8 items-center justify-center rounded-lg text-base"
                           style={{ backgroundColor: c.color || '#eff6ff' }}
                         >
-                          {c.icon || '📁'}
+                          {Array.from(c.icon || '').slice(0, 1).join('') || '📁'}
                         </span>
                       </td>
                       <td className="px-4 py-3 font-medium">{c.name}</td>
@@ -8571,6 +8771,7 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
                   <input
                     value={wsEdit.icon || ''}
                     onChange={(e) => setWsEdit({ ...wsEdit, icon: e.target.value })}
+                    maxLength={16}
                     className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
                   />
                 </div>
@@ -8688,6 +8889,7 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
                   <input
                     value={catEdit.icon || ''}
                     onChange={(e) => setCatEdit({ ...catEdit, icon: e.target.value })}
+                    maxLength={16}
                     className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm outline-none focus:border-blue-400"
                   />
                 </div>
@@ -8811,7 +9013,7 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
         </div>
       )}
 
-      {/* ===== 套用模板补充目录弹窗 ===== */}
+      {/* ===== 套用模板弹窗 ===== */}
       <TemplatePickerModal
         open={!!tplTarget}
         mode="supplement"
@@ -8820,13 +9022,277 @@ function AdminView({ user, notify, onNavigate, onWorkspacesChanged, onCategories
         onClose={() => !tplBusy && setTplTarget(null)}
         onApply={handleApplyTemplate}
       />
+
+      {/* ===== 套用模板前已有内容的替换确认弹窗 ===== */}
+      {tplReplacePrompt && (
+        <div
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-4"
+          onClick={() => !tplBusy && setTplReplacePrompt(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-red-50 text-red-500">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-5 w-5">
+                  <path d="M12 9v4" />
+                  <circle cx="12" cy="16.5" r="0.7" fill="currentColor" />
+                  <path d="M10.3 4.2L2.8 17a1.8 1.8 0 0 0 1.6 2.7h15.2a1.8 1.8 0 0 0 1.6-2.7L13.7 4.2a1.9 1.9 0 0 0-3.4 0z" />
+                </svg>
+              </span>
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold text-gray-900">
+                  替换为「{tplReplacePrompt.template?.name}」模板？
+                </h3>
+                <p className="mt-2 text-sm leading-6 text-gray-600">
+                  工作空间「{tplReplacePrompt.target?.name}」中已有
+                  {[
+                    tplReplacePrompt.counts.nodeCount > 0 && `${tplReplacePrompt.counts.nodeCount} 个目录`,
+                    tplReplacePrompt.counts.articleCount > 0 && `${tplReplacePrompt.counts.articleCount} 篇文章`,
+                    tplReplacePrompt.counts.resourceCount > 0 && `${tplReplacePrompt.counts.resourceCount} 个资源`,
+                    tplReplacePrompt.counts.categoryCount > 0 && `${tplReplacePrompt.counts.categoryCount} 个分类`,
+                    tplReplacePrompt.counts.p0Count > 0 && `${tplReplacePrompt.counts.p0Count} 个检查项`,
+                  ].filter(Boolean).join('、')}。
+                </p>
+                <p className="mt-2 text-sm leading-6 text-red-600">
+                  继续套用将清空现有目录、文章、资源、分类、专题与检查项数据，并替换为新模板内容，当前数据会丢失且无法恢复。
+                </p>
+                <p className="mt-2 text-xs leading-5 text-gray-500">
+                  工作空间名称也会同步改为「{tplReplacePrompt.template?.workspacePreset?.name || `${tplReplacePrompt.template?.name}知识库`}」，检查项配置将采用新模板默认值。
+                </p>
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setTplReplacePrompt(null)}
+                disabled={tplBusy}
+                className="rounded-lg border border-gray-200 px-3.5 py-2 text-sm text-gray-600 transition hover:bg-gray-50 disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={confirmReplaceTemplate}
+                disabled={tplBusy}
+                className="rounded-lg bg-red-500 px-3.5 py-2 text-sm font-medium text-white transition hover:bg-red-600 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {tplBusy ? '替换中...' : '清空并替换为新模板'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  )
+}
+
+// ============ 无权限占位视图 ============
+function NoPermissionView({ onNavigate }) {
+  return (
+    <section className="mt-2">
+      <div className="rounded-2xl border border-gray-200 bg-white py-10 shadow-sm">
+        <PageState
+          type="empty"
+          title="无权限访问"
+          description="当前账号没有访问该页面的权限，请联系系统管理员开通对应菜单。"
+        />
+        <div className="mt-4 flex justify-center">
+          <button
+            type="button"
+            onClick={() => onNavigate?.('overview')}
+            className="rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
+          >
+            返回总览
+          </button>
+        </div>
+      </div>
+    </section>
+  )
+}
+
+// ============ 菜单权限管理视图（仅系统管理员） ============
+function MenuPermissionsView({ user, notify, onNavigate, onUserUpdated }) {
+  const canManage = Array.isArray(user?.menus)
+    ? user.menus.includes('menu_permissions')
+    : user?.role === 'super_admin'
+  const [config, setConfig] = useState(null)
+  const [draft, setDraft] = useState({})
+  const [loading, setLoading] = useState(true)
+  const [savingRole, setSavingRole] = useState('')
+
+  const load = async () => {
+    setLoading(true)
+    try {
+      const data = await adminGetMenuPermissions()
+      setConfig(data)
+      const next = {}
+      for (const r of data.roles || []) next[r.role] = new Set(r.menus || [])
+      setDraft(next)
+    } catch (e) {
+      notify?.(`加载菜单权限失败：${e.message}`)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!canManage) {
+      setLoading(false)
+      return
+    }
+    load()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canManage])
+
+  const toggle = (role, key) => {
+    const roleCfg = (config?.roles || []).find((r) => r.role === role)
+    if (!roleCfg || roleCfg.fixed) return
+    setDraft((prev) => {
+      const next = new Set(prev[role] || [])
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return { ...prev, [role]: next }
+    })
+  }
+
+  const saveRole = async (role) => {
+    if (savingRole) return
+    setSavingRole(role)
+    try {
+      const menus = [...(draft[role] || [])]
+      await adminUpdateRoleMenus(role, menus)
+      // 保存后重取当前用户信息（含最新 menus），让侧栏与管理中心入口立即刷新
+      try {
+        const session = await getCurrentSession()
+        if (session?.user) onUserUpdated?.(session.user)
+      } catch {}
+      notify?.(`已保存「${ROLE_LABELS[role] || role}」的菜单权限，已立即生效`)
+      await load()
+    } catch (e) {
+      notify?.(`保存失败：${e.message}`)
+    } finally {
+      setSavingRole('')
+    }
+  }
+
+  if (!canManage) return <NoPermissionView onNavigate={onNavigate} />
+
+  return (
+    <section className="mt-2">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-[22px] font-bold text-gray-900">菜单权限管理</h2>
+          <p className="mt-1 text-sm text-gray-500">配置「模板管理员 / 普通用户」可见的左侧菜单；系统管理员固定拥有全部菜单，不可修改。</p>
+        </div>
+      </div>
+
+      {loading || !config ? (
+        <div className="mt-4 rounded-2xl border border-gray-200 bg-white py-10 shadow-sm">
+          <PageState type="loading" />
+        </div>
+      ) : (
+        <div className="mt-4 overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm">
+          <table className="w-full text-left text-sm">
+            <thead className="bg-gray-50 text-xs text-gray-500">
+              <tr>
+                <th className="px-4 py-3 font-medium">菜单</th>
+                {(config.roles || []).map((r) => (
+                  <th key={r.role} className="px-4 py-3 font-medium">
+                    {r.label}
+                    <div className="mt-0.5 text-[11px] font-normal text-gray-400">
+                      {r.fixed ? '固定全部' : '可配置'}
+                    </div>
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-100">
+              {(config.menuKeys || []).map((key) => (
+                <tr key={key}>
+                  <td className="px-4 py-3 text-gray-700">{MENU_LABELS[key] || key}</td>
+                  {(config.roles || []).map((r) => {
+                    const checked = r.fixed ? true : (draft[r.role]?.has(key) || false)
+                    return (
+                      <td key={r.role} className="px-4 py-3">
+                        <label className={`inline-flex items-center gap-2 ${r.fixed ? 'cursor-not-allowed text-gray-400' : 'cursor-pointer text-gray-600'}`}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={r.fixed}
+                            onChange={() => toggle(r.role, key)}
+                            className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 disabled:opacity-60"
+                          />
+                          <span className="text-xs">{checked ? '可见' : '隐藏'}</span>
+                        </label>
+                      </td>
+                    )
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-gray-100 px-4 py-3">
+            {(config.roles || []).filter((r) => !r.fixed).map((r) => (
+              <button
+                key={r.role}
+                type="button"
+                onClick={() => saveRole(r.role)}
+                disabled={!!savingRole}
+                className="rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {savingRole === r.role ? '保存中…' : `保存「${r.label}」`}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </section>
+  )
+}
+
+// ============ 系统设置视图（最小占位） ============
+function SystemSettingsView({ user, onNavigate }) {
+  const role = user?.role || 'user'
+  return (
+    <section className="mt-2">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-[22px] font-bold text-gray-900">系统设置</h2>
+          <p className="mt-1 text-sm text-gray-500">系统级参数入口，当前版本仅展示基础信息。</p>
+        </div>
+      </div>
+      <div className="mt-4 rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div>
+            <div className="text-xs text-gray-400">当前账号</div>
+            <div className="mt-1 text-sm font-medium text-gray-900">{user?.email || '—'}</div>
+          </div>
+          <div>
+            <div className="text-xs text-gray-400">当前角色</div>
+            <div className="mt-1 text-sm font-medium text-gray-900">{ROLE_LABELS[role] || user?.role_label || '普通用户'}</div>
+          </div>
+          <div>
+            <div className="text-xs text-gray-400">可见菜单数</div>
+            <div className="mt-1 text-sm font-medium text-gray-900">{(user?.menus || []).length} / {MENU_ITEMS.length}</div>
+          </div>
+          <div>
+            <div className="text-xs text-gray-400">系统版本</div>
+            <div className="mt-1 text-sm font-medium text-gray-900">PO Knowledge Base</div>
+          </div>
+        </div>
+        <p className="mt-4 text-xs text-gray-400">如需调整角色可见菜单，请前往「菜单权限管理」。</p>
+      </div>
     </section>
   )
 }
 
 // ============ 用户管理视图（仅 role=admin 可见） ============
 function AdminUsersView({ user, notify, onNavigate }) {
-  const canManage = user?.role === 'admin'
+  const canManage = Array.isArray(user?.menus)
+    ? user.menus.includes('user_management')
+    : user?.role === 'super_admin' || user?.role === 'admin'
   const [users, setUsers] = useState([])
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
@@ -8837,6 +9303,14 @@ function AdminUsersView({ user, notify, onNavigate }) {
   const [pwdValue, setPwdValue] = useState('')
   const [pwdConfirm, setPwdConfirm] = useState('')
   const [pwdErr, setPwdErr] = useState('')
+  // 待删除用户（二次确认弹窗）
+  const [deleteTarget, setDeleteTarget] = useState(null)
+  const [deleteErr, setDeleteErr] = useState('')
+  // 编辑用户资料（邮箱 / 显示名 / 角色）
+  const [editTarget, setEditTarget] = useState(null)
+  const [editForm, setEditForm] = useState({ email: '', name: '', role: 'user' })
+  const [editErr, setEditErr] = useState('')
+  const canEditRole = user?.role === 'super_admin'
 
   const load = async () => {
     setLoading(true)
@@ -8932,6 +9406,67 @@ function AdminUsersView({ user, notify, onNavigate }) {
     }
   }
 
+  const openEditDialog = (target) => {
+    setEditTarget(target)
+    setEditForm({ email: target.email || '', name: target.name || '', role: target.role || 'user' })
+    setEditErr('')
+  }
+
+  const closeEditDialog = () => {
+    if (submitting) return
+    setEditTarget(null)
+    setEditErr('')
+  }
+
+  const handleEditUser = async () => {
+    if (submitting || !editTarget) return
+    const email = editForm.email.trim()
+    if (!email) return setEditErr('请输入邮箱')
+    setEditErr('')
+    setSubmitting(true)
+    try {
+      await adminUpdateUser(editTarget.id, {
+        email,
+        name: editForm.name.trim(),
+        role: editForm.role,
+      })
+      notify?.(`已更新账号 ${email}`)
+      setEditTarget(null)
+      await load()
+    } catch (e) {
+      setEditErr(`保存失败：${e.message}`)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const openDeleteDialog = (target) => {
+    setDeleteTarget(target)
+    setDeleteErr('')
+  }
+
+  const closeDeleteDialog = () => {
+    if (submitting) return
+    setDeleteTarget(null)
+    setDeleteErr('')
+  }
+
+  const handleDeleteUser = async () => {
+    if (submitting || !deleteTarget) return
+    setSubmitting(true)
+    setDeleteErr('')
+    try {
+      await adminDeleteUser(deleteTarget.id)
+      notify?.(`已删除账号 ${deleteTarget.email}`)
+      setDeleteTarget(null)
+      await load()
+    } catch (e) {
+      setDeleteErr(`删除失败：${e.message}`)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   const fmtTime = (v) => {
     if (!v) return '—'
     const d = new Date(v)
@@ -8956,12 +9491,6 @@ function AdminUsersView({ user, notify, onNavigate }) {
           <p className="mt-1 text-sm text-gray-500">账号由管理员统一预置，公开注册已关闭。</p>
         </div>
         <div className="flex items-center gap-2">
-          <button
-            onClick={() => onNavigate?.('admin')}
-            className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
-          >
-            返回管理中心
-          </button>
           <button
             onClick={() => setShowForm((v) => !v)}
             className="rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white transition hover:bg-blue-700"
@@ -9010,7 +9539,8 @@ function AdminUsersView({ user, notify, onNavigate }) {
                 className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
               >
                 <option value="user">普通用户</option>
-                <option value="admin">管理员</option>
+                <option value="template_admin">模板管理员</option>
+                <option value="super_admin">系统管理员</option>
               </select>
             </div>
           </div>
@@ -9058,8 +9588,14 @@ function AdminUsersView({ user, notify, onNavigate }) {
                   </td>
                   <td className="px-4 py-3 text-gray-600">{u.name || '—'}</td>
                   <td className="px-4 py-3">
-                    <span className={`rounded-full px-2 py-0.5 text-[11px] ${u.role === 'admin' ? 'bg-blue-50 text-blue-600' : 'bg-gray-100 text-gray-500'}`}>
-                      {u.role === 'admin' ? '管理员' : '普通用户'}
+                    <span className={`rounded-full px-2 py-0.5 text-[11px] ${
+                      u.role === 'super_admin'
+                        ? 'bg-blue-50 text-blue-600'
+                        : u.role === 'template_admin'
+                          ? 'bg-indigo-50 text-indigo-600'
+                          : 'bg-gray-100 text-gray-500'
+                    }`}>
+                      {u.role_label || ROLE_LABELS[u.role] || '普通用户'}
                     </span>
                   </td>
                   <td className="px-4 py-3">
@@ -9070,6 +9606,17 @@ function AdminUsersView({ user, notify, onNavigate }) {
                   <td className="px-4 py-3 text-gray-500">{fmtTime(u.created_at)}</td>
                   <td className="px-4 py-3">
                     <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          openEditDialog(u)
+                        }}
+                        className="rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600"
+                      >
+                        编辑
+                      </button>
                       <button
                         type="button"
                         onClick={(e) => {
@@ -9087,6 +9634,19 @@ function AdminUsersView({ user, notify, onNavigate }) {
                         className="rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-600 disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         {u.is_active ? '停用' : '启用'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          openDeleteDialog(u)
+                        }}
+                        disabled={submitting || u.id === user?.id}
+                        title={u.id === user?.id ? '不能删除当前登录账号' : ''}
+                        className="rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-600 transition hover:border-red-200 hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        删除
                       </button>
                     </div>
                   </td>
@@ -9152,15 +9712,195 @@ function AdminUsersView({ user, notify, onNavigate }) {
           </div>
         </div>
       )}
+
+      {/* ===== 编辑用户资料弹窗 ===== */}
+      {editTarget && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/30"
+          onClick={closeEditDialog}
+        >
+          <div className="w-[420px] rounded-xl bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-base font-semibold text-gray-900">编辑用户</h3>
+            <p className="mt-1 text-sm text-gray-500">修改「{editTarget.email}」的账号资料。</p>
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="text-sm font-medium text-gray-700">邮箱</label>
+                <input
+                  value={editForm.email}
+                  onChange={(e) => setEditForm((f) => ({ ...f, email: e.target.value }))}
+                  placeholder="name@example.com"
+                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                />
+              </div>
+              <div>
+                <label className="text-sm font-medium text-gray-700">显示名</label>
+                <input
+                  value={editForm.name}
+                  onChange={(e) => setEditForm((f) => ({ ...f, name: e.target.value }))}
+                  placeholder="怎么称呼 TA"
+                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition placeholder:text-gray-300 hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                />
+              </div>
+              <div>
+                <label className="text-sm font-medium text-gray-700">角色</label>
+                <select
+                  value={editForm.role}
+                  onChange={(e) => setEditForm((f) => ({ ...f, role: e.target.value }))}
+                  disabled={!canEditRole || editTarget.id === user?.id}
+                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm outline-none transition hover:border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 disabled:cursor-not-allowed disabled:bg-gray-50 disabled:text-gray-400"
+                >
+                  <option value="user">普通用户</option>
+                  <option value="template_admin">模板管理员</option>
+                  <option value="super_admin">系统管理员</option>
+                </select>
+                {(!canEditRole || editTarget.id === user?.id) && (
+                  <p className="mt-1 text-xs text-gray-400">
+                    {editTarget.id === user?.id ? '不能修改当前登录账号的角色' : '仅系统管理员可修改角色'}
+                  </p>
+                )}
+              </div>
+            </div>
+            {editErr && <p className="mt-3 text-xs text-red-500">{editErr}</p>}
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={closeEditDialog}
+                disabled={submitting}
+                className="rounded-lg border border-gray-200 px-3.5 py-2 text-sm text-gray-600 transition hover:bg-gray-50 disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleEditUser}
+                disabled={submitting}
+                className="rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {submitting ? '保存中…' : '保存'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===== 删除用户二次确认弹窗 ===== */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/30"
+          onClick={closeDeleteDialog}
+        >
+          <div className="w-[420px] rounded-xl bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-base font-semibold text-gray-900">确定删除账号「{deleteTarget.email}」？</h3>
+            <p className="mt-2 text-sm leading-6 text-gray-600">
+              删除后该账号无法登录，其会话与偏好设置会一并清除，操作不可恢复。
+            </p>
+            <p className="mt-2 text-sm leading-6 text-gray-600">
+              若该账号名下已有工作空间或知识数据，将拒绝删除，请改用「停用」。
+            </p>
+            {deleteErr && <p className="mt-3 text-xs text-red-500">{deleteErr}</p>}
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={closeDeleteDialog}
+                disabled={submitting}
+                className="rounded-lg border border-gray-200 px-3.5 py-2 text-sm text-gray-600 transition hover:bg-gray-50 disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleDeleteUser}
+                disabled={submitting}
+                className="rounded-lg bg-red-500 px-3.5 py-2 text-sm font-medium text-white transition hover:bg-red-600 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {submitting ? '删除中…' : '确认删除'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   )
 }
 
 // ============ 顶部栏右侧操作区（管理中心 + 个人中心） ============
+// ============ 管理中心菜单（右上角设置入口 + 内容区左侧设置 Tab 共用） ============
+// 表单分类管理不单独作为左侧设置 Tab，归在工作空间管理页面内的二级 Tab 中
+const ADMIN_CENTER_ITEMS = [
+  { key: 'templates', label: '模板管理', view: 'admin-templates' },
+  { key: 'user_management', label: '用户管理', view: 'admin-users' },
+  { key: 'workspace_management', label: '工作空间管理', view: 'admin-workspaces' },
+  { key: 'menu_permissions', label: '菜单权限管理', view: 'admin-menu-permissions' },
+  { key: 'system_settings', label: '系统设置', view: 'admin-system' },
+]
+
+function getAdminCenterItems(user) {
+  const enabled = Array.isArray(user?.menus) ? user.menus : null
+  if (!enabled) return ADMIN_CENTER_ITEMS
+  return ADMIN_CENTER_ITEMS.filter((item) => (
+    item.key === 'workspace_management'
+      ? enabled.includes('workspace_management') || enabled.includes('category_management')
+      : enabled.includes(item.key)
+  ))
+}
+
+// 管理中心布局：顶部统一为管理中心横幅头部，下方左侧设置 Tab 列表 + 右侧管理页面内容；仅有一个管理菜单时隐藏左侧目录，内容占满整行
+function AdminCenterShell({ items, activeKey, onNavigate, children }) {
+  const body = items.length <= 1 ? (
+    <>{children}</>
+  ) : (
+    <div className="flex min-h-full items-start gap-5">
+      <aside className="sticky top-0 w-[240px] shrink-0 rounded-2xl bg-white p-2">
+        <nav className="flex flex-col gap-1.5">
+          {items.map((item) => {
+            const active = item.key === activeKey
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => { if (!active) onNavigate(item.view) }}
+                className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-3 text-left text-sm font-semibold transition ${
+                  active ? 'bg-blue-50 text-blue-600' : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
+                }`}
+              >
+                <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                <ChevronRightIcon className={`h-4 w-4 shrink-0 ${active ? 'text-blue-500' : 'text-gray-300'}`} />
+              </button>
+            )
+          })}
+        </nav>
+      </aside>
+      <div className="min-w-0 flex-1">{children}</div>
+    </div>
+  )
+  return (
+    <div className="flex min-h-full flex-col gap-5">
+      {/* 管理中心统一头部：与 P0 必查页面头部一致的浅蓝渐变横幅 */}
+      <div className="relative overflow-hidden rounded-3xl border-2 border-[#ffffff] bg-gradient-to-br from-blue-50 via-white to-blue-100/60 px-8 py-6 [box-shadow:0_0_28px_rgba(37,99,235,0.08)]">
+        <div className="relative z-10">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-600 px-3 py-1 text-xs font-medium text-white shadow-sm">
+            后台管理
+          </span>
+          <h2 className="mt-3 text-3xl font-bold tracking-tight text-gray-900">管理中心</h2>
+          <p className="mt-1.5 text-sm text-gray-500">管理工作空间、账号权限与系统模板配置。</p>
+        </div>
+        <div className="pointer-events-none absolute right-4 top-1/2 hidden -translate-y-1/2 md:block">
+          <img src="/assets/images/HeroArt.png" alt="" className="h-[123px] w-auto opacity-90" />
+        </div>
+      </div>
+      {body}
+    </div>
+  )
+}
+
 function TopbarActions({ onNavigate, user }) {
   const [userMenuOpen, setUserMenuOpen] = useState(false)
   const menuRef = useRef(null)
   const displayName = user?.user_metadata?.name || user?.email?.split('@')[0] || '我'
+  const enabledMenus = Array.isArray(user?.menus) ? user.menus : null
+  const hasMenu = (key) => !enabledMenus || enabledMenus.includes(key)
+  // 右上角设置入口：点击后进入内容区的管理中心设置布局（左侧 Tab + 右侧内容）
+  const adminItems = getAdminCenterItems(user)
 
   // 点击外部关闭下拉
   useEffect(() => {
@@ -9175,6 +9915,7 @@ function TopbarActions({ onNavigate, user }) {
   return (
     <div className="flex shrink-0 items-center gap-1.5">
       {/* 帮助中心（全站统一帮助入口） */}
+      {hasMenu('help') && (
       <button
         onClick={() => onNavigate('help')}
         title="帮助中心"
@@ -9186,10 +9927,12 @@ function TopbarActions({ onNavigate, user }) {
           <path strokeLinecap="round" d="M12 16.9h.01" />
         </svg>
       </button>
+      )}
 
-      {/* 管理中心 */}
+      {/* 管理中心：右上角设置入口，点击进入内容区设置布局（左侧 Tab + 右侧内容） */}
+      {adminItems.length > 0 && (
       <button
-        onClick={() => onNavigate('admin')}
+        onClick={() => onNavigate(adminItems[0].view)}
         title="管理中心"
         className="flex h-9 w-9 items-center justify-center rounded-lg text-gray-500 transition hover:bg-gray-100 hover:text-gray-700"
       >
@@ -9198,6 +9941,7 @@ function TopbarActions({ onNavigate, user }) {
           <path strokeLinecap="round" strokeLinejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
         </svg>
       </button>
+      )}
 
       {/* 个人中心 */}
       <div ref={menuRef} className="relative">
@@ -9327,7 +10071,25 @@ function AIChatTabs({ activeTab, onChange }) {
   )
 }
 
-// 知识问答初始态：欢迎语 + 三个建议问题
+// 引导问题图标：按 iconKey 复用现有图标组件（样式与原快捷问题保持一致）
+function GuideQuestionIcon({ iconKey }) {
+  const cls = 'h-[18px] w-[18px] shrink-0 text-blue-500'
+  if (iconKey === 'folder') return <FolderIcon className={cls} />
+  if (iconKey === 'file') return <FileIcon className={cls} />
+  if (iconKey === 'book') return <BookIcon className={cls} />
+  if (iconKey === 'upload') return <UploadIcon className={cls} />
+  if (iconKey === 'layers') return <LayersIcon className={cls} />
+  if (iconKey === 'clock') return <ClockIcon className={cls} />
+  if (iconKey === 'shield') return <ShieldIcon className={cls} />
+  return (
+    <svg className={cls} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="12" r="10" />
+      <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" />
+    </svg>
+  )
+}
+
+// 知识问答初始态：欢迎语 + 动态引导问题
 function QaWelcomePanel({ questions, onAsk, disabled }) {
   return (
     <div className="flex flex-col gap-4">
@@ -9345,11 +10107,11 @@ function QaWelcomePanel({ questions, onAsk, disabled }) {
       {questions.map((q) => (
         <button
           key={q.key}
-          onClick={(e) => onAsk(q.key, q.text, e)}
+          onClick={(e) => onAsk(q, e)}
           disabled={disabled}
           className="group flex w-full items-center gap-3 rounded-xl border border-gray-100 bg-white px-3.5 py-3 text-left shadow-sm transition hover:border-blue-200 hover:shadow disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {q.icon}
+          <GuideQuestionIcon iconKey={q.iconKey} />
           <span className="min-w-0 flex-1 truncate text-sm font-medium text-gray-700">{q.text}</span>
           <ArrowRightIcon className="h-4 w-4 shrink-0 text-gray-300 transition group-hover:text-blue-500" />
         </button>
@@ -11342,7 +12104,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, on
       return
     }
 
-    setQaMessages((prev) => [...prev, { role: 'user', content: item.text }])
+    setQaMessages((prev) => [...prev, { role: 'user', content: item.text, helpGuide: isHelpGuideKey(item.key) }])
     recordHistory(item.text, item.key, 'qa')
     let builder = () => buildRetrievalAnswer(item.text, null, 'qa')
     if (item.key === 'tree') builder = buildDirectoryAnswer
@@ -11513,6 +12275,29 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, on
     if (key === 'tree') builder = buildDirectoryAnswer
     else if (key === 'forms') builder = buildFormsAnswer
     else builder = buildNextStepAnswer
+    runThinkingFlow(builder)
+  }
+
+  // 动态引导问题点击：直接用对应 query 走现有 RAG 检索链路（与手输提问同路径，不新增本地问答 builder）
+  const handleGuideQuestion = (q, e) => {
+    e?.stopPropagation()
+    const key = q?.key || 'guide'
+    const text = String(q?.text || '').trim()
+    const query = String(q?.query || text).trim()
+    console.log('[AI引导·点击]', { key, text, query, isAnalyzing })
+    if (!query || isAnalyzing) {
+      if (isAnalyzing) console.warn('[AI引导·点击] 正在思考中，忽略本次点击')
+      return
+    }
+    // helpGuide 标记：操作指引类问题未命中时展示「查看帮助中心」提示（不本地硬编码业务答案）
+    setMessages((prev) => [...prev, { role: 'user', content: text, helpGuide: isHelpGuideKey(key) }])
+    recordHistory(text, key)
+    // 兜底固定的 3 条沿用既有快捷回答；其余引导问题统一走现有 RAG 检索链路
+    let builder
+    if (key === 'tree') builder = buildDirectoryAnswer
+    else if (key === 'forms') builder = buildFormsAnswer
+    else if (key === 'next') builder = buildNextStepAnswer
+    else builder = () => buildRetrievalAnswer(query, null)
     runThinkingFlow(builder)
   }
 
@@ -13393,39 +14178,64 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, on
     }
   }, [setRobotState])
 
-  const quickQuestions = [
-    {
-      key: 'next',
-      text: '下一步怎么做？',
-      icon: (
-        <svg className="h-[18px] w-[18px] shrink-0 text-blue-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-          <circle cx="12" cy="12" r="10" />
-          <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" />
-        </svg>
-      ),
-    },
-    {
-      key: 'tree',
-      text: '查看知识库目录',
-      icon: (
-        <svg className="h-[18px] w-[18px] shrink-0 text-blue-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-        </svg>
-      ),
-    },
-    {
-      key: 'forms',
-      text: '手边表单有哪些？',
-      icon: (
-        <svg className="h-[18px] w-[18px] shrink-0 text-blue-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-          <polyline points="14 2 14 8 20 8" />
-          <line x1="16" y1="13" x2="8" y2="13" />
-          <line x1="16" y1="17" x2="8" y2="17" />
-        </svg>
-      ),
-    },
-  ]
+  // 引导问题：每次打开面板按当前工作区状态重新生成 2-4 条（候选池与抽取规则见 lib/aiGuideQuestions.js）
+  const [guideQuestions, setGuideQuestions] = useState(() => generateGuideQuestions({ failed: true }))
+  useEffect(() => {
+    if (!open || !workspacesLoaded) return
+    let cancelled = false
+    const build = async () => {
+      const lastKeys = loadLastGuideKeys(userId, currentPlatform)
+      const apply = (ctx) => {
+        const next = generateGuideQuestions(ctx, lastKeys)
+        if (cancelled) return
+        setGuideQuestions(next)
+        saveLastGuideKeys(userId, currentPlatform, next.map((q) => q.key))
+      }
+      try {
+        if (!workspaces.length || !currentWorkspace) {
+          apply({ workspaceCount: 0 })
+          return
+        }
+        const [nodes, stats, resources, p0Items] = await Promise.all([
+          fetchTreeNodes(currentPlatform),
+          fetchOverviewStats(),
+          fetchAllStageResources(),
+          fetchP0Items(),
+        ])
+        const checklistData = loadP0Checklist(userId, currentPlatform)
+        const customCount = (checklistData.customItems?.length || 0) + (checklistData.groups?.length || 0)
+        const hints = { userId, autoCount: p0Items?.length || 0, customCount }
+        const checklistEnabled = resolveWorkspaceP0Enabled(currentWorkspace, hints)
+        const checklistName = resolveChecklistName(currentWorkspace, hints)
+        // 待完成数与检查项页面同口径：已归入模块的自动项 + 自定义项，减去已勾选
+        const assignedAutoKeys = (p0Items || [])
+          .filter((a) => {
+            const keys = [a.key || `auto:${a.id}`, ...(a.aliasKeys || [])]
+            return keys.some((k) => checklistData.assignments?.[k])
+          })
+          .map((a) => a.key || `auto:${a.id}`)
+        const customKeys = (checklistData.customItems || []).map((c) => `custom:${c.id}`)
+        const itemKeys = [...assignedAutoKeys, ...customKeys]
+        const checkedCount = itemKeys.filter((k) => checklistData.checked?.[k]).length
+        apply({
+          workspaceCount: workspaces.length,
+          nodeCount: nodes?.length || 0,
+          articleCount: stats?.articleCount || 0,
+          resourceCount: Math.max(stats?.resourceCount || 0, resources?.length || 0),
+          checklistEnabled,
+          checklistName,
+          checklistPending: itemKeys.length - checkedCount,
+        })
+      } catch (e) {
+        console.warn('[AI引导问题] 生成失败，回退固定问题:', e?.message || e)
+        if (!cancelled) setGuideQuestions(generateGuideQuestions({ failed: true }))
+      }
+    }
+    build()
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, workspacesLoaded, currentPlatform, currentWorkspace?.id])
+
 
   // 附件图标：按真实文件后缀取图标与配色（与附件列表保持一致）
   const resourceIconMeta = (r) => {
@@ -13903,7 +14713,7 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, on
                   hint={imageUploadHint}
                 />
               ) : (
-                <QaWelcomePanel questions={quickQuestions} onAsk={handleQuickQuestion} disabled={isAnalyzing} />
+                <QaWelcomePanel questions={guideQuestions} onAsk={handleGuideQuestion} disabled={isAnalyzing} />
               )
             ) : (
               <div className="space-y-3">
@@ -14425,6 +15235,14 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, on
                                 >
                                   查看全部目录
                                 </button>
+                                {prev?.helpGuide && (
+                                  <button
+                                    onClick={() => onNavigate?.('help')}
+                                    className="rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 text-xs font-medium text-blue-600 shadow-sm transition hover:bg-blue-50"
+                                  >
+                                    查看帮助中心
+                                  </button>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -14512,6 +15330,18 @@ function AIChatWidget({ onNavigate, activeView, userId, notify, onImageSaved, on
                             >
                               {expandedAnswers[`${activeTab}:${i}`] ? '收起' : `展开全文（${paragraphs.length - 6} 段）`}
                             </button>
+                          )}
+                          {isRagNoAnswer && prev?.helpGuide && activeTab === 'qa' && (
+                            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                              <span className="text-xs text-gray-400">操作指引可到帮助中心查看</span>
+                              <button
+                                type="button"
+                                onClick={() => onNavigate?.('help')}
+                                className="rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-xs font-medium text-blue-600 shadow-sm transition hover:bg-blue-50"
+                              >
+                                查看帮助中心
+                              </button>
+                            </div>
                           )}
                         </div>
                         {(() => {
@@ -15019,6 +15849,12 @@ export default function App() {
   pathnameRef.current = location.pathname
   const confirm = useConfirm()
   const [view, setView] = useState('overview')
+  // 帮助中心 / 管理中心：全局侧栏默认收起（宽度归零），点击顶栏按钮才展开；切换视图自动收起
+  const collapseSideNav = view === 'help' || String(view || '').startsWith('help:') || view === 'admin' || String(view || '').startsWith('admin-')
+  const [sideNavOpen, setSideNavOpen] = useState(false)
+  useEffect(() => {
+    setSideNavOpen(false)
+  }, [view])
   const [templateCenterBusy, setTemplateCenterBusy] = useState(false)
   const [search, setSearch] = useState('')
   // 多端知识库平台（B端 / C端 / 小程序端），默认 B端；优先读取 localStorage 持久化的上次选择
@@ -15065,7 +15901,11 @@ export default function App() {
 
   // 切换工作空间：同时更新全局状态 + localStorage + 服务端偏好（active_workspace_id）
   const setCurrentPlatform = (platform, workspaceId) => {
-    if (!platform || platform === currentPlatform) return
+    if (!platform) return
+    // 记录当前工作空间 id，供新增内容时写入 workspace_id
+    const wsId = workspaceId || workspaces.find((w) => w.platform === platform)?.id
+    if (wsId) setCurrentWorkspaceId(wsId)
+    if (platform === currentPlatform) return
     _setCurrentPlatform(platform)
     try {
       localStorage.setItem(PLATFORM_STORAGE_KEY, platform)
@@ -15073,7 +15913,6 @@ export default function App() {
       // localStorage 不可用（如隐私模式）时静默降级，不影响切换本身
     }
     // 记录「上次启用的工作空间」，退出后再次登录自动恢复
-    const wsId = workspaceId || workspaces.find((w) => w.platform === platform)?.id
     if (wsId) saveActiveWorkspace(wsId)
   }
   const [uploadedForms, setUploadedForms] = useState([])
@@ -15122,6 +15961,11 @@ export default function App() {
     if (path === '/' || path === '/overview') return 'overview'
     if (path === '/admin') return 'admin'
     if (path === '/admin/users') return 'admin-users'
+    if (path === '/admin/templates') return 'admin-templates'
+    if (path === '/admin/workspaces') return 'admin-workspaces'
+    if (path === '/admin/categories') return 'admin-categories'
+    if (path === '/admin/menu-permissions') return 'admin-menu-permissions'
+    if (path === '/admin/system') return 'admin-system'
     if (path === '/profile') return 'profile'
     if (path === '/forms') return 'forms'
     if (path === '/p0') return 'p0'
@@ -15174,6 +16018,11 @@ export default function App() {
     if (v === 'overview') return '/'
     if (v === 'admin') return '/admin'
     if (v === 'admin-users') return '/admin/users'
+    if (v === 'admin-templates') return '/admin/templates'
+    if (v === 'admin-workspaces') return '/admin/workspaces'
+    if (v === 'admin-categories') return '/admin/categories'
+    if (v === 'admin-menu-permissions') return '/admin/menu-permissions'
+    if (v === 'admin-system') return '/admin/system'
     if (v === 'profile') return '/profile'
     if (v === 'forms') return '/forms'
     if (v === 'p0') return '/p0'
@@ -15296,6 +16145,7 @@ export default function App() {
     const cacheAge = Date.now() - (platformCacheTSRef.current.get(platform) || 0)
     if (cached && cacheAge < PLATFORM_CACHE_TTL) {
       if (token !== switchLockRef.current) return
+      setCurrentWorkspaceId(workspaces.find((w) => w.platform === platform)?.id || null)
       setUploadedForms(cached.uploadedForms)
       setOverviewStats(cached.overviewStats)
       setDynamicCategories(cached.dynamicCategories)
@@ -15347,6 +16197,7 @@ export default function App() {
       // 当前端实际工作空间 id：从最新 wsRowsCache 按 platform 精确匹配。
       // 不能直接用闭包里的 currentWorkspace——异步切端时它仍是旧端对象，会导致取回旧端分类。
       const wsId = (wsRowsCache || []).find((w) => w.platform === platform)?.id
+      setCurrentWorkspaceId(wsId || null)
 
       // ===== 调试日志：打印加载时的全局状态 =====
       console.log('[reloadAllForPlatform]', {
@@ -15611,6 +16462,27 @@ export default function App() {
     }
   }
 
+  // 拉取启用的知识库模板（弹窗 / 模板中心数据源）；接口失败时保留内置模板兜底
+  const refreshKbTemplates = async () => {
+    try {
+      const list = await fetchKbTemplates()
+      setRuntimeTemplates(list)
+    } catch (err) {
+      if (isAbortedRequestError(err)) return
+      console.warn('[refreshKbTemplates] 使用内置模板兜底:', err?.message)
+    }
+  }
+
+  // 登录 / 切换账号后加载模板；退出登录时清空运行时模板
+  useEffect(() => {
+    if (!user) {
+      clearRuntimeTemplates()
+      return
+    }
+    refreshKbTemplates()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user])
+
   // 拉取工作空间列表（动态端切换器）
   const refreshWorkspaces = async () => {
     try {
@@ -15723,10 +16595,16 @@ export default function App() {
   }
 
   // 管理中心「套用模板补充目录」成功后：刷新当前空间目录树缓存 / 总览统计 / 侧边栏角标
-  const handleTemplateApplied = () => {
+  const handleTemplateApplied = (platform) => {
+    const targetPlatform = platform || currentPlatform
     const treeStore = useTreeStore.getState()
-    treeStore.invalidateTreeCache(currentPlatform)
+    treeStore.invalidateTreeCache(targetPlatform)
     if (currentWorkspace?.id) treeStore.invalidateTreeCache(`${currentPlatform}:${currentWorkspace.id}`)
+    const targetWs = workspaces.find((w) => w.platform === targetPlatform)
+      || (currentWorkspace?.platform === targetPlatform ? currentWorkspace : null)
+    if (targetWs?.id) treeStore.invalidateTreeCache(`${targetPlatform}:${targetWs.id}`)
+    platformCacheRef.current.delete(targetPlatform)
+    platformCacheTSRef.current.delete(targetPlatform)
     refreshOverviewStatsSilent()
     setSidebarRefreshSignal((n) => n + 1)
     setContentRefreshSignal((n) => n + 1)
@@ -15948,7 +16826,7 @@ export default function App() {
     // 工作空间列表尚未完成首次真实拉取时（冷启动/深链首帧）不做判断，
     // 否则会把「加载中的空数组」误当成「确实没有工作空间」，把深链页面弹回总览
     if (!authReady || isInitialLoading || !workspacesLoaded) return
-    if (workspaces.length === 0 && view !== 'overview' && view !== 'admin' && view !== 'admin-users' && view !== 'help' && view !== 'kb-templates' && !view.startsWith('help:')) {
+    if (workspaces.length === 0 && view !== 'overview' && !view.startsWith('admin') && view !== 'help' && view !== 'kb-templates' && !view.startsWith('help:')) {
       navigate('overview')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -15967,9 +16845,66 @@ export default function App() {
     mainRef.current?.scrollTo({ top: 0 })
   }, [view, searching])
 
+  // 视图 → 菜单权限 key（前端路由守卫；接口层仍有二次校验）
+  const viewMenuKey = (v) => {
+    if (v === 'overview') return 'dashboard'
+    if (v === 'forms') return 'handform'
+    if (v === 'p0') return 'checklist'
+    if (v === 'recent') return 'recent'
+    if (v === 'admin-templates') return 'templates'
+    if (v === 'admin-users') return 'user_management'
+    if (v === 'admin-workspaces') return 'workspace_management'
+    if (v === 'admin-categories') return 'category_management'
+    if (v === 'admin-menu-permissions') return 'menu_permissions'
+    if (v === 'admin-system') return 'system_settings'
+    if (v === 'help' || v.startsWith('help:')) return 'help'
+    if (
+      ['knowledge', 'kb-templates', 'pending', 'meta', 'archive'].includes(v)
+      || v.startsWith('node:')
+      || v.startsWith('stage:')
+      || v.startsWith('topic:')
+      || v.startsWith('article:')
+    ) return 'knowledge'
+    return null
+  }
+  const hasMenu = (key) => {
+    if (!key) return true
+    if (!Array.isArray(user?.menus)) return true
+    return user.menus.includes(key)
+  }
+
   const renderView = () => {
-    if (view === 'admin') return <AdminView user={user} notify={setAppToast} onNavigate={navigate} onWorkspacesChanged={refreshWorkspaces} onCategoriesChanged={refreshOverviewStatsSilent} onWorkspaceDeleted={handleWorkspaceDeleted} onTemplateApplied={handleTemplateApplied} />
-    if (view === 'admin-users') return <AdminUsersView user={user} notify={setAppToast} onNavigate={navigate} />
+    const requiredMenu = viewMenuKey(view)
+    if (requiredMenu && !hasMenu(requiredMenu)) return <NoPermissionView onNavigate={navigate} />
+    if (view === 'admin' || view.startsWith('admin-')) {
+      const adminItems = getAdminCenterItems(user)
+      if (view === 'admin' && !hasMenu('workspace_management') && !hasMenu('category_management')) {
+        return <NoPermissionView onNavigate={navigate} />
+      }
+      if (adminItems.length === 0) return <NoPermissionView onNavigate={navigate} />
+      const activeAdminKey = view === 'admin' || view === 'admin-categories'
+        ? (adminItems.find((i) => i.key === 'workspace_management')?.key || adminItems[0]?.key)
+        : adminItems.find((i) => i.view === view)?.key
+      let adminContent = null
+      if (view === 'admin' || view === 'admin-workspaces') {
+        adminContent = <AdminView user={user} initialTab={view === 'admin' ? undefined : 'workspace'} notify={setAppToast} onNavigate={navigate} onWorkspacesChanged={refreshWorkspaces} onCategoriesChanged={refreshOverviewStatsSilent} onWorkspaceDeleted={handleWorkspaceDeleted} onTemplateApplied={handleTemplateApplied} />
+      } else if (view === 'admin-categories') {
+        adminContent = <AdminView user={user} initialTab="category" notify={setAppToast} onNavigate={navigate} onWorkspacesChanged={refreshWorkspaces} onCategoriesChanged={refreshOverviewStatsSilent} onWorkspaceDeleted={handleWorkspaceDeleted} onTemplateApplied={handleTemplateApplied} />
+      } else if (view === 'admin-menu-permissions') {
+        adminContent = <MenuPermissionsView user={user} notify={setAppToast} onNavigate={navigate} onUserUpdated={setUser} />
+      } else if (view === 'admin-system') {
+        adminContent = <SystemSettingsView user={user} onNavigate={navigate} />
+      } else if (view === 'admin-users') {
+        adminContent = <AdminUsersView user={user} notify={setAppToast} onNavigate={navigate} />
+      } else if (view === 'admin-templates') {
+        adminContent = <AdminTemplatesView user={user} notify={setAppToast} onNavigate={navigate} onTemplatesChanged={refreshKbTemplates} />
+      }
+      return (
+        <AdminCenterShell items={adminItems} activeKey={activeAdminKey} onNavigate={navigate}>
+          {adminContent}
+        </AdminCenterShell>
+      )
+    }
     if (view === 'profile') return <ProfileView user={user} notify={setAppToast} onBack={goOverview} onUserUpdated={setUser} />
     if (view === 'help' || view.startsWith('help:')) return <HelpCenterView user={user} />
     if (view === 'kb-templates')
@@ -16161,6 +17096,7 @@ export default function App() {
         <div key={currentWorkspace?.id || 'empty'} className="flex h-screen overflow-hidden bg-[#f5f6f8] text-gray-900">
           <Sidebar
             activeView={view}
+            menus={user?.menus}
             onNavigate={navigate}
             search={search}
             onSearch={handleSearch}
@@ -16169,15 +17105,35 @@ export default function App() {
             overviewStats={overviewStats}
             refreshSignal={sidebarRefreshSignal}
             switching={switchLoading}
+            collapsed={collapseSideNav && !sideNavOpen}
+            drawer={collapseSideNav && sideNavOpen}
+            onCollapseSideNav={() => setSideNavOpen(false)}
           />
 
           {/* 右侧主区域：固定 header + 独立滚动内容 */}
           <div className="flex min-w-0 flex-1 flex-col">
             {/* 顶部栏（固定 66px，不随内容滚动） */}
             <header className="flex h-[66px] shrink-0 items-center justify-between border-b border-gray-200 bg-white px-[30px]">
-              {pageTitle && (
-                <h1 className="min-w-0 truncate text-lg font-semibold text-gray-900">{pageTitle}</h1>
-              )}
+              <div className="flex min-w-0 items-center gap-2">
+                {collapseSideNav && (
+                  <button
+                    type="button"
+                    onClick={() => setSideNavOpen((v) => !v)}
+                    title={sideNavOpen ? '收起侧栏' : '展开侧栏'}
+                    aria-label={sideNavOpen ? '收起侧栏' : '展开侧栏'}
+                    aria-expanded={sideNavOpen}
+                    className="-ml-6 flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-gray-500 transition hover:bg-blue-50 hover:text-[#2968E6] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2968E6]"
+                  >
+                    <svg className="h-[18px] w-[18px]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <rect x="3" y="4" width="18" height="16" rx="2" />
+                      <line x1="9" y1="4" x2="9" y2="20" />
+                    </svg>
+                  </button>
+                )}
+                {collapseSideNav && pageTitle && (
+                  <h1 className="min-w-0 truncate text-lg font-semibold text-gray-900">{pageTitle}</h1>
+                )}
+              </div>
               <div className="ml-auto flex shrink-0 items-center gap-3">
                 <TopbarActions onNavigate={navigate} user={user} />
               </div>

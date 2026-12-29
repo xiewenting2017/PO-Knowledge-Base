@@ -2,6 +2,7 @@ import { createClient } from '@supabase/supabase-js'
 import {
   storageSave as localStorageSave,
   storageRemove as localStorageRemove,
+  storageCopy as localStorageCopy,
 } from './pg-db.js'
 
 const SUPABASE_CONFIG_KEYS = ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_STORAGE_BUCKET']
@@ -59,6 +60,16 @@ export async function storageRemove(objectPath) {
   const { error } = await supabase.storage.from(bucket).remove([path])
   if (error) return { ok: false, error: `Supabase Storage 删除失败：${error.message}` }
   return { ok: true }
+}
+
+export async function storageCopy(sourcePath, destPath) {
+  const from = normalizeStoragePath(sourcePath)
+  const to = normalizeStoragePath(destPath)
+  if (!isSupabaseStorage()) return localStorageCopy(from, to)
+
+  const { error } = await supabase.storage.from(bucket).copy(from, to)
+  if (error) return { ok: false, error: `Supabase Storage 复制失败：${error.message}` }
+  return { ok: true, path: to, url: logicalFileUrl(to) }
 }
 
 export async function createSignedFileUrl(objectPath) {

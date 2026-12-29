@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import {
-  KB_TEMPLATES,
+  getEnabledTemplates,
   getModalTemplates,
+  hasMoreTemplates,
   DEFAULT_TEMPLATE_ID,
   BLANK_TEMPLATE_ID,
 } from '../lib/kbTemplates'
@@ -9,8 +10,9 @@ import TemplatePreview from './TemplatePreview'
 
 // ============ 模板选择核心内容（弹窗卡片单选 + 结构预览 + 底部操作） ============
 // 供创建弹窗与管理中心「套用模板」弹窗共用。
-// mode = 'create'     ：弹窗固定最多 5 个推荐模板 + 1 个通用空白（空白始终在最后），可跳转模板中心
-// mode = 'supplement' ：对已有工作空间套用模板补充目录（只补缺，不覆盖）
+// mode = 'create'     ：弹窗按 is_recommended + sort_order 取前 5 个启用模板（不足用其他启用模板补齐）
+//                       + 1 个通用空白（空白固定第 6 张），可跳转模板中心
+// mode = 'supplement' ：对已有工作空间套用模板（同步名称与检查项配置；已有内容时由上层提示是否清空替换）
 
 export function TemplateIcon({ type, color }) {
   const stroke = color || '#2563eb'
@@ -76,7 +78,9 @@ export default function TemplateSelectorContent({
   const isCreate = mode === 'create'
   const templates = isCreate
     ? getModalTemplates()
-    : KB_TEMPLATES.filter((t) => !t.isBlank)
+    : getEnabledTemplates()
+  // 启用模板超过 5 个（弹窗只能放下 5 个 + 1 个空白）时显示「查看更多模板」入口
+  const showMoreLink = isCreate && Boolean(onOpenTemplateCenter) && hasMoreTemplates()
   const [selectedId, setSelectedId] = useState(DEFAULT_TEMPLATE_ID)
   const selected = templates.find((t) => t.id === selectedId) || templates[0] || null
 
@@ -98,11 +102,11 @@ export default function TemplateSelectorContent({
           <h2 className="text-[15px] font-semibold text-slate-900">选择模板</h2>
           <p className="mt-1 text-xs text-slate-500">
             {isCreate
-              ? '推荐模板优先展示，最多 6 张卡片；更多模板可前往模板中心查看。'
-              : '选择需要补充的模板，只补充缺失目录、分类、专题与检查项。'}
+              ? `推荐模板优先展示，最多 6 张卡片${showMoreLink ? '；更多模板可前往模板中心查看' : ''}。`
+              : '选择需要套用的模板；空间名称与检查项配置会同步更新，已有内容将先提示是否清空替换。'}
           </p>
         </div>
-        {isCreate && onOpenTemplateCenter && (
+        {showMoreLink && (
           <button
             type="button"
             onClick={() => !busy && onOpenTemplateCenter()}
@@ -171,7 +175,7 @@ export default function TemplateSelectorContent({
             <InfoIcon />
             {isCreate
               ? '当前为预制模板，创建后目录、分类、专题与检查项均可改名、增删、移动。'
-              : '只补充缺失项，不覆盖也不修改已有内容。'}
+              : '套用模板会同步更新空间名称；如空间已有目录、文章等内容，会先提示确认替换。'}
           </p>
           <div className="flex items-center gap-2.5">
             {isCreate && (

@@ -11,6 +11,7 @@ import {
   fetchTopicsByStage,
   insertTopic,
   getCurrentUserId,
+  recordTemplateUsage,
 } from './supabase'
 import { getKbTemplate } from './kbTemplates'
 import { applyTemplateP0Modules } from './p0Checklist'
@@ -136,9 +137,9 @@ async function ensureTopics({ platform, node, topics, summary }) {
 
 // 套用模板：workspace 必须已存在（新建流程由调用方先创建；补充流程直接传入目标空间）
 // 返回 { template, summary }
-export async function applyKbTemplate({ templateId, workspace, includeP0 = true } = {}) {
+export async function applyKbTemplate({ templateId, workspace, includeP0 = true, action = 'create' } = {}) {
   const template = getKbTemplate(templateId)
-  if (!template) throw new Error('模板不存在')
+  if (!template) throw new Error('模板不存在或已停用')
   const summary = makeSummary(template)
   if (template.isBlank) return { template, summary }
   const platform = workspace?.platform
@@ -191,6 +192,15 @@ export async function applyKbTemplate({ templateId, workspace, includeP0 = true 
       }
     } catch (err) {
       console.warn('[applyKbTemplate] 初始化 P0 模块失败:', err)
+    }
+  }
+
+  // 记录模板使用（用于管理员删除模板时的保护判断），失败不影响初始化结果
+  if (workspace?.id) {
+    try {
+      await recordTemplateUsage({ templateKey: template.id, workspaceId: workspace.id, action })
+    } catch (err) {
+      console.warn('[applyKbTemplate] 记录模板使用失败:', err)
     }
   }
 

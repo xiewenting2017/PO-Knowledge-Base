@@ -78,11 +78,18 @@ async function apiJson(url, { method = 'GET', body, token, timeoutMs, skipGlobal
 
 // ============ 多端知识库平台 ============
 let currentPlatform = 'B端'
+let currentWorkspaceId: string | null = null
 export function setPlatform(p) {
   currentPlatform = p || 'B端'
 }
 export function getPlatform() {
   return currentPlatform
+}
+export function setCurrentWorkspaceId(id) {
+  currentWorkspaceId = id || null
+}
+export function getCurrentWorkspaceId() {
+  return currentWorkspaceId
 }
 
 export function isColumnNotExistError(err) {
@@ -335,16 +342,15 @@ export async function getCurrentSession() {
   const token = getToken()
   let user = readLocalUser()
   if (!token || !user) return null
-  // 旧会话快照可能没有 role / is_active（用户管理上线前登录的），补全一次后回写
-  if (user.role === undefined) {
-    try {
-      const data = await apiJson('/api/auth/user', { token })
-      if (!data?.user) return null
-      user = data.user
-      setLocalAuth(token, user)
-    } catch {
-      return null
-    }
+  // 每次页面加载都以 /api/auth/user 的返回为准刷新本地用户（含最新 menus），
+  // 失败时才回落本地快照，避免菜单权限修改后仍使用旧缓存导致权限不生效
+  try {
+    const data = await apiJson('/api/auth/user', { token })
+    if (!data?.user) return null
+    user = data.user
+    setLocalAuth(token, user)
+  } catch {
+    if (user.role === undefined || !Array.isArray(user.menus) || user.role === 'admin') return null
   }
   return makeSession(user, token)
 }
@@ -392,6 +398,15 @@ export async function adminCreateUser({ email, password, name, role }) {
   return data.user
 }
 
+export async function adminUpdateUser(id, { email, name, role }) {
+  const data = await apiJson(`/api/admin/users/${encodeURIComponent(id)}`, {
+    method: 'POST',
+    body: { email, name, role },
+    token: getToken(),
+  })
+  return data.user
+}
+
 export async function adminResetUserPassword(id, password) {
   const data = await apiJson(`/api/admin/users/${encodeURIComponent(id)}/password`, {
     method: 'POST',
@@ -409,6 +424,59 @@ export async function adminSetUserActive(id, isActive) {
   })
   return data.user
 }
+
+export async function adminDeleteUser(id) {
+  return apiJson(`/api/admin/users/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    token: getToken(),
+  })
+}
+
+// ============================================================
+// 角色菜单权限配置（仅系统管理员）
+// ============================================================
+export async function adminGetMenuPermissions() {
+  return apiJson('/api/admin/menus', { token: getToken() })
+}
+
+export async function adminUpdateRoleMenus(role, menus) {
+  const token = getToken()
+  const data = await apiJson('/api/admin/menus', {
+    method: 'PUT',
+    body: { role, menus },
+    token,
+    skipGlobalAbort: true,
+    timeoutMs: WRITE_TIMEOUT_MS,
+  })
+  // 保存成功后同步刷新本地用户缓存（含最新 menus），并通知监听者，让当前会话立即生效
+  try {
+    const latest = await apiJson('/api/auth/user', { token })
+    if (latest?.user) {
+      setLocalAuth(token, latest.user)
+      emitAuth('USER_UPDATED', makeSession(latest.user, token))
+    }
+  } catch {}
+  return data
+}
+
+// ============================================================
+// 内容移动 / 复制到我的空间
+// ============================================================
+async function kbMovePost(path, payload) {
+  return apiJson(path, {
+    method: 'POST',
+    body: payload || {},
+    token: getToken(),
+    skipGlobalAbort: true,
+    timeoutMs: WRITE_TIMEOUT_MS,
+  })
+}
+
+export async function moveKbArticle(payload) { return kbMovePost('/api/kb/move/article', payload) }
+export async function moveKbResource(payload) { return kbMovePost('/api/kb/move/resource', payload) }
+export async function moveKbTopic(payload) { return kbMovePost('/api/kb/move/topic', payload) }
+export async function moveKbAttachment(payload) { return kbMovePost('/api/kb/move/attachment', payload) }
+export async function copyKbContent(payload) { return kbMovePost('/api/kb/copy', payload) }
 
 // ============================================================
 // 帮助中心（kb_help_articles）
@@ -440,6 +508,64 @@ export async function deleteHelpArticle(moduleKey) {
     method: 'DELETE',
     token: getToken(),
   })
+}
+
+// ============================================================
+// 知识库模板（kb_templates / kb_template_usages）
+// 读：所有登录用户；写：仅管理员（后端 requireAdmin 校验）
+// ============================================================
+export async function fetchKbTemplates() {
+  const data = await apiJson('/api/templates', { token: getToken() })
+  return data.templates || []
+}
+
+export async function recordTemplateUsage({ templateKey, workspaceId, action } = {}) {
+  await apiJson('/api/templates/usage', {
+    method: 'POST',
+    body: { templateKey, workspaceId, action },
+    token: getToken(),
+    skipGlobalAbort: true,
+  })
+}
+
+export async function adminListTemplates() {
+  const data = await apiJson('/api/admin/templates', { token: getToken() })
+  return data.templates || []
+}
+
+export async function adminCreateTemplate(payload) {
+  const data = await apiJson('/api/admin/templates', {
+    method: 'POST',
+    body: payload,
+    token: getToken(),
+  })
+  return data.template
+}
+
+export async function adminUpdateTemplate(templateKey, patch) {
+  const data = await apiJson(`/api/admin/templates/${encodeURIComponent(templateKey)}`, {
+    method: 'POST',
+    body: patch,
+    token: getToken(),
+  })
+  return data.template
+}
+
+export async function adminSetTemplateActive(templateKey, isActive) {
+  const data = await apiJson(`/api/admin/templates/${encodeURIComponent(templateKey)}/status`, {
+    method: 'POST',
+    body: { isActive },
+    token: getToken(),
+  })
+  return data.template
+}
+
+export async function adminDeleteTemplate(templateKey) {
+  const data = await apiJson(`/api/admin/templates/${encodeURIComponent(templateKey)}`, {
+    method: 'DELETE',
+    token: getToken(),
+  })
+  return data
 }
 
 // ============================================================
@@ -589,7 +715,12 @@ export async function fetchAttachments(articleId) {
 export async function insertAttachment(payload) {
   const uid = await getCurrentUserId()
   if (!uid) throw new Error('登录已过期，请重新登录')
-  const { data, error } = await local.from('article_attachments').insert({ ...payload, user_id: uid }).select().single()
+  const { data, error } = await local.from('article_attachments').insert({
+    ...payload,
+    user_id: uid,
+    owner_id: uid,
+    workspace_id: currentWorkspaceId,
+  }).select().single()
   if (error) throw new Error(friendlyError(error, '保存附件失败'))
   return data
 }
@@ -690,7 +821,7 @@ export async function insertTreeNode(payload, platform = null) {
   const wsId = workspaceId || null
   // platform 默认取当前端；显式传入时用于「刚创建、尚未切换完成」的工作空间，避免节点写到旧端
   const { data, error } = await local.from('kb_tree_nodes')
-    .insert({ ...rest, platform: platform || currentPlatform, workspace_id: wsId, user_id: uid }).select().single()
+    .insert({ ...rest, platform: platform || currentPlatform, workspace_id: wsId || currentWorkspaceId, user_id: uid, owner_id: uid }).select().single()
   if (error) throw new Error(friendlyError(error, '新增节点失败'))
   return data
 }
@@ -806,7 +937,7 @@ export async function insertKbArticle(payload) {
   if (!uid) throw new Error('登录已过期，请重新登录')
   const row = mapKbArticlePayload(payload)
   const { data, error } = await local.from('kb_articles')
-    .insert({ ...row, platform: currentPlatform, user_id: uid, updated_at: new Date().toISOString() }).select().single()
+    .insert({ ...row, platform: currentPlatform, workspace_id: currentWorkspaceId, user_id: uid, owner_id: uid, updated_at: new Date().toISOString() }).select().single()
   if (error) throw new Error(friendlyError(error, '新增文章失败'))
   return data
 }
@@ -921,6 +1052,8 @@ export async function insertStageResource(payload) {
   const { data, error } = await local.from('kb_stage_resources').insert({
     platform,
     user_id: uid,
+    workspace_id: currentWorkspaceId,
+    owner_id: uid,
     stage_no: payload.nodeId,
     name: payload.name,
     file_name: payload.fileName,
@@ -1392,6 +1525,8 @@ export async function insertTopic(payload) {
   const { data, error } = await local.from('kb_topics').insert({
     platform: payload.platform || currentPlatform,
     user_id: uid,
+    workspace_id: currentWorkspaceId,
+    owner_id: uid,
     title: payload.title,
     description: payload.description || null,
     stage_id: payload.stageId,
@@ -1908,6 +2043,31 @@ export async function deleteWorkspace(id, platform) {
     .eq('id', id).eq('user_id', uid).select()
   if (error) throw new Error(friendlyError(error, '删除工作空间失败'))
   if (!data || data.length === 0) throw new Error('工作空间不存在或已被删除')
+}
+
+// 清空指定工作空间下的全部业务内容（用于管理中心「套用模板」确认替换）
+// 按依赖顺序清理：文章 → 阶段资源 → 专题 → 目录节点 → 业务分类；按 user_id + platform / workspace_id 隔离，不影响其他空间。
+export async function clearWorkspaceContent(workspaceId, platform) {
+  const uid = await getCurrentUserId()
+  if (!uid) throw new Error('登录已过期，请重新登录')
+  if (!platform) throw new Error('缺少工作空间标识，无法清空内容')
+
+  const platformTables = [
+    { table: 'kb_articles', label: '文章' },
+    { table: 'kb_stage_resources', label: '资源' },
+    { table: 'kb_topics', label: '专题' },
+    { table: 'kb_tree_nodes', label: '目录' },
+  ]
+  for (const { table, label } of platformTables) {
+    const { error } = await local.from(table).delete()
+      .eq('user_id', uid).eq('platform', platform)
+    if (error) throw new Error(friendlyError(error, `清空${label}失败`))
+  }
+  if (workspaceId) {
+    const { error: catErr } = await local.from('kb_categories').delete()
+      .eq('user_id', uid).eq('workspace_id', workspaceId)
+    if (catErr) throw new Error(friendlyError(catErr, '清空业务分类失败'))
+  }
 }
 
 export async function deleteOrphanTreeNodes() {
